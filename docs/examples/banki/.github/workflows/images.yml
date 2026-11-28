@@ -1,0 +1,46 @@
+name: Images
+
+# banki's images, built by dockolin's shared workflow: see
+# docs/images-workflow.md. It replaces banki's preview-images.yml and the
+# builds and sweep of main-images.yml. The agent creates Edge's Deployments.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+  schedule:
+    # The daily sweep.
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+# A pull request's new push supersedes its build in progress, and closing it
+# cancels the build, since cleanup runs after it anyway. A main build is never
+# cancelled, and only a re-run of the same commit waits for another.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('images-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('images-main-{0}', github.sha) || 'images-sweep' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  images:
+    # Pin the full SHA that a dockolin Release's tag points to, with the tag
+    # in a comment, never a branch: docs/images-workflow.md#pinning-a-release.
+    uses: dkomeza/dockolin/.github/workflows/images.yml@<full SHA of a Release> # vX.Y.Z
+    # The most the shared workflow's jobs ask for.
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+    with:
+      # The services and images of .dockolin/deploy.yaml. The api reports
+      # its commit at /api/health, which the agent's health check reads.
+      services: |
+        {
+          "api": { "image": "ghcr.io/dkomeza/banki-api", "dockerfile": "apps/api/Dockerfile", "commit-arg": "COMMIT" },
+          "web": { "image": "ghcr.io/dkomeza/banki-web", "dockerfile": "apps/web/Dockerfile" }
+        }
+      # As banki's main-images.yml built them: one manifest of both, which a
+      # Release promotes. Its pull requests' builds stay linux/amd64.
+      platforms: linux/amd64,linux/arm64

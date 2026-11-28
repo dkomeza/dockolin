@@ -111,7 +111,7 @@ token is close to expiring. Changing the App ID needs
 ## GHCR image cleanup
 
 An installation token can't delete GHCR packages owned by a user. Image
-cleanup stays in the shared build workflow (BAN-110).
+cleanup stays in the shared [images workflow](images-workflow.md).
 
 GitHub's docs say so in two places:
 
