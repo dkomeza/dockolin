@@ -3,10 +3,10 @@ import { failure } from "./docker";
 import { run } from "./run";
 
 // The helper adapter (ADR-0009): a one-shot container from the agent's own
-// image that runs `docker compose up -d --build` on the clone's
-// agent.compose.yaml, which rebuilds the agent and replaces it. The agent
-// can't run that itself: recreating its own container would kill the call
-// halfway. The helper isn't part of the banki-preview project, so that `up`
+// image that runs `docker compose up -d --build` on the agent.compose.yaml in
+// the clone of the agent repo's `main`, which rebuilds the agent and replaces
+// it. The agent can't run that itself: recreating its own container would
+// kill the call halfway. The helper isn't part of the banki-preview project, so that `up`
 // leaves it alone.
 
 export const HELPER = "banki-preview-updater";
@@ -14,7 +14,7 @@ export const HELPER = "banki-preview-updater";
 export const AGENT_IMAGE = "banki-preview-agent";
 /** The clone's volume, as agent.compose.yaml names it. */
 const CLONE_VOLUME = "banki-preview-src";
-const COMPOSE_FILE = `${CLONE_DIR}/deploy/preview/agent.compose.yaml`;
+const COMPOSE_FILE = `${CLONE_DIR}/agent.compose.yaml`;
 
 /** A build and a restart; well past what either takes, short of hanging the loop forever. */
 const TIMEOUT_MS = 20 * 60_000;
@@ -30,9 +30,7 @@ const TIMEOUT_MS = 20 * 60_000;
  */
 export function helperInvocation(main: string, secretsDir: string): string[] {
   if (!/^\/[^,:\n]+$/.test(secretsDir)) {
-    throw new Error(
-      `BANKI_PREVIEW_SECRETS is ${JSON.stringify(secretsDir)}, not an absolute host path`,
-    );
+    throw new Error(`DOCKOLIN_SECRETS is ${JSON.stringify(secretsDir)}, not an absolute host path`);
   }
   return [
     "docker",
@@ -55,9 +53,9 @@ export function helperInvocation(main: string, secretsDir: string): string[] {
     "--env",
     "HOME=/tmp",
     "--env",
-    `BANKI_PREVIEW_SECRETS=${secretsDir}`,
+    `DOCKOLIN_SECRETS=${secretsDir}`,
     "--env",
-    `BANKI_PREVIEW_COMMIT=${main}`,
+    `DOCKOLIN_COMMIT=${main}`,
     "--mount",
     "type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock",
     "--mount",
