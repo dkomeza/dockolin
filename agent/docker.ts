@@ -1,55 +1,46 @@
-import { join } from "node:path";
-import type { ServiceResources } from "./config";
-import {
-  keyOf,
-  LABELS,
-  poolOf,
-  prFromProjectName,
-  type PreviewKey,
-  previewHost,
-  projectName,
-  slugFromProjectName,
-} from "./naming";
+import { type App, builtServices, imagesOf, previewResources, type ReadSecret } from "./app";
+import type { Command } from "./app-config";
+import { keyOf, poolOf, type PreviewKey } from "./naming";
 import type { DockerProject, ImageDigests, ServiceState } from "./planner";
 import { run, type RunOptions, type RunResult } from "./run";
 import type { SlugProject } from "./slug-planner";
+import { type Injection, render, writeRendered } from "./template";
 
-// The Docker adapter: finds the Previews' Compose projects and runs the
-// template's `docker compose` commands against the host's daemon, through the
-// socket the agent holds.
-
-/** The Preview template, baked into the agent's image beside its code. */
-const TEMPLATE = join(import.meta.dir, "..", "compose.yaml");
+// The Docker adapter of the Previews: finds an app's Previews' Compose
+// projects, and runs `docker compose` against the host's daemon, through
+// the socket the agent holds, on the app's Preview template as the agent
+// rendered and checked it (template.ts).
 
 const COMPOSE_PROJECT = "com.docker.compose.project";
 
-// Every object prints its project and the Preview labels; a container adds its
-// service, whether it is a one-off (`docker compose run`) and its state.
-const LABEL_FIELDS = [
-  COMPOSE_PROJECT,
-  LABELS.sha,
-  LABELS.deployedAt,
-  LABELS.apiDigest,
-  LABELS.webDigest,
-];
-const LABELS_FORMAT = LABEL_FIELDS.map((label) => `{{.Label "${label}"}}`).join("\t");
-const CONTAINER_FORMAT = `${LABELS_FORMAT}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}\t{{.State}}`;
-
 const LIST_TIMEOUT_MS = 30_000;
 
+/** Which of an app's labels a listing prints, after the project: the SHA, the deploy time and each built service's digest. */
+const labelFields = (app: Pick<App, "names" | "config">) => {
+  const labels = app.names.previewLabels;
+  return [labels.sha, labels.deployedAt, ...builtServices(app).map(labels.digest)];
+};
+
+const labelsFormat = (app: Pick<App, "names" | "config">) =>
+  [COMPOSE_PROJECT, ...labelFields(app)].map((label) => `{{.Label "${label}"}}`).join("\t");
+
 /**
- * Every `banki-pr-<N>` and every `banki-slug-<slug>` project, found from any
- * of its containers, volumes or networks, in two pools.
+ * Every `<app>-pr-<N>` and every `<app>-slug-<slug>` project, found from
+ * any of its containers, volumes or networks, in two pools.
  */
-export async function discoverProjects(): Promise<{ prs: DockerProject[]; slugs: SlugProject[] }> {
+export async function discoverProjects(
+  app: App,
+): Promise<{ prs: DockerProject[]; slugs: SlugProject[] }> {
   const filter = ["--filter", `label=${COMPOSE_PROJECT}`];
+  const format = labelsFormat(app);
+  const containerFormat = `${format}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}\t{{.State}}`;
   const [containers, volumes, networks] = await Promise.all([
-    list(["docker", "ps", "--all", ...filter, "--format", CONTAINER_FORMAT]),
-    list(["docker", "volume", "ls", ...filter, "--format", LABELS_FORMAT]),
-    list(["docker", "network", "ls", ...filter, "--format", LABELS_FORMAT]),
+    list(["docker", "ps", "--all", ...filter, "--format", containerFormat]),
+    list(["docker", "volume", "ls", ...filter, "--format", format]),
+    list(["docker", "network", "ls", ...filter, "--format", format]),
   ]);
   const listed = { containers, volumes, networks };
-  return { prs: projectsFrom(listed), slugs: slugProjectsFrom(listed) };
+  return { prs: projectsFrom(listed, app), slugs: slugProjectsFrom(listed, app) };
 }
 
 async function list(argv: string[]): Promise<string> {
@@ -67,39 +58,50 @@ type DockerObject<K> = {
   service?: { name: string; state: ServiceState };
 };
 
-type Listed = { containers: string; volumes: string; networks: string };
+export type Listed = { containers: string; volumes: string; networks: string };
 
-/** Groups the listed objects of `banki-pr-<N>` projects into PR Previews. Pure, so it is unit-tested. */
-export function projectsFrom(listed: Listed): DockerProject[] {
-  return projectsBy(listed, prFromProjectName, (a, b) => a - b).map(({ key, ...project }) => ({
-    pr: key,
-    ...project,
-  }));
+/** What grouping the listed objects needs of the app. */
+export type ListedApp = Pick<App, "names" | "config" | "previewTemplate">;
+
+/** Groups the listed objects of `<app>-pr-<N>` projects into PR Previews. Pure, so it is unit-tested. */
+export function projectsFrom(listed: Listed, app: ListedApp): DockerProject[] {
+  return projectsBy(
+    listed,
+    app,
+    (name) => app.names.prFromProjectName(name),
+    (a, b) => a - b,
+  ).map(({ key, ...project }) => ({ pr: key, ...project }));
 }
 
-/** Groups the listed objects of `banki-slug-<slug>` projects into Slug Previews. Pure, so it is unit-tested. */
-export function slugProjectsFrom(listed: Listed): SlugProject[] {
-  return projectsBy(listed, slugFromProjectName, (a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(
-    ({ key, ...project }) => ({ slug: key, ...project }),
-  );
+/** Groups the listed objects of `<app>-slug-<slug>` projects into Slug Previews. Pure, so it is unit-tested. */
+export function slugProjectsFrom(listed: Listed, app: ListedApp): SlugProject[] {
+  return projectsBy(
+    listed,
+    app,
+    (name) => app.names.slugFromProjectName(name),
+    (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+  ).map(({ key, ...project }) => ({ slug: key, ...project }));
 }
 
 function projectsBy<K extends PreviewKey>(
   listed: Listed,
+  app: ListedApp,
   keyFromName: (name: string) => K | undefined,
   order: (a: K, b: K) => number,
 ): (Omit<DockerProject, "pr"> & { key: K })[] {
+  const fieldCount = labelFields(app).length;
+  const built = builtServices(app);
+  // The template's services, each `missing` until a container says otherwise.
+  const expected = app.previewTemplate?.services ?? built;
   const parseObject = (line: string): DockerObject<K> | undefined => {
     const [project = "", ...labels] = line.split("\t");
     const key = keyFromName(project);
-    return key === undefined
-      ? undefined
-      : { key, labels: labels.slice(0, LABEL_FIELDS.length - 1) };
+    return key === undefined ? undefined : { key, labels: labels.slice(0, fieldCount) };
   };
   const containers = lines(listed.containers).flatMap((line): DockerObject<K>[] => {
     const object = parseObject(line);
     if (object === undefined) return [];
-    const [name = "", oneoff = "", state = ""] = line.split("\t").slice(LABEL_FIELDS.length);
+    const [name = "", oneoff = "", state = ""] = line.split("\t").slice(fieldCount + 1);
     if (oneoff === "True") return [object];
     return [{ ...object, service: { name, state: serviceState(state) } }];
   });
@@ -120,9 +122,15 @@ function projectsBy<K extends PreviewKey>(
       found
         .map((object) => object.labels[index])
         .find((value) => value !== undefined && value !== "");
-    const state = (service: string): ServiceState =>
-      found.find((object) => object.service?.name === service)?.service?.state ?? "missing";
-    const [sha, deployedAt, api, web] = [label(0), label(1), label(2), label(3)];
+    const services: Record<string, ServiceState> = {};
+    for (const service of expected) services[service] = "missing";
+    const seen = new Set<string>();
+    for (const { service } of found) {
+      if (service === undefined || seen.has(service.name)) continue;
+      seen.add(service.name);
+      services[service.name] = service.state;
+    }
+    const [sha, deployedAt] = [label(0), label(1)];
     return {
       key,
       sha,
@@ -130,11 +138,24 @@ function projectsBy<K extends PreviewKey>(
         deployedAt === undefined || Number.isNaN(Date.parse(deployedAt))
           ? undefined
           : new Date(deployedAt),
-      digests: api !== undefined && web !== undefined ? { api, web } : undefined,
-      api: state("api"),
-      web: state("web"),
+      digests: digestsOf(built, (index) => label(index + 2)),
+      services,
     };
   });
+}
+
+/** Each built service's digest, from its label, or undefined when any is missing. */
+export function digestsOf(
+  built: string[],
+  label: (index: number) => string | undefined,
+): ImageDigests | undefined {
+  const digests: ImageDigests = {};
+  for (const [index, service] of built.entries()) {
+    const digest = label(index);
+    if (digest === undefined) return undefined;
+    digests[service] = digest;
+  }
+  return digests;
 }
 
 /** Docker's `{{.State}}` as the planner sees it: any state but these three is stopped. */
@@ -143,129 +164,159 @@ export const serviceState = (state: string): ServiceState =>
 
 export const lines = (text: string) => text.split("\n").filter((line) => line.trim() !== "");
 
-/**
- * What the template needs to render: the Preview's key, its commit, the
- * images, when, and its pool's limits.
- */
+/** What the template needs to render: the app, the Preview's key, its commit, the images and when. */
 export type ComposeTarget = {
+  app: App;
   key: PreviewKey;
   sha: string;
   deployedAt: Date;
   digests: ImageDigests;
-  resources: ServiceResources;
 };
 
 // Stands in for what a project's labels don't say, so the template still
 // renders for a `down`. No image has this digest, so `--rmi all` skips it.
 const NO_DIGEST = `sha256:${"0".repeat(64)}`;
-export const NO_DIGESTS: ImageDigests = { api: NO_DIGEST, web: NO_DIGEST };
+
+/** A digest for every built service that no image has. */
+export const noDigests = (app: Pick<App, "config">): ImageDigests =>
+  Object.fromEntries(builtServices(app).map((service) => [service, NO_DIGEST]));
 
 /** The target to take `project` down with: the images it was deployed from, when known. */
-export function targetOf(
-  project: DockerProject | SlugProject,
-  now: Date,
-  resources: ServiceResources,
-): ComposeTarget {
+export function targetOf(app: App, project: DockerProject | SlugProject, now: Date): ComposeTarget {
   return {
+    app,
     key: keyOf(project),
     sha: project.sha ?? "unknown",
     deployedAt: project.deployedAt ?? now,
-    digests: project.digests ?? NO_DIGESTS,
-    resources,
+    digests: project.digests ?? noDigests(app),
   };
 }
 
-/** The template's variables for a target. Pure, so the template's tests render with it. */
-export function composeEnv(target: ComposeTarget): Record<string, string> {
+/** The interpolation variables a Preview template may use. Pure, so it is unit-tested. */
+export function previewVariables(target: ComposeTarget): Record<string, string> {
   return {
-    PREVIEW_POOL: poolOf(target.key),
-    PREVIEW_KEY: String(target.key),
-    PREVIEW_HOST: previewHost(target.key),
-    PREVIEW_SHA: target.sha,
-    PREVIEW_DEPLOYED_AT: target.deployedAt.toISOString(),
-    API_DIGEST: target.digests.api,
-    WEB_DIGEST: target.digests.web,
-    API_MEMORY: target.resources.apiMemory,
-    API_CPUS: target.resources.apiCpus,
-    WEB_MEMORY: target.resources.webMemory,
-    WEB_CPUS: target.resources.webCpus,
+    DOCKOLIN_POOL: poolOf(target.key),
+    DOCKOLIN_KEY: String(target.key),
+    DOCKOLIN_HOST: target.app.names.previewHost(target.key),
+    DOCKOLIN_SHA: target.sha,
+    DOCKOLIN_DEPLOYED_AT: target.deployedAt.toISOString(),
   };
 }
 
-function compose(target: ComposeTarget, args: string[], options: RunOptions): Promise<RunResult> {
+/** What the agent sets in a Preview's rendered template. Pure, so it is unit-tested. */
+export function previewInjection(target: ComposeTarget): Injection {
+  const { app } = target;
+  const labels = app.names.previewLabels;
+  const images = imagesOf(app);
+  return {
+    images: Object.fromEntries(
+      Object.entries(images).map(([service, image]) => [
+        service,
+        `${image}@${target.digests[service] ?? NO_DIGEST}`,
+      ]),
+    ),
+    labels: {
+      [poolOf(target.key) === "pr" ? labels.pr : labels.slug]: String(target.key),
+      [labels.sha]: target.sha,
+      [labels.deployedAt]: target.deployedAt.toISOString(),
+      ...Object.fromEntries(
+        Object.keys(images).map((service) => [
+          labels.digest(service),
+          target.digests[service] ?? NO_DIGEST,
+        ]),
+      ),
+    },
+    resources: previewResources(app, target.key),
+  };
+}
+
+/** A target rendered to the file its `docker compose` commands run with. */
+export type Prepared = { project: string; file: string };
+
+/** Renders the app's Preview template for the target, checks it and writes it. */
+export async function prepare(target: ComposeTarget): Promise<Prepared> {
+  const template = target.app.previewTemplate;
+  if (template === undefined) throw new Error(`${target.app.name} has no Preview template`);
+  const project = target.app.names.projectName(target.key);
+  const rendered = await render(
+    template,
+    project,
+    previewVariables(target),
+    previewInjection(target),
+  );
+  return { project, file: writeRendered(project, rendered) };
+}
+
+export function compose(
+  prepared: Prepared,
+  args: string[],
+  options: RunOptions,
+): Promise<RunResult> {
   return run(
-    ["docker", "compose", "--project-name", projectName(target.key), "--file", TEMPLATE, ...args],
-    { ...options, env: { ...composeEnv(target), ...options.env } },
+    ["docker", "compose", "--project-name", prepared.project, "--file", prepared.file, ...args],
+    options,
   );
 }
 
 /** Removes the project's containers (one-offs included), volumes, networks and images. */
-export const down = (target: ComposeTarget) =>
-  compose(target, ["down", "--volumes", "--remove-orphans", "--rmi", "all"], {
+export const down = (prepared: Prepared) =>
+  compose(prepared, ["down", "--volumes", "--remove-orphans", "--rmi", "all"], {
     timeoutMs: 180_000,
-    logAs: `${projectName(target.key)} down`,
+    logAs: `${prepared.project} down`,
   });
 
-export const pull = (target: ComposeTarget) =>
-  compose(target, ["pull", "--quiet"], {
+export const pull = (prepared: Prepared) =>
+  compose(prepared, ["pull", "--quiet"], {
     timeoutMs: 600_000,
-    logAs: `${projectName(target.key)} pull`,
+    logAs: `${prepared.project} pull`,
   });
 
 /**
- * The `docker compose` arguments and stdin of `banki setup`. The Password goes
- * in on stdin only, never in argv or an environment; the command never
- * prints it. Pure, so it is unit-tested.
+ * The `docker compose` arguments and stdin of one seed command, its secrets
+ * read now from the app's secrets directory. A secret in stdin goes nowhere
+ * else, never into argv or an environment. Pure but for `readSecret`, so it
+ * is unit-tested.
  */
-export function setupInvocation(email: string, password: string) {
+export function commandInvocation(command: Command, readSecret: ReadSecret) {
   return {
     args: [
       "run",
       "--rm",
       "-T",
-      "api",
-      "bun",
-      "run",
-      "banki",
-      "setup",
-      "--email",
-      email,
-      "--password-stdin",
+      command.service,
+      ...command.command.map((arg) => (typeof arg === "string" ? arg : readSecret(arg.secret))),
     ],
-    stdin: `${password}\n`,
+    stdin: command.stdin === undefined ? undefined : `${readSecret(command.stdin.secret)}\n`,
   };
 }
 
-/** `banki setup` against the fresh volume. */
-export function setup(target: ComposeTarget, email: string, password: string) {
-  const { args, stdin } = setupInvocation(email, password);
-  return compose(target, args, {
+/** One seed command, in a one-off container of its service. */
+export function runCommand(
+  prepared: Prepared,
+  invocation: { args: string[]; stdin?: string },
+  name: string,
+) {
+  return compose(prepared, invocation.args, {
     timeoutMs: 120_000,
-    stdin,
-    logAs: `${projectName(target.key)} setup`,
+    ...(invocation.stdin === undefined ? {} : { stdin: invocation.stdin }),
+    logAs: `${prepared.project} ${name}`,
   });
 }
 
-export const seed = (target: ComposeTarget) =>
-  compose(target, ["run", "--rm", "-T", "api", "bun", "run", "banki", "seed"], {
-    timeoutMs: 120_000,
-    logAs: `${projectName(target.key)} seed`,
-  });
-
 export const UP_WAIT_SECONDS = 60;
 
-export const up = (target: ComposeTarget) =>
-  compose(target, ["up", "--detach", "--wait", "--wait-timeout", String(UP_WAIT_SECONDS)], {
+export const up = (prepared: Prepared) =>
+  compose(prepared, ["up", "--detach", "--wait", "--wait-timeout", String(UP_WAIT_SECONDS)], {
     timeoutMs: (UP_WAIT_SECONDS + 60) * 1000,
-    logAs: `${projectName(target.key)} up`,
+    logAs: `${prepared.project} up`,
   });
 
-/** Each service's state and health (empty for `web`, which has no healthcheck). */
+/** Each service's state and health (empty for one without a healthcheck). */
 export async function serviceStates(
-  target: ComposeTarget,
+  prepared: Prepared,
 ): Promise<{ service: string; state: string; health: string }[]> {
   const result = await compose(
-    target,
+    prepared,
     ["ps", "--all", "--format", "{{.Service}}\t{{.State}}\t{{.Health}}"],
     { timeoutMs: LIST_TIMEOUT_MS },
   );
@@ -276,20 +327,18 @@ export async function serviceStates(
 }
 
 /**
- * `/api/health` from inside `web` (busybox wget), so it checks the whole path
- * through Caddy to the API without the agent joining `banki-previews`.
+ * The deploy config's health check, run inside its service, so it checks
+ * the app from within its own network without the agent joining it.
  */
-export const health = (target: ComposeTarget) =>
-  compose(target, ["exec", "-T", "web", "wget", "-qO-", "http://localhost:8080/api/health"], {
-    timeoutMs: 30_000,
-  });
+export const health = (prepared: Prepared, check: { service: string; command: string[] }) =>
+  compose(prepared, ["exec", "-T", check.service, ...check.command], { timeoutMs: 30_000 });
 
 /**
  * Leaves a failed Preview stopped: its service containers, and any one-off
  * container a timed-out `run` left behind.
  */
-export async function stop(target: ComposeTarget): Promise<void> {
-  await compose(target, ["stop"], { timeoutMs: 60_000, logAs: `${projectName(target.key)} stop` });
+export async function stop(prepared: Prepared): Promise<void> {
+  await compose(prepared, ["stop"], { timeoutMs: 60_000, logAs: `${prepared.project} stop` });
   const oneoffs = await run(
     [
       "docker",
@@ -297,7 +346,7 @@ export async function stop(target: ComposeTarget): Promise<void> {
       "--all",
       "--quiet",
       "--filter",
-      `label=${COMPOSE_PROJECT}=${projectName(target.key)}`,
+      `label=${COMPOSE_PROJECT}=${prepared.project}`,
       "--filter",
       "label=com.docker.compose.oneoff=True",
     ],

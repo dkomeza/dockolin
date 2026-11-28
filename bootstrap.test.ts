@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseAppList } from "./agent/app-config";
 
 // Runs the real bootstrap script against a temporary directory, answering
 // its questions on stdin, in the order it asks them.
@@ -113,6 +114,7 @@ describe("bootstrap", () => {
     expect(mode(dir)).toBe(0o700);
     expect(readdirSync(dir).toSorted()).toEqual([
       "agent.env",
+      "apps",
       "github-app-key",
       "newt.env",
       "pangolin-api-key",
@@ -129,6 +131,35 @@ describe("bootstrap", () => {
       `PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=newt-id\nNEWT_SECRET=${NEWT_SECRET}\n`,
     );
     expect(read(dir, "preview-email")).toBe("preview@banki.dkomeza.com\n");
+  });
+
+  test("writes the list of apps on its first run, with banki's entry, which the agent parses", async () => {
+    const dir = secretsDir();
+
+    const result = await bootstrap(dir, FIRST_ANSWERS);
+
+    expect(result.stderr).toContain(`The agent deploys the apps in ${join(dir, "apps")}`);
+    expect(parseAppList(read(dir, "apps"))).toEqual([
+      {
+        name: "banki",
+        repo: "dkomeza/banki",
+        secretsDir: "/run/secrets/apps/banki",
+        networks: ["banki-previews", "banki-long-lived"],
+      },
+    ]);
+  });
+
+  test("keeps a list of apps edited by hand", async () => {
+    const dir = secretsDir();
+    await bootstrap(dir, FIRST_ANSWERS);
+    const apps = "banki dkomeza/banki /run/secrets\npop dkomeza/Pop /run/secrets/pop\n";
+    writeFileSync(join(dir, "apps"), apps, { mode: 0o600 });
+
+    const result = await bootstrap(dir, keepAll("n"));
+
+    expect(result.exitCode).toBe(0);
+    expect(read(dir, "apps")).toBe(apps);
+    expect(result.stderr).not.toContain("The agent deploys the apps in");
   });
 
   test("generates the Password and prints it once, never on stdout", async () => {
@@ -171,30 +202,19 @@ describe("bootstrap", () => {
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
   });
 
-  test("keeps the Preview limits set by hand in agent.env, without asking for them", async () => {
+  test("drops the Preview limits once set by hand in agent.env, which each app's config holds now, and says so", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
     const env = join(dir, "agent.env");
-    const slugLimits = [
-      "SLUG_PREVIEW_CAP=3",
-      "SLUG_PREVIEW_API_MEMORY=96m",
-      "SLUG_PREVIEW_API_CPUS=0.75",
-      "SLUG_PREVIEW_WEB_MEMORY=64m",
-      "SLUG_PREVIEW_WEB_CPUS=0.5",
-    ].join("\n");
-    writeFileSync(
-      env,
-      `${read(dir, "agent.env")}PREVIEW_CAP=2\nPREVIEW_IDLE_DAYS=0.5\n${slugLimits}\n`,
-    );
-    const answers = keepAll("n");
-    answers[4] = "other-org";
+    writeFileSync(env, `${read(dir, "agent.env")}PREVIEW_CAP=2\nSLUG_PREVIEW_API_MEMORY=96m\n`);
 
-    const result = await bootstrap(dir, answers);
+    const result = await bootstrap(dir, keepAll("n"));
 
     expect(result.exitCode).toBe(0);
     expect(read(dir, "agent.env")).toBe(
-      `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=other-org\nPANGOLIN_SITE=previews\nPREVIEW_CAP=2\nPREVIEW_IDLE_DAYS=0.5\n${slugLimits}\n`,
+      "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nPANGOLIN_SITE=previews\n",
     );
+    expect(result.stderr).toContain("Dropped from agent.env: PREVIEW_CAP SLUG_PREVIEW_API_MEMORY.");
     expect(mode(env)).toBe(0o600);
   });
 

@@ -1,10 +1,11 @@
-import { isSlug, projectName, slugFromHost } from "./naming";
+import type { Names } from "./naming";
 import { isRecord } from "./parse";
 import {
   type DeploymentStatus,
   type DockerProject,
   holdsRoom,
   type ImageDigests,
+  isUp,
   isWaiting,
   type PangolinResource,
   type PlanParts,
@@ -13,7 +14,7 @@ import {
 // The slug pool's one decision, beside planner.ts's for the PR pool
 // (ADR-0011): given what Docker, GitHub, GHCR and Pangolin say right now, and
 // the time, which actions bring the Slug Previews in line with the
-// `slug-preview` Deployments. There are no pull requests here: a Slug Preview
+// Slug Previews' Deployments. There are no pull requests here: a Slug Preview
 // is wanted while its Slug's newest Deployment isn't inactive and its time to
 // live hasn't run out. It is pure, and the agent keeps no state of its own,
 // so a restart loses nothing (ADR-0008). Its cap and evictions count only
@@ -22,10 +23,10 @@ import {
 /** The longest time to live a Slug Preview may ask for: two weeks. */
 export const MAX_TTL_HOURS = 336;
 
-/** A Compose project `banki-slug-<slug>`, found from any of its containers, volumes or networks. */
+/** A Compose project `<app>-slug-<slug>`, found from any of its containers, volumes or networks. */
 export type SlugProject = Omit<DockerProject, "pr"> & { slug: string };
 
-/** A `slug-preview` Deployment, as the slug-preview workflow creates it. */
+/** A Slug Preview's Deployment, as the app's slug-preview workflow creates it. */
 export type SlugDeployment = {
   id: number;
   /** The commit it deploys: the Deployment's ref, which the workflow sets to the branch's head. */
@@ -48,9 +49,17 @@ export type SlugImagesReady = { slug: string; sha: string; digests: ImageDigests
 /** At most `cap` Slug Previews run at once. */
 export type SlugLimits = { cap: number };
 
+/** What the slug planner needs to know of the app. */
+export type SlugApp = {
+  names: Names;
+  /** The service Pangolin routes to: its resource exists while that one runs. */
+  routed: string;
+};
+
 export type SlugPlanInput = {
+  app: SlugApp;
   projects: SlugProject[];
-  /** Every `slug-preview` Deployment read, good payloads or not. */
+  /** Every Deployment of the Slug Previews' environment read, good payloads or not. */
   deployments: SlugDeployment[];
   /** The builds {@link slugImagesToCheck} named whose images exist. */
   images: SlugImagesReady[];
@@ -139,11 +148,11 @@ type Checked = SlugDeployment & SlugPayload;
  * reserved, an empty branch, another commit than the Deployment's own, or a
  * time to live that isn't a positive whole number of hours.
  */
-export function slugPayload(deployment: SlugDeployment): SlugPayload | undefined {
+export function slugPayload(deployment: SlugDeployment, names: Names): SlugPayload | undefined {
   const payload = deployment.payload;
   if (!isRecord(payload)) return undefined;
   const { slug, ref, sha, ttlHours } = payload;
-  if (typeof slug !== "string" || !isSlug(slug)) return undefined;
+  if (typeof slug !== "string" || !names.isSlug(slug)) return undefined;
   if (typeof ref !== "string" || ref === "") return undefined;
   if (typeof sha !== "string" || sha.toLowerCase() !== deployment.sha.toLowerCase()) {
     return undefined;
@@ -159,21 +168,22 @@ export type OwnedSlugResource = { slug: string; resourceId: number; orphan: bool
 /**
  * The resources the slug pool owns: exactly a valid Slug's host name, and
  * either a target on the Previews site, or no targets at all and the agent's
- * name for it, `banki-slug-<slug>` (an orphan, cut short before its target).
+ * name for it, `<app>-slug-<slug>` (an orphan, cut short before its target).
  * A PR Preview's host is never a valid Slug's, so neither pool owns the
  * other's; every other resource is left alone.
  */
 export function ownedSlugResources(
   resources: PangolinResource[],
   siteId: number,
+  names: Names,
 ): OwnedSlugResource[] {
   return resources.flatMap((resource): OwnedSlugResource[] => {
-    const slug = slugFromHost(resource.fullDomain);
+    const slug = names.slugFromHost(resource.fullDomain);
     if (slug === undefined) return [];
     if (resource.siteIds.includes(siteId)) {
       return [{ slug, resourceId: resource.resourceId, orphan: false }];
     }
-    if (!resource.hasTargets && resource.name === projectName(slug)) {
+    if (!resource.hasTargets && resource.name === names.projectName(slug)) {
       return [{ slug, resourceId: resource.resourceId, orphan: true }];
     }
     return [];
@@ -186,9 +196,10 @@ export function planSlugs(input: SlugPlanInput): SlugAction[] {
 }
 
 export function planSlugParts(input: SlugPlanInput): PlanParts<SlugAction> {
-  const owned = ownedSlugResources(input.resources, input.siteId);
+  const { names, routed } = input.app;
+  const owned = ownedSlugResources(input.resources, input.siteId, names);
   const projectOf = new Map(input.projects.map((project) => [project.slug, project] as const));
-  const checked = checkedDeployments(input.deployments);
+  const checked = checkedDeployments(input.deployments, names);
   const newest = newestOfEach(checked);
   const ownedBy = (slug: string) =>
     owned.filter((resource) => resource.slug === slug).map((resource) => resource.resourceId);
@@ -197,7 +208,7 @@ export function planSlugParts(input: SlugPlanInput): PlanParts<SlugAction> {
   const markInvalid: SlugAction[] = input.deployments
     .filter(
       (deployment) =>
-        slugPayload(deployment) === undefined &&
+        slugPayload(deployment, names) === undefined &&
         deployment.status !== "failure" &&
         deployment.status !== "inactive",
     )
@@ -272,8 +283,7 @@ export function planSlugParts(input: SlugPlanInput): PlanParts<SlugAction> {
     if (
       project !== undefined &&
       project.sha === head.sha &&
-      project.api === "running" &&
-      project.web === "running" &&
+      isUp(project) &&
       project.deployedAt !== undefined &&
       project.deployedAt.getTime() >= head.createdAt.getTime()
     ) {
@@ -375,7 +385,7 @@ export function planSlugParts(input: SlugPlanInput): PlanParts<SlugAction> {
       .toSorted(byLastDeploy);
     const needs = freeing.slice(0, Math.max(0, freeing.length - spare));
     deploysMakingRoom.push({ ...action, needs: needs.map((project) => project.slug) });
-    running = [...staying, deployed(action)];
+    running = [...staying, deployed(action, routed)];
   }
 
   // A resource exists exactly while its Slug is wanted, its `web` runs and
@@ -384,7 +394,12 @@ export function planSlugParts(input: SlugPlanInput): PlanParts<SlugAction> {
   const removing = new Set([...expiries, ...evictions].map((action) => action.slug));
   const wantsResource = (slug: string) => {
     const project = projectOf.get(slug);
-    return wanted(slug) && project?.web === "running" && !stale(project) && !removing.has(slug);
+    return (
+      wanted(slug) &&
+      project?.services[routed] === "running" &&
+      !stale(project) &&
+      !removing.has(slug)
+    );
   };
 
   const deleteResources: SlugAction[] = owned
@@ -442,9 +457,9 @@ const isExpired = (deployment: Checked, now: Date) =>
   now.getTime() - deployment.createdAt.getTime() >= deployment.ttlHours * HOUR_MS;
 
 /** The Deployments with a good payload, each with what it says. */
-const checkedDeployments = (deployments: SlugDeployment[]): Checked[] =>
+const checkedDeployments = (deployments: SlugDeployment[], names: Names): Checked[] =>
   deployments.flatMap((deployment) => {
-    const payload = slugPayload(deployment);
+    const payload = slugPayload(deployment, names);
     return payload === undefined ? [] : [{ ...deployment, ...payload }];
   });
 
@@ -474,14 +489,13 @@ const byLastDeploy = (a: SlugProject, b: SlugProject) =>
   (a.deployedAt?.getTime() ?? -Infinity) - (b.deployedAt?.getTime() ?? -Infinity) ||
   (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
 
-/** The project a deploy leaves running, if it succeeds. */
-const deployed = (action: Deploy): SlugProject => ({
+/** The project a deploy leaves running, if it succeeds: as far as the cap counts, its routed service. */
+const deployed = (action: Deploy, routed: string): SlugProject => ({
   slug: action.slug,
   sha: action.sha,
   deployedAt: action.deployedAt,
   digests: action.digests,
-  api: "running",
-  web: "running",
+  services: { [routed]: "running" },
 });
 
 /**
@@ -518,13 +532,13 @@ function evictionOf(
 export function slugImagesToCheck(
   input: Omit<SlugPlanInput, "images" | "missing">,
 ): { slug: string; sha: string }[] {
-  return [...newestOfEach(checkedDeployments(input.deployments)).values()]
+  return [...newestOfEach(checkedDeployments(input.deployments, input.app.names)).values()]
     .filter((head) => head.status !== "inactive" && !isExpired(head, input.now) && isWaiting(head))
     .map((head) => ({ slug: head.slug, sha: head.sha }));
 }
 
 /**
- * Whether the loop, reading the `slug-preview` Deployments newest first, has
+ * Whether the loop, reading the Slug Previews' Deployments newest first, has
  * read enough to plan, as planner.ts's readEnoughDeployments: every Slug
  * Preview's Deployment at its commit is among those read (an eviction marks
  * it first, and once the Preview is gone nothing could find it again), and
@@ -532,11 +546,12 @@ export function slugImagesToCheck(
  * already marked a failure. The agent's full reads catch the rest.
  */
 export function readEnoughSlugDeployments(
+  names: Names,
   projects: SlugProject[],
   read: SlugDeployment[],
   lastPage: SlugDeployment[],
 ): boolean {
-  const checked = checkedDeployments(read);
+  const checked = checkedDeployments(read, names);
   return (
     projects.every(
       (project) =>
@@ -548,7 +563,7 @@ export function readEnoughSlugDeployments(
     lastPage.every(
       (deployment) =>
         deployment.status === "inactive" ||
-        (deployment.status === "failure" && slugPayload(deployment) === undefined),
+        (deployment.status === "failure" && slugPayload(deployment, names) === undefined),
     )
   );
 }

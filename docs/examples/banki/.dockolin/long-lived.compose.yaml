@@ -1,0 +1,70 @@
+# banki's long-lived template (ADR-0017): Edge or Production, which the
+# agent runs as the Compose project `banki-edge` or `banki-production`. As
+# with the Preview template beside it, the agent reads it from main, checks
+# it, and sets the images, labels and limits. Unlike a Preview, an
+# installation keeps its data across deploys in the volume `data`, which the
+# agent makes the external `banki-<environment>-data`, and it reaches the
+# internet.
+#
+# The agent sets these variables; none of them is a secret:
+#   DOCKOLIN_ENVIRONMENT  `edge` or `production`
+#   DOCKOLIN_HOST         edge.banki.dkomeza.com, or banki.dkomeza.com
+#   DOCKOLIN_SHA          the commit it runs
+#   DOCKOLIN_DEPLOYED_AT  when this deploy started (ISO 8601)
+#   RELEASE               from deploy.yaml: `true` for Production only
+#
+# No AUTH_SECRET and no ENCRYPTION_KEY: the api generates both in the data
+# volume on its first start, and they persist with it (ADR-0014). Edge's
+# Password reaches `banki setup` on stdin only.
+
+services:
+  api:
+    restart: unless-stopped
+    environment:
+      ORIGIN: https://${DOCKOLIN_HOST:?}
+      # Only Production runs a Release: Edge runs the very same images, so
+      # /api/health and Settings tell them apart by this, not by the build.
+      RELEASE: ${RELEASE:?}
+    # Only the project's own network: just `web` reaches the API.
+    networks: [default]
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+
+  web:
+    restart: unless-stopped
+    environment:
+      # The api's ORIGIN: an https one, so Caddy sends HSTS.
+      BANKI_ORIGIN: https://${DOCKOLIN_HOST:?}
+      # The Long-lived Newt on `banki-long-lived`, the only proxy in front.
+      BANKI_TRUSTED_PROXIES: 172.31.254.2
+    networks: [default, banki-long-lived]
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config:uid=1000,gid=1000
+      - /data:uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+
+networks:
+  # api <-> web, and out to the internet: Edge and Production run only code
+  # that was merged.
+  default: {}
+  # Edge's and Production's `web` and the Long-lived Newt. Never
+  # banki-previews.
+  banki-long-lived:
+    external: true
+
+volumes:
+  # Made by the agent on the installation's first boot: see above.
+  data: {}

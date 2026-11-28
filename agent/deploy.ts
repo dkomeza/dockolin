@@ -1,9 +1,11 @@
-import { SECRETS, type ServiceResources } from "./config";
+import type { App, ReadSecret } from "./app";
+import type { Command } from "./app-config";
+import { ConfigError } from "./config";
 import * as docker from "./docker";
 import type { GitHub } from "./github";
-import { keyOf, type PreviewKey, previewUrl, projectName, shortSha } from "./naming";
+import { keyOf, type PreviewKey, shortSha } from "./naming";
 import { isRecord, parseJson } from "./parse";
-import { type Pangolin, PangolinError } from "./pangolin";
+import { PangolinError } from "./pangolin";
 import type { Action } from "./planner";
 import type { RunResult } from "./run";
 import type { SlugAction } from "./slug-planner";
@@ -23,18 +25,18 @@ export type ConfirmAction = Extract<Action | SlugAction, { kind: "confirm" }>;
 /** The Docker steps a deploy runs: docker.ts in the agent, a fake in tests. */
 export type DockerSteps = Pick<
   typeof docker,
-  "down" | "pull" | "setup" | "seed" | "up" | "serviceStates" | "health" | "stop"
+  "prepare" | "down" | "pull" | "runCommand" | "up" | "serviceStates" | "health" | "stop"
 >;
 
 /** Everything a deploy or confirm acts through, passed in so tests can fake it. */
 export type Services = {
+  app: App;
   github: Pick<GitHub, "setStatus" | "latestStatus">;
-  pangolin: Pick<Pangolin, "createOrKeep">;
+  /** Creates or keeps the Preview's Pangolin resource, the app's (pangolin.ts). */
+  pangolin: { createOrKeep: (key: PreviewKey) => Promise<void> };
   docker: DockerSteps;
-  /** The memory and CPU limits of the key's pool (config.ts). */
-  resourcesFor: (key: PreviewKey) => ServiceResources;
-  /** Reads one of the agent's secret files (config.ts's readSecret). */
-  readSecret: (name: string) => string;
+  /** Reads one of the app's secret files. */
+  readSecret: ReadSecret;
   sleep: (ms: number) => Promise<void>;
 };
 
@@ -53,19 +55,23 @@ export const errorText = (error: unknown) =>
 
 export async function deploy(action: DeployAction, services: Services): Promise<void> {
   const key = keyOf(action);
-  const target: docker.ComposeTarget = {
+  const name = services.app.names.projectName(key);
+  // The loop's upkeep ran since this was planned: an `in_progress` written
+  // over a `down` would hide it, and the deploy would bring the Preview back.
+  if (await takenDown(action, services)) {
+    console.log(`${name}: taken down before it deployed, so not deploying it`);
+    return;
+  }
+  // Rendered before anything is written: the template was checked when the
+  // config was read, so a failure here is the agent's, and the Deployment
+  // waits for the next loop.
+  const target = await services.docker.prepare({
+    app: services.app,
     key,
     sha: action.sha,
     deployedAt: action.deployedAt,
     digests: action.digests,
-    resources: services.resourcesFor(key),
-  };
-  // The loop's upkeep ran since this was planned: an `in_progress` written
-  // over a `down` would hide it, and the deploy would bring the Preview back.
-  if (await takenDown(action, services)) {
-    console.log(`${projectName(key)}: taken down before it deployed, so not deploying it`);
-    return;
-  }
+  });
   await services.github.setStatus(
     action.deploymentId,
     "in_progress",
@@ -80,14 +86,17 @@ export async function deploy(action: DeployAction, services: Services): Promise<
  */
 export async function confirm(action: ConfirmAction, services: Services): Promise<void> {
   const key = keyOf(action);
-  const target = docker.targetOf(action.project, new Date(), services.resourcesFor(key));
+  const name = services.app.names.projectName(key);
   if (await takenDown(action, services)) {
-    console.log(`${projectName(key)}: taken down before it was confirmed, so not confirming it`);
+    console.log(`${name}: taken down before it was confirmed, so not confirming it`);
     return;
   }
-  console.log(`${projectName(key)}: already running ${shortSha(action.sha)}, confirming it`);
+  const target = await services.docker.prepare(
+    docker.targetOf(services.app, action.project, new Date()),
+  );
+  console.log(`${name}: already running ${shortSha(action.sha)}, confirming it`);
   await finish(action, target, services, async () => {
-    await checkHealth(target, services);
+    await checkHealth(target, action.sha, services);
     await route(services, key);
   });
 }
@@ -101,12 +110,14 @@ export async function confirm(action: ConfirmAction, services: Services): Promis
  */
 async function finish(
   action: DeployAction | ConfirmAction,
-  target: docker.ComposeTarget,
+  target: docker.Prepared,
   services: Services,
   body: () => Promise<void>,
 ): Promise<void> {
   const { sha, deploymentId } = action;
   const key = keyOf(action);
+  const { names } = services.app;
+  const name = names.projectName(key);
   let reason: string | undefined;
   try {
     await body();
@@ -114,7 +125,7 @@ async function finish(
     if (error instanceof DeployFailure) {
       reason = error.reason;
     } else {
-      console.error(`${projectName(key)}: agent error: ${errorText(error)}`);
+      console.error(`${name}: agent error: ${errorText(error)}`);
       reason = AGENT_ERROR;
     }
   }
@@ -126,29 +137,29 @@ async function finish(
     // Unknown, so nothing is written over what may be a `down`. A failed
     // deploy is still left stopped; a good one runs unrecorded until the next
     // loop confirms it.
-    console.error(`${projectName(key)}: couldn't read its Deployment's status, so writing nothing`);
+    console.error(`${name}: couldn't read its Deployment's status, so writing nothing`);
     if (reason !== undefined) await stopQuietly(target, services);
     throw error;
   }
   if (down) {
     // A success would bring it back until its time to live runs out, and a
     // failure would keep the Slug held and its images swept never.
-    console.log(`${projectName(key)}: taken down while it deployed, so writing nothing`);
+    console.log(`${name}: taken down while it deployed, so writing nothing`);
     if (reason !== undefined) await stopQuietly(target, services);
     return;
   }
   if (reason === undefined) {
-    console.log(`${projectName(key)}: deployed ${shortSha(sha)} at ${previewUrl(key)}`);
+    console.log(`${name}: deployed ${shortSha(sha)} at ${names.previewUrl(key)}`);
     await services.github.setStatus(
       deploymentId,
       "success",
       `deployed ${shortSha(sha)}`,
-      previewUrl(key),
+      names.previewUrl(key),
     );
   } else {
     // Left stopped, never retried: it waits for the next push or the PR's
     // close, or for its Slug to be dispatched again or its time to live.
-    console.log(`${projectName(key)}: deploy of ${shortSha(sha)} failed: ${reason}`);
+    console.log(`${name}: deploy of ${shortSha(sha)} failed: ${reason}`);
     await stopQuietly(target, services);
     await services.github.setStatus(deploymentId, "failure", reason);
   }
@@ -157,28 +168,68 @@ async function finish(
   }
 }
 
-async function steps(action: DeployAction, target: docker.ComposeTarget, services: Services) {
+async function steps(action: DeployAction, target: docker.Prepared, services: Services) {
   const run = services.docker;
+  const { app } = services;
   // The previous project's images, so `--rmi all` removes them too. With no
   // previous project there are none, and the new ones aren't pulled yet.
-  const previous =
+  const previous = await run.prepare(
     action.previous === undefined
-      ? { ...target, digests: docker.NO_DIGESTS }
-      : docker.targetOf(action.previous, action.deployedAt, target.resources);
+      ? {
+          app,
+          key: keyOf(action),
+          sha: action.sha,
+          deployedAt: action.deployedAt,
+          digests: docker.noDigests(app),
+        }
+      : docker.targetOf(app, action.previous, action.deployedAt),
+  );
   check(await run.down(previous), "down", "couldn't remove the previous Preview");
   check(await run.pull(target), "pull", "couldn't pull the images");
 
-  // Read now, so a rotated Password applies from this deploy on.
-  const email = services.readSecret(SECRETS.previewEmail);
-  const password = services.readSecret(SECRETS.previewPassword);
-  check(await run.setup(target, email, password), "setup");
-  check(await run.seed(target), "seed");
+  await runSeed(app.config.previews?.seed ?? [], target, services);
 
   const up = await run.up(target);
-  if (up.exitCode !== 0) throw new DeployFailure(await notUp(target, up, services));
+  if (up.exitCode !== 0) {
+    throw new DeployFailure(
+      await notUpOf(up, () => run.serviceStates(target), app.previewTemplate?.services ?? []),
+    );
+  }
 
-  await checkHealth(target, services);
-  await route(services, target.key);
+  await checkHealth(target, action.sha, services);
+  await route(services, keyOf(action));
+}
+
+/**
+ * The seed commands, in order, on a fresh database, each in a one-off
+ * container. Their secrets are read now, so one `bootstrap` rotated applies
+ * from this deploy on.
+ */
+export async function runSeed<P>(
+  commands: Command[],
+  target: P,
+  services: {
+    docker: {
+      runCommand: (
+        target: P,
+        invocation: { args: string[]; stdin?: string },
+        name: string,
+      ) => Promise<RunResult>;
+    };
+    readSecret: ReadSecret;
+  },
+): Promise<void> {
+  for (const command of commands) {
+    let invocation: { args: string[]; stdin?: string };
+    try {
+      invocation = docker.commandInvocation(command, services.readSecret);
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      console.error(error.message);
+      throw new DeployFailure(`${command.name}: a secret is missing, see the agent's log`);
+    }
+    check(await services.docker.runCommand(target, invocation, command.name), command.name);
+  }
 }
 
 /**
@@ -187,9 +238,9 @@ async function steps(action: DeployAction, target: docker.ComposeTarget, service
  * success written over that would bring it back. A PR Preview's Deployment
  * only the agent itself marks.
  */
-async function stopQuietly(target: docker.ComposeTarget, services: Services): Promise<void> {
+async function stopQuietly(target: docker.Prepared, services: Services): Promise<void> {
   await services.docker.stop(target).catch((error: unknown) => {
-    console.error(`${projectName(target.key)}: couldn't stop it: ${errorText(error)}`);
+    console.error(`${target.project}: couldn't stop it: ${errorText(error)}`);
   });
 }
 
@@ -205,18 +256,20 @@ async function takenDown(action: DeployAction | ConfirmAction, services: Service
 // healthcheck), so the first try can be refused: a few more, a second apart.
 export const HEALTH_ATTEMPTS = 15;
 
-/** `/api/health` through `web` must answer, and report the head's commit. */
-const checkHealth = (target: docker.ComposeTarget, services: Services) =>
+/** The deploy config's health check must pass, and report the head's commit when it says it does. */
+const checkHealth = (target: docker.Prepared, sha: string, services: Services) =>
   checkHealthOf(
-    projectName(target.key),
-    target.sha,
-    () => services.docker.health(target),
+    target.project,
+    sha,
+    () => services.docker.health(target, services.app.config.health),
     services.sleep,
+    services.app.config.health.commit,
   );
 
 /**
- * `/api/health`, as `health` asks it, must answer within
- * {@link HEALTH_ATTEMPTS} tries, a second apart, and report `sha`; or a
+ * The health check, as `ask` runs it, must exit 0 within
+ * {@link HEALTH_ATTEMPTS} tries, a second apart, and, when `commitField`
+ * is set, print JSON whose `commitField` is `sha`; or a
  * {@link DeployFailure} says why not.
  */
 export async function checkHealthOf(
@@ -224,6 +277,7 @@ export async function checkHealthOf(
   sha: string,
   ask: () => Promise<RunResult>,
   sleep: (ms: number) => Promise<void>,
+  commitField: string | undefined,
 ): Promise<void> {
   let health = await ask();
   for (let attempt = 1; attempt < HEALTH_ATTEMPTS && health.exitCode !== 0; attempt++) {
@@ -235,10 +289,11 @@ export async function checkHealthOf(
     throw new DeployFailure(
       health.timedOut
         ? "health check timed out"
-        : `health check failed (wget exited ${health.exitCode})`,
+        : `health check failed (exited ${health.exitCode})`,
     );
   }
-  const commit = commitOf(health.stdout);
+  if (commitField === undefined) return;
+  const commit = commitOf(health.stdout, commitField);
   if (commit !== sha) {
     throw new DeployFailure(
       `health reports wrong commit ${commit === undefined ? "(none)" : shortSha(commit)}`,
@@ -262,15 +317,16 @@ const transient = (error: unknown) => !(error instanceof PangolinError) || error
  * by a resource the agent doesn't own, which it never touches.
  */
 async function route(services: Services, key: PreviewKey): Promise<void> {
+  const name = services.app.names.projectName(key);
   for (let attempt = 0; ; attempt++) {
     try {
       await services.pangolin.createOrKeep(key);
       return;
     } catch (error) {
-      console.error(`${projectName(key)}: Pangolin: ${errorText(error)}`);
+      console.error(`${name}: Pangolin: ${errorText(error)}`);
       const delay = PANGOLIN_RETRY_DELAYS_MS[attempt];
       if (delay !== undefined && transient(error)) {
-        console.log(`${projectName(key)}: trying Pangolin again in ${delay / 1000} s`);
+        console.log(`${name}: trying Pangolin again in ${delay / 1000} s`);
         await services.sleep(delay);
         continue;
       }
@@ -295,19 +351,16 @@ export function check(result: RunResult, step: string, reason?: string): void {
   throw new DeployFailure(reason ?? `${step} exited ${result.exitCode}`);
 }
 
-/** Why `up --wait` failed, from the first service that isn't up. */
-const notUp = (target: docker.ComposeTarget, up: RunResult, services: Services) =>
-  notUpOf(up, () => services.docker.serviceStates(target));
-
-/** Why `up --wait` failed, from the first service `readStates` says isn't up. */
+/** Why `up --wait` failed, from the first of the template's `services` that `readStates` says isn't up. */
 export async function notUpOf(
   up: RunResult,
   readStates: () => Promise<{ service: string; state: string; health: string }[]>,
+  services: string[],
 ): Promise<string> {
   const seconds = `after ${docker.UP_WAIT_SECONDS} s`;
   if (up.timedOut) return `not up ${seconds}`;
   const states = await readStates().catch(() => []);
-  for (const service of ["api", "web"]) {
+  for (const service of services) {
     const found = states.find((state) => state.service === service);
     if (found === undefined || found.state !== "running") {
       return `${service} not running ${seconds}`;
@@ -319,13 +372,14 @@ export async function notUpOf(
   return `not up ${seconds}`;
 }
 
-/** The `commit` of an `/api/health` body, or undefined when there is none. */
-function commitOf(body: string): string | undefined {
+/** The `field` of a health check's JSON output, or undefined when there is none. */
+function commitOf(body: string, field: string): string | undefined {
   let parsed: unknown;
   try {
     parsed = parseJson(body, "health");
   } catch {
     return undefined;
   }
-  return isRecord(parsed) && typeof parsed.commit === "string" ? parsed.commit : undefined;
+  const commit = isRecord(parsed) ? parsed[field] : undefined;
+  return typeof commit === "string" ? commit : undefined;
 }

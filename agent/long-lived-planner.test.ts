@@ -9,11 +9,20 @@ import {
   planLongLivedParts,
   readEnoughLongLived,
 } from "./long-lived-planner";
-import type { LongLivedEnvironment } from "./naming";
 
-// The long-lived planner, from what Docker says of Edge and Production and
-// their `edge` and `production` Deployments, as main-images (and a Release)
-// create them.
+/** banki's two installations, Edge first, and only Edge resettable, as its deploy config has them. */
+const APP = {
+  environments: [
+    { name: "edge", resettable: true },
+    { name: "production", resettable: false },
+  ],
+  images: { api: "ghcr.io/dkomeza/banki-api", web: "ghcr.io/dkomeza/banki-web" },
+};
+const SERVICES = ["api", "web"];
+
+// The long-lived planner, from what Docker says of banki's Edge and
+// Production and their `edge` and `production` Deployments, as main-images
+// (and a Release) create them.
 
 const NOW = new Date("2026-10-20T12:00:00Z");
 const SHA = "a".repeat(40);
@@ -51,8 +60,7 @@ const KEPT: LongLivedInstallation = {
     sha: OLD_SHA,
     deployedAt: NOW,
     digests: OLD,
-    api: "running",
-    web: "running",
+    services: { api: "running", web: "running" },
   },
   volume: { exists: true, deploymentId: 1 },
 };
@@ -60,9 +68,10 @@ const NONE: LongLivedInstallation = { project: undefined, volume: { exists: fals
 
 function input(
   deployments: LongLivedDeployment[],
-  installations: Partial<Record<LongLivedEnvironment, LongLivedInstallation>> = {},
+  installations: Partial<Record<string, LongLivedInstallation>> = {},
 ): LongLivedPlanInput {
   return {
+    app: APP,
     installations: { edge: KEPT, production: NONE, ...installations },
     deployments,
     now: NOW,
@@ -72,7 +81,7 @@ function input(
 const kinds = (actions: LongLivedAction[]) =>
   actions.map((action) => `${action.environment} ${action.kind} ${action.deploymentId}`);
 
-const of = (payload: unknown, sha = SHA) => longLivedPayload({ sha, payload });
+const of = (payload: unknown, sha = SHA) => longLivedPayload({ sha, payload }, SERVICES);
 
 describe("longLivedPayload", () => {
   test("is the digests of `{ sha, api, web }` for the Deployment's own commit", () => {
@@ -138,7 +147,7 @@ describe("planning a Long-lived installation", () => {
   test("never brings back a project someone stopped", () => {
     const stopped: LongLivedInstallation = {
       ...KEPT,
-      project: { ...KEPT.project!, sha: SHA, api: "stopped", web: "stopped" },
+      project: { ...KEPT.project!, sha: SHA, services: { api: "stopped", web: "stopped" } },
     };
 
     expect(planLongLived(input([deployment("success")], { edge: stopped }))).toEqual([]);
@@ -384,7 +393,12 @@ describe("the images a success removes", () => {
       deployment("queued", { environment: "production", sha: OLDER_SHA, digests: third }),
     ];
     const running: LongLivedInstallation = {
-      project: { sha: OLDER_SHA, deployedAt: NOW, digests: OLDER, api: "running", web: "running" },
+      project: {
+        sha: OLDER_SHA,
+        deployedAt: NOW,
+        digests: OLDER,
+        services: { api: "running", web: "running" },
+      },
       volume: { exists: true, deploymentId: 1 },
     };
 
@@ -400,18 +414,18 @@ describe("readEnoughLongLived", () => {
   test("stops once the newest success is read and the page holds none still waiting", () => {
     const page = [deployment("failure"), deployment("success")];
 
-    expect(readEnoughLongLived(page, page)).toBe(true);
+    expect(readEnoughLongLived(SERVICES, page, page)).toBe(true);
   });
 
   test("reads on while no success is read: a rollback needs one", () => {
     const page = [deployment("failure"), deployment("inactive")];
 
-    expect(readEnoughLongLived(page, page)).toBe(false);
+    expect(readEnoughLongLived(SERVICES, page, page)).toBe(false);
   });
 
   test("reads on while the page holds one still waiting, which needs superseding", () => {
     const page = [deployment("success"), deployment("queued")];
 
-    expect(readEnoughLongLived(page, page)).toBe(false);
+    expect(readEnoughLongLived(SERVICES, page, page)).toBe(false);
   });
 });

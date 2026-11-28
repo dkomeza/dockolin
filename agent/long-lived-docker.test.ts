@@ -1,5 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { longLivedEnv, longLivedFrom, snapshotInvocation } from "./long-lived-docker";
+import {
+  longLivedFrom as longLivedOf,
+  longLivedInjection,
+  longLivedVariables,
+  snapshotInvocation,
+} from "./long-lived-docker";
+import { exampleApp } from "./test-app";
+
+const APP = exampleApp();
+const longLivedFrom = (listed: { containers: string; volumes: string }) => longLivedOf(listed, APP);
+const edge = { app: APP, environment: "edge" };
+const production = { app: APP, environment: "production" };
 
 // `docker ps` prints one line per container in the agent's format: the
 // project, the Long-lived labels, its service, whether it is a one-off and
@@ -29,8 +40,7 @@ describe("longLivedFrom", () => {
         sha: SHA,
         deployedAt: new Date(AT),
         digests: { api: API, web: WEB },
-        api: "running",
-        web: "running",
+        services: { api: "running", web: "running" },
       },
       volume: { exists: true, deploymentId: 41 },
     });
@@ -47,7 +57,7 @@ describe("longLivedFrom", () => {
     });
 
     expect(found.production).toEqual({
-      project: expect.objectContaining({ api: "stopped", web: "missing" }),
+      project: expect.objectContaining({ services: { api: "stopped", web: "missing" } }),
       volume: { exists: true, deploymentId: undefined },
     });
   });
@@ -75,44 +85,64 @@ describe("longLivedFrom", () => {
   test("a volume label that isn't a Deployment ID names none", () => {
     for (const label of ["0", "-1", "abc", "1.5"]) {
       expect(
-        longLivedFrom({ containers: "", volumes: `banki-edge-data\t${label}` }).edge.volume,
+        longLivedFrom({ containers: "", volumes: `banki-edge-data\t${label}` }).edge?.volume,
       ).toEqual({ exists: true, deploymentId: undefined });
     }
   });
 });
 
-describe("longLivedEnv", () => {
-  test("names the installation, its host, its volume, its commit and its images", () => {
-    expect(
-      longLivedEnv({
-        environment: "production",
-        sha: SHA,
-        deployedAt: new Date(AT),
-        digests: { api: API, web: WEB },
-      }),
-    ).toEqual({
-      LONG_LIVED_ENV: "production",
-      LONG_LIVED_HOST: "banki.dkomeza.com",
-      LONG_LIVED_VOLUME: "banki-production-data",
-      LONG_LIVED_SHA: SHA,
-      LONG_LIVED_DEPLOYED_AT: AT,
-      LONG_LIVED_RELEASE: "true",
-      API_DIGEST: API,
-      WEB_DIGEST: WEB,
+const target = (environment: string) => ({
+  app: APP,
+  environment,
+  sha: SHA,
+  deployedAt: new Date(AT),
+  digests: { api: API, web: WEB },
+});
+
+describe("what the agent sets in an installation's template", () => {
+  test("names the installation, its host and its commit, and the environment's own variables", () => {
+    expect(longLivedVariables(target("production"))).toEqual({
+      DOCKOLIN_ENVIRONMENT: "production",
+      DOCKOLIN_HOST: "banki.dkomeza.com",
+      DOCKOLIN_SHA: SHA,
+      DOCKOLIN_DEPLOYED_AT: AT,
+      RELEASE: "true",
+    });
+    expect(longLivedVariables(target("edge"))).toMatchObject({
+      DOCKOLIN_HOST: "edge.banki.dkomeza.com",
+      RELEASE: "false",
     });
   });
 
-  test("makes only Production a Release", () => {
-    const target = { sha: SHA, deployedAt: new Date(AT), digests: { api: API, web: WEB } };
+  test("pins its images, labels it, limits it and gives it its external data volume", () => {
+    expect(longLivedInjection(target("edge"))).toEqual({
+      images: { api: `ghcr.io/dkomeza/banki-api@${API}`, web: `ghcr.io/dkomeza/banki-web@${WEB}` },
+      labels: {
+        "banki.long-lived.environment": "edge",
+        "banki.long-lived.sha": SHA,
+        "banki.long-lived.deployed-at": AT,
+        "banki.long-lived.api-digest": API,
+        "banki.long-lived.web-digest": WEB,
+      },
+      resources: { api: { memory: "512m", cpus: "1" }, web: { memory: "128m", cpus: "0.5" } },
+      dataVolume: "banki-edge-data",
+    });
+  });
 
-    expect(longLivedEnv({ ...target, environment: "production" }).LONG_LIVED_RELEASE).toBe("true");
-    expect(longLivedEnv({ ...target, environment: "edge" }).LONG_LIVED_RELEASE).toBe("false");
+  test("never lets an environment's variable stand in for one of the agent's", () => {
+    const app = exampleApp();
+    const first = app.config.longLived?.environments[0];
+    if (first !== undefined)
+      first.variables = { ...first.variables, DOCKOLIN_HOST: "evil.example.com" };
+    expect(longLivedVariables({ ...target("edge"), app }).DOCKOLIN_HOST).toBe(
+      "edge.banki.dkomeza.com",
+    );
   });
 });
 
 describe("snapshotInvocation", () => {
-  test("runs the agent's own image with only the volume, no network, a read-only root, as uid 1000", () => {
-    expect(snapshotInvocation("edge", ["take", 41])).toEqual([
+  test("runs the agent's own image with only the volume, no network, a read-only root, as the config's user, on its database", () => {
+    expect(snapshotInvocation(edge, ["take", 41])).toEqual([
       "docker",
       "run",
       "--rm",
@@ -134,26 +164,28 @@ describe("snapshotInvocation", () => {
       "banki-preview-agent",
       "bun",
       "agent/snapshot.ts",
+      "--database",
+      "banki.db",
       "take",
       "41",
     ]);
   });
 
   test("mounts nothing but the installation's volume", () => {
-    const argv = snapshotInvocation("production", ["prune"]);
+    const argv = snapshotInvocation(production, ["prune"]);
 
     expect(argv.filter((arg, index) => argv[index - 1] === "--volume")).toEqual([
       "banki-production-data:/data",
     ]);
     expect(argv).not.toContain("--mount");
     expect(argv).not.toContain("/var/run/docker.sock");
-    expect(argv.slice(-3)).toEqual(["bun", "agent/snapshot.ts", "prune"]);
+    expect(argv.slice(-5)).toEqual(["bun", "agent/snapshot.ts", "--database", "banki.db", "prune"]);
   });
 
   test("clears a Reset's database in the same one-off container", () => {
-    const argv = snapshotInvocation("edge", ["clear", 41]);
+    const argv = snapshotInvocation(edge, ["clear", 41]);
 
-    expect(argv).toEqual([...snapshotInvocation("edge", ["prune"]).slice(0, -1), "clear", "41"]);
-    expect(snapshotInvocation("edge", ["seeded"]).at(-1)).toBe("seeded");
+    expect(argv).toEqual([...snapshotInvocation(edge, ["prune"]).slice(0, -1), "clear", "41"]);
+    expect(snapshotInvocation(edge, ["seeded"]).at(-1)).toBe("seeded");
   });
 });

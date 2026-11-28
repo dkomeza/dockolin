@@ -1,0 +1,64 @@
+# banki's Preview template (ADR-0008, ADR-0011): one Preview, which the agent
+# runs as the Compose project `banki-pr-<N>` or `banki-slug-<slug>`. The
+# agent reads it from main, renders it, refuses it if it breaks the
+# hardening rules, and then sets each built service's image, pinned by
+# digest, its labels, and the memory and CPU limits of the Preview's pool.
+#
+# The agent sets these variables; none of them is a secret:
+#   DOCKOLIN_HOST         pr-<N>.banki.dkomeza.com, or <slug>.banki.dkomeza.com
+#   DOCKOLIN_POOL         `pr` or `slug`
+#   DOCKOLIN_KEY          the PR number, or the Slug
+#   DOCKOLIN_SHA          the commit it runs
+#   DOCKOLIN_DEPLOYED_AT  when this deploy started (ISO 8601)
+#
+# Nothing here holds the Password: it reaches `banki setup` on stdin only.
+# AUTH_SECRET stays unset, so the API generates one in the fresh volume of
+# every deploy.
+
+services:
+  api:
+    restart: unless-stopped
+    environment:
+      ORIGIN: https://${DOCKOLIN_HOST:?}
+    # Only the project's internal network: just `web` reaches the API.
+    networks: [default]
+    volumes:
+      - banki-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+
+  web:
+    restart: unless-stopped
+    environment:
+      # The api's ORIGIN: an https one, so Caddy sends HSTS.
+      BANKI_ORIGIN: https://${DOCKOLIN_HOST:?}
+      # Newt on `banki-previews`, the only proxy in front of a Preview.
+      BANKI_TRUSTED_PROXIES: 172.31.255.2
+    networks: [default, banki-previews]
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config:uid=1000,gid=1000
+      - /data:uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+
+networks:
+  # api <-> web only, with no way out: a Preview has no internet access.
+  default:
+    internal: true
+  # Shared by every Preview's `web` and Newt, defined in the agent's
+  # agent.compose.yaml. Previews can reach each other's `web` on it.
+  banki-previews:
+    external: true
+
+volumes:
+  banki-data: {}

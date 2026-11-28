@@ -1,11 +1,4 @@
-import {
-  PREVIEW_DOMAIN,
-  type PreviewKey,
-  previewHost,
-  previewSubdomain,
-  projectName,
-  webContainerName,
-} from "./naming";
+import type { Names, PreviewKey } from "./naming";
 import { asArray, asNumber, asObject, asString, parseJson } from "./parse";
 import { ownedResources, type PangolinResource } from "./planner";
 import { ownedSlugResources } from "./slug-planner";
@@ -33,10 +26,13 @@ export class PangolinError extends Error {
 
 export type Pangolin = Awaited<ReturnType<typeof pangolin>>;
 
+/** What a Preview's resource needs of its app: its names, and the service and port it routes to. */
+export type RoutedApp = { names: Names; route: { service: string; port: number } };
+
 /**
  * Connects to the org and resolves the Previews site's numeric ID (from its
- * niceId) and the ID of the `banki.dkomeza.com` domain. Throws when either
- * is missing, so the agent can stop with a clear error on start.
+ * niceId). Throws when it is missing, so the agent can stop with a clear
+ * error on start. Each app's domain is looked up when it is first needed.
  */
 export async function pangolin(options: {
   apiUrl: string;
@@ -87,17 +83,24 @@ export async function pangolin(options: {
     );
   }
 
-  const domains = asArray(
-    asObject(await call("GET", `${org}/domains`), "domains").domains,
-    "domains.domains",
-  );
-  const domain = domains
-    .map((value) => asObject(value, "domain"))
-    .find((value) => value.baseDomain === PREVIEW_DOMAIN);
-  if (domain === undefined) {
-    throw new Error(`Pangolin org "${options.orgId}" has no domain ${PREVIEW_DOMAIN}`);
+  const domainIds = new Map<string, string>();
+
+  /** The ID of the org's domain `baseDomain`, or undefined when the org has none such. */
+  async function domainId(baseDomain: string): Promise<string | undefined> {
+    const known = domainIds.get(baseDomain);
+    if (known !== undefined) return known;
+    const domains = asArray(
+      asObject(await call("GET", `${org}/domains`), "domains").domains,
+      "domains.domains",
+    );
+    const domain = domains
+      .map((value) => asObject(value, "domain"))
+      .find((value) => value.baseDomain === baseDomain);
+    if (domain === undefined) return undefined;
+    const id = asString(domain.domainId, "domain.domainId");
+    domainIds.set(baseDomain, id);
+    return id;
   }
-  const domainId = asString(domain.domainId, "domain.domainId");
 
   async function deleteResource(resourceId: number): Promise<void> {
     try {
@@ -134,35 +137,42 @@ export async function pangolin(options: {
   return {
     siteId,
 
+    domainId,
+
     /** Every resource of the org; the planner decides which it owns. */
     resources,
 
     /**
-     * Creates the Preview's resource unless an owned one exists: HTTP to
-     * `banki-pr-<N>-web-1:8080` or `banki-slug-<slug>-web-1:8080` on the
-     * Previews site, with SSO off (the Preview's User is the only gate). A
+     * Creates the Preview's resource unless an owned one exists: HTTP to its
+     * routed service's container, such as `<app>-pr-<N>-web-1:8080`, on the
+     * Previews site, with SSO off (the app's own sign-in is the only gate). A
      * half-made resource is deleted again, and so is an orphan an earlier,
      * cut-short create left holding the host. Only the key's own pool's
      * resources count as owned.
      */
-    async createOrKeep(key: PreviewKey): Promise<void> {
-      const host = previewHost(key);
+    async createOrKeep(app: RoutedApp, key: PreviewKey): Promise<void> {
+      const { names, route } = app;
+      const host = names.previewHost(key);
       const all = await resources();
       const owned =
         typeof key === "number"
-          ? ownedResources(all, siteId).filter((resource) => resource.pr === key)
-          : ownedSlugResources(all, siteId).filter((resource) => resource.slug === key);
+          ? ownedResources(all, siteId, names).filter((resource) => resource.pr === key)
+          : ownedSlugResources(all, siteId, names).filter((resource) => resource.slug === key);
       if (owned.some((resource) => !resource.orphan)) return;
       for (const orphan of owned) await deleteResource(orphan.resourceId);
 
+      const domain = await domainId(names.domain);
+      if (domain === undefined) {
+        throw new Error(`Pangolin org "${options.orgId}" has no domain ${names.domain}`);
+      }
       let resourceId: number;
       try {
         const created = asObject(
           await call("PUT", `${org}/public-resource`, {
-            name: projectName(key),
+            name: names.projectName(key),
             mode: "http",
-            domainId,
-            subdomain: previewSubdomain(key),
+            domainId: domain,
+            subdomain: names.previewSubdomain(key),
           }),
           "resource",
         );
@@ -183,8 +193,8 @@ export async function pangolin(options: {
         // Without `method`, Newt silently drops the target.
         await call("PUT", `/public-resource/${resourceId}/target`, {
           siteId,
-          ip: webContainerName(key),
-          port: 8080,
+          ip: names.containerName(key, route.service),
+          port: route.port,
           method: "http",
         });
       } catch (error) {

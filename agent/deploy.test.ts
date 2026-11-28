@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { PR_PREVIEW_RESOURCES, slugPreviewLimits } from "./config";
+import { ConfigError } from "./config";
 import {
   HEALTH_ATTEMPTS,
   PANGOLIN_RETRY_DELAYS_MS,
@@ -7,12 +7,15 @@ import {
   confirm,
   deploy,
 } from "./deploy";
-import { type ComposeTarget, setupInvocation } from "./docker";
+import { type ComposeTarget, type Prepared, previewInjection } from "./docker";
 import type { PreviewKey } from "./naming";
 import { PangolinError } from "./pangolin";
 import type { Action, DeploymentStatus, DockerProject } from "./planner";
 import type { RunResult } from "./run";
 import type { SlugProject } from "./slug-planner";
+import { exampleApp } from "./test-app";
+
+const APP = exampleApp();
 
 // The deploy and confirm sequences against fakes of Docker, GitHub and
 // Pangolin that record every call in one log, in order, so a test reads
@@ -48,7 +51,15 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
   let latest: (DeploymentStatus | undefined | Error)[] = ["queued"];
   let sleeps = 0;
   const queues = new Map<Step, RunResult[]>();
-  const result = (step: Step, target: ComposeTarget): Promise<RunResult> => {
+  // Each rendered file, by the target it was prepared from.
+  const prepared = new Map<Prepared, ComposeTarget>();
+  const targetOf = (file: Prepared) => {
+    const target = prepared.get(file);
+    if (target === undefined) throw new Error("not a prepared target");
+    return target;
+  };
+  const result = (step: Step, file: Prepared): Promise<RunResult> => {
+    const target = targetOf(file);
     targets.push(target);
     log.push(`docker ${step} ${step === "down" ? target.digests.api : target.sha.slice(0, 7)}`);
     const given = results[step];
@@ -60,6 +71,7 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
   };
   let pangolinErrors: unknown[] = [undefined];
   const services = {
+    app: APP,
     github: {
       setStatus: (id: number, state: string, description: string, url?: string) => {
         log.push(`status ${id} ${state} ${description}${url === undefined ? "" : ` ${url}`}`);
@@ -79,28 +91,36 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
       },
     },
     docker: {
-      down: (target: ComposeTarget) => result("down", target),
-      pull: (target: ComposeTarget) => result("pull", target),
-      setup: (target: ComposeTarget, email: string, password: string) => {
-        passwords.push(password);
-        log.push(`email ${email}`);
-        return result("setup", target);
+      prepare: (target: ComposeTarget) => {
+        const file: Prepared = { project: APP.names.projectName(target.key), file: "" };
+        prepared.set(file, target);
+        return Promise.resolve(file);
       },
-      seed: (target: ComposeTarget) => result("seed", target),
-      up: (target: ComposeTarget) => result("up", target),
-      health: (target: ComposeTarget) => result("health", target),
+      down: (file: Prepared) => result("down", file),
+      pull: (file: Prepared) => result("pull", file),
+      runCommand: (
+        file: Prepared,
+        invocation: { args: string[]; stdin?: string },
+        name: string,
+      ) => {
+        if (name === "setup") {
+          passwords.push(invocation.stdin?.trim() ?? "");
+          log.push(`email ${invocation.args[invocation.args.indexOf("--email") + 1]}`);
+        }
+        return result(name === "setup" ? "setup" : "seed", file);
+      },
+      up: (file: Prepared) => result("up", file),
+      health: (file: Prepared) => result("health", file),
       serviceStates: () =>
         Promise.resolve([
           { service: "api", state: "running", health: "unhealthy" },
           { service: "web", state: "running", health: "" },
         ]),
-      stop: (target: ComposeTarget) => {
-        log.push(`docker stop ${target.sha.slice(0, 7)}`);
+      stop: (file: Prepared) => {
+        log.push(`docker stop ${targetOf(file).sha.slice(0, 7)}`);
         return Promise.resolve();
       },
     },
-    resourcesFor: (key: PreviewKey) =>
-      typeof key === "number" ? PR_PREVIEW_RESOURCES : slugPreviewLimits({}).resources,
     readSecret: (name: string) => (name === "preview-password" ? PASSWORD : EMAIL),
     sleep: () => {
       sleeps++;
@@ -129,8 +149,7 @@ const previous: DockerProject = {
   sha: OLD_SHA,
   deployedAt: NOW,
   digests: { api: OLD_API, web: OLD_WEB },
-  api: "running",
-  web: "running",
+  services: { api: "running", web: "running" },
 };
 
 type PrDeploy = Extract<Action, { kind: "deploy" }>;
@@ -292,7 +311,7 @@ describe("deploy", () => {
     expect(fake.log.filter((line) => line === "docker health aaaaaaa")).toHaveLength(
       HEALTH_ATTEMPTS,
     );
-    expect(fake.log).toContain("status 7 failure health check failed (wget exited 1)");
+    expect(fake.log).toContain("status 7 failure health check failed (exited 1)");
   });
 
   test("a Pangolin failure gives a short fixed reason, never Pangolin's own text: a 409 is the host taken", async () => {
@@ -353,6 +372,29 @@ describe("deploy", () => {
     }
   });
 
+  test("a missing secret fails the seed command that needs it, its path only in the agent's log", async () => {
+    const fake = fakes();
+    fake.services.readSecret = () => {
+      throw new ConfigError("Can't read banki's secret preview-password in /run/secrets");
+    };
+
+    await deploy(deployAction(), fake.services);
+
+    expect(fake.log).toContain("status 7 failure setup: a secret is missing, see the agent's log");
+    expect(fake.log.join("\n")).not.toContain("/run/secrets");
+    expect(fake.log).not.toContain("docker up aaaaaaa");
+  });
+
+  test("a health check with no commit to report passes on its exit code alone", async () => {
+    const fake = fakes({ health: ok("OK") });
+    const app = exampleApp();
+    app.config.health = { ...app.config.health, commit: undefined };
+
+    await deploy(deployAction(), { ...fake.services, app });
+
+    expect(fake.log).toContain(`status 7 success deployed aaaaaaa ${URL}`);
+  });
+
   test("an unexpected error gives a fixed reason, and its text stays in the agent's log", async () => {
     const fake = fakes();
     fake.services.readSecret = () => {
@@ -363,28 +405,6 @@ describe("deploy", () => {
 
     expect(fake.log).toContain("status 7 failure agent error, see the agent's log");
     expect(fake.log.join("\n")).not.toContain("/run/secrets");
-  });
-});
-
-describe("setupInvocation", () => {
-  test("puts the Password on stdin only, never in the arguments", () => {
-    const { args, stdin } = setupInvocation(EMAIL, PASSWORD);
-
-    expect(stdin).toBe(`${PASSWORD}\n`);
-    expect(args.join(" ")).not.toContain(PASSWORD);
-    expect(args).toEqual([
-      "run",
-      "--rm",
-      "-T",
-      "api",
-      "bun",
-      "run",
-      "banki",
-      "setup",
-      "--email",
-      EMAIL,
-      "--password-stdin",
-    ]);
   });
 });
 
@@ -421,8 +441,7 @@ const slugPrevious: SlugProject = {
   sha: OLD_SHA,
   deployedAt: NOW,
   digests: { api: OLD_API, web: OLD_WEB },
-  api: "running",
-  web: "running",
+  services: { api: "running", web: "running" },
 };
 
 /** A Slug Preview's deploy, over the project its previous deploy made. */
@@ -462,11 +481,9 @@ describe("a Slug Preview's deploy", () => {
     ]);
     for (const target of fake.targets) {
       expect(target.key).toBe("blue");
-      expect(target.resources).toEqual({
-        apiMemory: "128m",
-        apiCpus: "0.5",
-        webMemory: "48m",
-        webCpus: "0.25",
+      expect(previewInjection(target).resources).toEqual({
+        api: { memory: "128m", cpus: "0.5" },
+        web: { memory: "48m", cpus: "0.25" },
       });
     }
   });
@@ -598,6 +615,11 @@ describe("a Slug Preview's deploy", () => {
     await deploy(deployAction(), fake.services);
 
     expect(fake.log).not.toContain("latest status 7");
-    for (const target of fake.targets) expect(target.resources).toEqual(PR_PREVIEW_RESOURCES);
+    for (const target of fake.targets) {
+      expect(previewInjection(target).resources).toEqual({
+        api: { memory: "256m", cpus: "1" },
+        web: { memory: "128m", cpus: "0.5" },
+      });
+    }
   });
 });

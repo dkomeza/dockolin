@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { ConfigError } from "./config";
 import { HEALTH_ATTEMPTS } from "./deploy";
-import { setupInvocation } from "./docker";
+import type { Prepared } from "./docker";
 import { deployLongLived, type LongLivedDeployAction } from "./long-lived-deploy";
-import type { LongLivedTarget, SnapshotCommand } from "./long-lived-docker";
-import type { LongLivedEnvironment } from "./naming";
+import type { Installation, LongLivedTarget, SnapshotCommand } from "./long-lived-docker";
 import type { RunResult } from "./run";
+import { exampleApp } from "./test-app";
 
-// An Edge or Production deploy against fakes of Docker and GitHub that record
+const APP = exampleApp();
+
+// A deploy of banki's Edge or Production against fakes of Docker and GitHub that record
 // every call in one log, in order, so a test reads exactly what the agent did
 // to the installation and its data, and what the Deployment ended up saying.
 
@@ -57,7 +59,15 @@ const short = (target: LongLivedTarget) => `${target.environment} ${target.sha.s
 function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
   const log: string[] = [];
   const setups: { email: string; password: string }[] = [];
+  const invocations: { args: string[]; stdin?: string }[] = [];
   const queues = new Map<Step, RunResult[]>();
+  // Each rendered file, by the target it was prepared from.
+  const prepared = new Map<Prepared, LongLivedTarget>();
+  const targetOf = (file: Prepared) => {
+    const target = prepared.get(file);
+    if (target === undefined) throw new Error("not a prepared target");
+    return target;
+  };
   const result = (step: Step, detail: string, fallback = ok()): Promise<RunResult> => {
     log.push(`docker ${step} ${detail}`.trim());
     const given = results[step];
@@ -68,6 +78,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
   };
   let secretError: Error | undefined;
   const services = {
+    app: APP,
     github: {
       setStatus: (id: number, state: string, description: string, url?: string) => {
         log.push(`status ${id} ${state} ${description}${url === undefined ? "" : ` ${url}`}`);
@@ -75,27 +86,50 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
       },
     },
     docker: {
-      down: (target: LongLivedTarget) => result("down", short(target)),
-      pull: (target: LongLivedTarget) => result("pull", short(target)),
-      setup: (target: LongLivedTarget, email: string, password: string) => {
-        setups.push({ email, password });
-        return result("setup", short(target));
+      prepare: (target: LongLivedTarget) => {
+        const file: Prepared = {
+          project: APP.names.longLivedProject(target.environment),
+          file: "",
+        };
+        prepared.set(file, target);
+        return Promise.resolve(file);
       },
-      seed: (target: LongLivedTarget) => result("seed", short(target)),
-      up: (target: LongLivedTarget) => result("up", short(target)),
-      health: (target: LongLivedTarget) => result("health", short(target), healthy(target.sha)),
+      down: (file: Prepared) => result("down", short(targetOf(file))),
+      pull: (file: Prepared) => result("pull", short(targetOf(file))),
+      runCommand: (
+        file: Prepared,
+        invocation: { args: string[]; stdin?: string },
+        name: string,
+      ) => {
+        invocations.push(invocation);
+        if (name === "setup") {
+          setups.push({
+            email: invocation.args[invocation.args.indexOf("--email") + 1] ?? "",
+            password: invocation.stdin?.trim() ?? "",
+          });
+        }
+        return result(name === "setup" ? "setup" : "seed", short(targetOf(file)));
+      },
+      up: (file: Prepared) => result("up", short(targetOf(file))),
+      health: (file: Prepared) => {
+        const target = targetOf(file);
+        return result("health", short(target), healthy(target.sha));
+      },
       serviceStates: () =>
         Promise.resolve([
           { service: "api", state: "running", health: "unhealthy" },
           { service: "web", state: "created", health: "" },
         ]),
-      stop: (target: LongLivedTarget) => result("stop", target.environment),
-      createVolume: (environment: LongLivedEnvironment, deploymentId: number) =>
-        result("volume create", `${environment} ${deploymentId}`),
-      removeVolume: (environment: LongLivedEnvironment) => result("volume rm", environment),
-      snapshot: (environment: LongLivedEnvironment, command: SnapshotCommand) => {
+      stop: (file: Prepared) => result("stop", targetOf(file).environment),
+      createVolume: (installation: Installation, deploymentId: number) =>
+        result("volume create", `${installation.environment} ${deploymentId}`),
+      removeVolume: (installation: Installation) => result("volume rm", installation.environment),
+      snapshot: (installation: Installation, command: SnapshotCommand) => {
         const [name, id] = command;
-        return result(`snapshot ${name}`, `${environment}${id === undefined ? "" : ` ${id}`}`);
+        return result(
+          `snapshot ${name}`,
+          `${installation.environment}${id === undefined ? "" : ` ${id}`}`,
+        );
       },
       removeImage: (ref: string) => result("image rm", ref),
     },
@@ -108,6 +142,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
   return {
     log,
     setups,
+    invocations,
     services,
     failSecrets: (error: Error) => {
       secretError = error;
@@ -232,7 +267,7 @@ describe("a failed deploy", () => {
       "docker snapshot restore edge 9",
       "docker up edge bbbbbbb",
       "docker health edge bbbbbbb",
-      "status 9 failure health check failed (wget exited 1), rolled back to bbbbbbb",
+      "status 9 failure health check failed (exited 1), rolled back to bbbbbbb",
     ]);
   });
 
@@ -326,7 +361,7 @@ describe("a failed deploy", () => {
 
 describe("a first boot", () => {
   test("on Edge, creates the volume, sets up with the Password on stdin only, seeds, and starts", async () => {
-    const { log, setups, services } = fakes();
+    const { log, setups, invocations, services } = fakes();
 
     await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
 
@@ -342,11 +377,11 @@ describe("a first boot", () => {
       `docker image rm ${STALE}`,
     ]);
     expect(setups).toEqual([{ email: EMAIL, password: PASSWORD }]);
-    // The real invocation: the Password goes in on stdin, never in argv.
-    const invocation = setupInvocation(EMAIL, PASSWORD);
-    expect(invocation.args).not.toContain(PASSWORD);
-    expect(invocation.args).toContain("--password-stdin");
-    expect(invocation.stdin).toBe(`${PASSWORD}\n`);
+    // The real invocation, from Edge's seed in the deploy config: the
+    // Password goes in on stdin, never in argv.
+    expect(invocations.every((invocation) => !invocation.args.includes(PASSWORD))).toBe(true);
+    expect(invocations[0]?.args).toContain("--password-stdin");
+    expect(invocations[0]?.stdin).toBe(`${PASSWORD}\n`);
   });
 
   test("on Production, neither sets up nor seeds: it starts empty for the Maintainer's Setup", async () => {
@@ -424,7 +459,7 @@ describe("a first boot", () => {
     expect(log.slice(-3)).toEqual([
       "docker down edge aaaaaaa",
       "docker volume rm edge",
-      "status 9 failure no Edge Email or Password, run deploy/long-lived/bootstrap",
+      "status 9 failure setup: a secret is missing, see the agent's log",
     ]);
   });
 });
@@ -434,7 +469,7 @@ const reset = (overrides: Partial<LongLivedDeployAction> = {}) =>
 
 describe("a Reset of Edge", () => {
   test("on a kept volume, stops, takes the Snapshot, clears, sets up with the Password on stdin only, seeds, and starts", async () => {
-    const { log, setups, services } = fakes();
+    const { log, setups, invocations, services } = fakes();
 
     await deployLongLived(reset(), services);
 
@@ -455,9 +490,8 @@ describe("a Reset of Edge", () => {
     ]);
     expect(setups).toEqual([{ email: EMAIL, password: PASSWORD }]);
     // The real invocation: the Password goes in on stdin, never in argv.
-    const invocation = setupInvocation(EMAIL, PASSWORD);
-    expect(invocation.args).not.toContain(PASSWORD);
-    expect(invocation.stdin).toBe(`${PASSWORD}\n`);
+    expect(invocations.every((invocation) => !invocation.args.includes(PASSWORD))).toBe(true);
+    expect(invocations[0]?.stdin).toBe(`${PASSWORD}\n`);
   });
 
   test("an interrupted one is retried from its start, keeping its existing Snapshot", async () => {
@@ -555,7 +589,7 @@ describe("a Reset of Edge", () => {
 
     expect(log).toContain("docker snapshot restore edge 9");
     expect(log.at(-1)).toBe(
-      "status 9 failure no Edge Email or Password, run deploy/long-lived/bootstrap, rolled back to bbbbbbb",
+      "status 9 failure setup: a secret is missing, see the agent's log, rolled back to bbbbbbb",
     );
   });
 

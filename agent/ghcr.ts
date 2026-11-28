@@ -1,9 +1,9 @@
-import { IMAGES, imageTag, type PreviewKey, projectName, shortSha } from "./naming";
+import { imageTag, type PreviewKey, shortSha } from "./naming";
 import { asObject, asString, parseJson } from "./parse";
 import type { ImageDigests } from "./planner";
 
-// The GHCR adapter: whether CI has pushed both images of a Preview's commit, and
-// their digests. Reads are anonymous (the packages are public): a pull token
+// The GHCR adapter: whether CI has pushed every built service's image of a
+// Preview's commit, and their digests. Reads are anonymous (the packages are public): a pull token
 // from the registry's token endpoint, then a manifest HEAD, whose
 // Docker-Content-Digest the Preview then pulls by.
 
@@ -19,22 +19,44 @@ const MANIFEST_TYPES = [
 ].join(", ");
 
 /**
- * Both images' digests for `pr-<N>-<sha>` or `slug-<slug>-<sha>`, or
- * undefined when GHCR answered that either is missing (a 404). Any other
- * failure throws, also when one image is missing and the other's lookup
- * failed: only an answer confirms an image missing.
+ * Each image's digest for `pr-<N>-<sha>` or `slug-<slug>-<sha>`, by service,
+ * or undefined when GHCR answered that any is missing (a 404). Any other
+ * failure throws, also when one image is missing and another's lookup
+ * failed: only an answer confirms an image missing. `images` are
+ * `ghcr.io/<owner>/<name>`, by service.
  */
 export async function resolveDigests(
+  images: Record<string, string>,
   key: PreviewKey,
   sha: string,
+  fetchFn: Fetch = fetch,
 ): Promise<ImageDigests | undefined> {
   const tag = imageTag(key, sha);
-  const [api, web] = await Promise.all([digestOf(IMAGES.api, tag), digestOf(IMAGES.web, tag)]);
-  return api === undefined || web === undefined ? undefined : { api, web };
+  const found = await Promise.all(
+    Object.entries(images).map(
+      async ([service, image]) =>
+        [service, await digestOf(repositoryOf(image), tag, fetchFn)] as const,
+    ),
+  );
+  const digests: ImageDigests = {};
+  for (const [service, digest] of found) {
+    if (digest === undefined) return undefined;
+    digests[service] = digest;
+  }
+  return digests;
 }
 
-async function digestOf(repository: string, tag: string): Promise<string | undefined> {
-  const tokenRes = await fetch(
+type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+
+/** `owner/name` of `ghcr.io/owner/name`, as the registry's API names it. */
+const repositoryOf = (image: string) => image.replace(/^ghcr\.io\//, "");
+
+async function digestOf(
+  repository: string,
+  tag: string,
+  fetchFn: Fetch,
+): Promise<string | undefined> {
+  const tokenRes = await fetchFn(
     `${REGISTRY}/token?service=ghcr.io&scope=repository:${repository}:pull`,
     { signal: AbortSignal.timeout(TIMEOUT_MS) },
   );
@@ -44,7 +66,7 @@ async function digestOf(repository: string, tag: string): Promise<string | undef
     "GHCR token.token",
   );
 
-  const res = await fetch(`${REGISTRY}/v2/${repository}/manifests/${tag}`, {
+  const res = await fetchFn(`${REGISTRY}/v2/${repository}/manifests/${tag}`, {
     method: "HEAD",
     headers: { Authorization: `Bearer ${token}`, Accept: MANIFEST_TYPES },
     signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -69,16 +91,17 @@ async function digestOf(repository: string, tag: string): Promise<string | undef
  * waiting, not every other.
  */
 export async function lookUp(
+  app: { images: Record<string, string>; projectName: (key: PreviewKey) => string },
   key: PreviewKey,
   sha: string,
   resolve: typeof resolveDigests = resolveDigests,
 ): Promise<{ digests: ImageDigests } | "missing" | "failed"> {
   try {
-    const digests = await resolve(key, sha);
+    const digests = await resolve(app.images, key, sha);
     return digests === undefined ? "missing" : { digests };
   } catch (error) {
     console.error(
-      `${projectName(key)}: couldn't look up the images of ${shortSha(sha)}, so they count as not ready: ${error instanceof Error ? error.message : String(error)}`,
+      `${app.projectName(key)}: couldn't look up the images of ${shortSha(sha)}, so they count as not ready: ${error instanceof Error ? error.message : String(error)}`,
     );
     return "failed";
   }

@@ -1,4 +1,4 @@
-import { prFromHost, projectName, REPO } from "./naming";
+import type { Names } from "./naming";
 
 // The reconcile loop's one decision: given what Docker, GitHub, GHCR and
 // Pangolin say right now, and the time, which actions bring the Previews in
@@ -16,7 +16,8 @@ export type PullRequest = {
   author: string;
 };
 
-export type ImageDigests = { api: string; web: string };
+/** Each built service's image digest, `sha256:…`, by service. */
+export type ImageDigests = Record<string, string>;
 
 /**
  * A container's state, or `missing` when the project has none for that
@@ -26,7 +27,7 @@ export type ImageDigests = { api: string; web: string };
 export type ServiceState = "running" | "restarting" | "paused" | "stopped" | "missing";
 
 /**
- * A Compose project `banki-pr-<N>`, found from any of its containers, volumes
+ * A Compose project `<app>-pr-<N>`, found from any of its containers, volumes
  * or networks. The labels come from whichever of those carry them.
  */
 export type DockerProject = {
@@ -35,8 +36,8 @@ export type DockerProject = {
   deployedAt: Date | undefined;
   /** The images it was deployed from, so a teardown can remove them. */
   digests: ImageDigests | undefined;
-  api: ServiceState;
-  web: ServiceState;
+  /** The state of each of its template's services. */
+  services: Record<string, ServiceState>;
 };
 
 export type DeploymentStatus =
@@ -48,7 +49,7 @@ export type DeploymentStatus =
   | "error"
   | "inactive";
 
-/** A `preview` Deployment, with the PR from its `payload.pr`. */
+/** A PR Preview's Deployment, with the PR from its `payload.pr`. */
 export type Deployment = {
   id: number;
   pr: number;
@@ -78,7 +79,17 @@ export type PangolinResource = {
  */
 export type Limits = { cap: number; idleDays: number };
 
+/** What the PR planner needs to know of the app. */
+export type PreviewApp = {
+  /** `owner/name`: only its own branches' PRs get a Preview. */
+  repo: string;
+  names: Names;
+  /** The service Pangolin routes to: its resource exists while that one runs. */
+  routed: string;
+};
+
 export type PlanInput = {
+  app: PreviewApp;
   /** Every open pull request, targets or not. */
   pullRequests: PullRequest[];
   projects: DockerProject[];
@@ -159,26 +170,30 @@ export type Action =
  * workflow, so a PR gets one exactly when CI builds its images. Fork PRs'
  * code must never run on the home server, and Dependabot's PRs get no images.
  */
-const isTarget = (pull: PullRequest) =>
-  pull.headRepo?.toLowerCase() === REPO.toLowerCase() && pull.author !== "dependabot[bot]";
+const isTarget = (repo: string) => (pull: PullRequest) =>
+  pull.headRepo?.toLowerCase() === repo.toLowerCase() && pull.author !== "dependabot[bot]";
 
 export type OwnedResource = { pr: number; resourceId: number; orphan: boolean };
 
 /**
  * The resources the agent owns: exactly a Preview's host name, and either a
  * target on the Previews site, or no targets at all and the agent's name for
- * it, `banki-pr-<N>`. That last kind is an orphan: the agent created it but
+ * it, `<app>-pr-<N>`. That last kind is an orphan: the agent created it but
  * was cut short before its target. Pangolin's own search is a substring
  * match, so it is never trusted; every other resource is left alone.
  */
-export function ownedResources(resources: PangolinResource[], siteId: number): OwnedResource[] {
+export function ownedResources(
+  resources: PangolinResource[],
+  siteId: number,
+  names: Names,
+): OwnedResource[] {
   return resources.flatMap((resource): OwnedResource[] => {
-    const pr = prFromHost(resource.fullDomain);
+    const pr = names.prFromHost(resource.fullDomain);
     if (pr === undefined) return [];
     if (resource.siteIds.includes(siteId)) {
       return [{ pr, resourceId: resource.resourceId, orphan: false }];
     }
-    if (!resource.hasTargets && resource.name === projectName(pr)) {
+    if (!resource.hasTargets && resource.name === names.projectName(pr)) {
       return [{ pr, resourceId: resource.resourceId, orphan: true }];
     }
     return [];
@@ -199,10 +214,10 @@ export function plan(input: PlanInput): Action[] {
 
 export function planParts(input: PlanInput): PlanParts<Action> {
   const targets = new Map(
-    input.pullRequests.filter(isTarget).map((pull) => [pull.number, pull] as const),
+    input.pullRequests.filter(isTarget(input.app.repo)).map((pull) => [pull.number, pull] as const),
   );
   const projectOf = new Map(input.projects.map((project) => [project.pr, project] as const));
-  const owned = ownedResources(input.resources, input.siteId);
+  const owned = ownedResources(input.resources, input.siteId, input.app.names);
 
   // An open PR's Preview goes once it has gone idle, whatever its state. One
   // whose Deployment already says it was evicted or went idle is torn down
@@ -267,12 +282,7 @@ export function planParts(input: PlanInput): PlanParts<Action> {
     // never recorded. Taking a healthy Preview down again would repeat every
     // loop for as long as GitHub refuses the write.
     const project = projectOf.get(pull.number);
-    if (
-      project !== undefined &&
-      project.sha === pull.headSha &&
-      project.api === "running" &&
-      project.web === "running"
-    ) {
+    if (project !== undefined && project.sha === pull.headSha && isUp(project)) {
       confirms.push({
         kind: "confirm",
         pr: pull.number,
@@ -354,7 +364,7 @@ export function planParts(input: PlanInput): PlanParts<Action> {
       .toSorted(byLastDeploy);
     const needs = freeing.slice(0, Math.max(0, freeing.length - spare));
     deploysMakingRoom.push({ ...action, needs: needs.map((project) => project.pr) });
-    running = [...staying, deployed(action)];
+    running = [...staying, deployed(action, input.app.routed)];
   }
 
   // A resource exists exactly while its PR is an open target, its `web` runs
@@ -363,7 +373,7 @@ export function planParts(input: PlanInput): PlanParts<Action> {
   const removing = new Set([...idle, ...evictions].map((action) => action.pr));
   const gone = new Set([...finishing.map((project) => project.pr), ...removing]);
   const wantsResource = (pr: number) =>
-    targets.has(pr) && projectOf.get(pr)?.web === "running" && !gone.has(pr);
+    targets.has(pr) && projectOf.get(pr)?.services[input.app.routed] === "running" && !gone.has(pr);
 
   // An orphan routes nowhere and holds its host, so it always goes, and a
   // wanted PR gets a whole resource again below.
@@ -415,10 +425,16 @@ export function planParts(input: PlanInput): PlanParts<Action> {
  * failed one (stopped), one stopped by hand, and a leftover volume don't.
  * Only `running` itself is up, for a confirm or a resource.
  */
-export const holdsRoom = (project: Pick<DockerProject, "api" | "web">) =>
-  [project.api, project.web].some(
+export const holdsRoom = (project: Pick<DockerProject, "services">) =>
+  Object.values(project.services).some(
     (state) => state === "running" || state === "restarting" || state === "paused",
   );
+
+/** Whether every service of its template runs: a deploy got as far as `up`. */
+export const isUp = (project: Pick<DockerProject, "services">) => {
+  const states = Object.values(project.services);
+  return states.length > 0 && states.every((state) => state === "running");
+};
 
 /** Oldest last deploy first, a missing label oldest of all; a tie goes to the lower PR. */
 const byLastDeploy = (a: DockerProject, b: DockerProject) =>
@@ -431,14 +447,13 @@ const isIdle = (project: DockerProject, input: PlanInput) =>
 
 const DAY_MS = 86_400_000;
 
-/** The project a deploy leaves running, if it succeeds. */
-const deployed = (action: Extract<Action, { kind: "deploy" }>): DockerProject => ({
+/** The project a deploy leaves running, if it succeeds: as far as the cap counts, its routed service. */
+const deployed = (action: Extract<Action, { kind: "deploy" }>, routed: string): DockerProject => ({
   pr: action.pr,
   sha: action.sha,
   deployedAt: action.deployedAt,
   digests: action.digests,
-  api: "running",
-  web: "running",
+  services: { [routed]: "running" },
 });
 
 /** Removing the project of an open PR: its Deployment marked first, then its resources and itself. */
@@ -517,7 +532,7 @@ const newestFirst = (deployments: Deployment[]) =>
  */
 export function imagesToCheck(input: Omit<PlanInput, "images">): { pr: number; sha: string }[] {
   return input.pullRequests
-    .filter(isTarget)
+    .filter(isTarget(input.app.repo))
     .filter((pull) => {
       const head = headDeployment(input.deployments, pull);
       return head !== undefined && isWaiting(head);
@@ -526,7 +541,7 @@ export function imagesToCheck(input: Omit<PlanInput, "images">): { pr: number; s
 }
 
 /**
- * Whether the loop, reading the `preview` Deployments newest first, has read
+ * Whether the loop, reading the PR Previews' Deployments newest first, has read
  * enough to plan, so it can stop paging: every target's head has a
  * Deployment among those read, so does every target's Preview at its SHA
  * (an eviction or idle removal marks that Deployment first, and once the
@@ -539,12 +554,13 @@ export function imagesToCheck(input: Omit<PlanInput, "images">): { pr: number; s
  * or an older one it superseded. {@link isFullReadLoop} loops read them all.
  */
 export function readEnoughDeployments(
+  repo: string,
   pullRequests: PullRequest[],
   projects: DockerProject[],
   read: Deployment[],
   lastPage: Deployment[],
 ): boolean {
-  const targets = pullRequests.filter(isTarget);
+  const targets = pullRequests.filter(isTarget(repo));
   const wanted = [
     ...targets.map((pull) => ({ pr: pull.number, sha: pull.headSha })),
     ...projects.flatMap((project) =>
@@ -564,7 +580,7 @@ export function readEnoughDeployments(
 export const FULL_READ_EVERY = 20;
 
 /**
- * Whether loop number `loop` (0 is the agent's first) reads every `preview`
+ * Whether loop number `loop` (0 is the agent's first) reads every
  * Deployment instead of stopping at {@link readEnoughDeployments}: the first,
  * then every 20th, about every 10 minutes. So a Deployment deep in history
  * that isn't inactive yet still gets marked, at the latest 10 minutes late.

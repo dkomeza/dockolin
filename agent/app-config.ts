@@ -1,0 +1,582 @@
+import { isRecord } from "./parse";
+
+// What the agent knows of an app (BAN-109). Two halves, from two places:
+//
+// - The server's list of apps (`apps`, written by `bootstrap`): each app's
+//   name, its repo and its secrets directory. Only whoever runs the server
+//   writes it, so the name every Docker object and label of the app carries
+//   can't be claimed by another app's repo.
+// - The app's deploy config, `.dockolin/deploy.yaml` on its `main`, with its
+//   Compose templates beside it: everything else, read on every loop. A PR
+//   branch's copy is never read, so a PR can't change how it is deployed.
+//
+// Both are checked here, field by field. Anything unexpected, an unknown key
+// included, is refused with the path of what is wrong, so a typo fails loudly
+// instead of being ignored.
+
+/** A deploy config or app list that can't be used; the message says where and why. */
+export class AppConfigError extends Error {
+  override name = "AppConfigError";
+}
+
+/** Where an app keeps its deploy config on `main`. */
+export const DEPLOY_CONFIG_PATH = ".dockolin/deploy.yaml";
+
+/** The templates' paths when the config names none. */
+export const DEFAULT_TEMPLATES = {
+  preview: ".dockolin/preview.compose.yaml",
+  longLived: ".dockolin/long-lived.compose.yaml",
+} as const;
+
+// ---------------------------------------------------------------------------
+// The server's list of apps.
+
+/** One line of the server's list of apps. */
+export type AppEntry = {
+  /** The app's name, which every project, volume and label of it starts with. */
+  name: string;
+  /** `owner/name` on GitHub. */
+  repo: string;
+  /** The directory, inside the agent's container, of the app's own secret files. */
+  secretsDir: string;
+  /** The external networks the app's templates may join, such as its Previews' Newt's. */
+  networks: string[];
+};
+
+/**
+ * Lowercase letters and digits, from a letter: no hyphen, so one app's
+ * `<name>-` prefix is never the start of another's (`a-slug-x` would be both
+ * app `a`'s Slug Preview `slug-x` and app `a-slug`'s `x`), and no dot, so its
+ * `<name>.` label prefix is its own.
+ */
+const APP_NAME = /^[a-z][a-z0-9]{0,29}$/;
+const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+
+/**
+ * The server's list of apps: one app per line, `<name> <owner/repo>
+ * <secrets dir> [<network>,…]`, separated by spaces: the last, if given, the
+ * external networks its templates may join. Blank lines and `#` comments are
+ * skipped. Names and repos must each be unique.
+ */
+export function parseAppList(text: string): AppEntry[] {
+  const apps: AppEntry[] = [];
+  for (const [index, raw] of text.split("\n").entries()) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (line === "") continue;
+    const where = `apps line ${index + 1}`;
+    const fields = line.split(/\s+/);
+    if (fields.length !== 3 && fields.length !== 4) {
+      throw new AppConfigError(
+        `${where}: expected "<name> <owner/repo> <secrets dir> [<network>,…]", got ${JSON.stringify(line)}`,
+      );
+    }
+    const [name = "", repo = "", secretsDir = "", networkList] = fields;
+    const networks = networkList === undefined ? [] : networkList.split(",");
+    const badNetwork = networks.find((network) => !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(network));
+    if (badNetwork !== undefined) {
+      throw new AppConfigError(`${where}: ${JSON.stringify(badNetwork)} isn't a network's name`);
+    }
+    if (!APP_NAME.test(name)) {
+      throw new AppConfigError(
+        `${where}: the name ${JSON.stringify(name)} isn't lowercase letters and digits from a letter`,
+      );
+    }
+    if (!REPO.test(repo)) {
+      throw new AppConfigError(`${where}: ${JSON.stringify(repo)} isn't an owner/name repo`);
+    }
+    if (!secretsDir.startsWith("/")) {
+      throw new AppConfigError(`${where}: the secrets directory ${secretsDir} isn't absolute`);
+    }
+    if (apps.some((app) => app.name === name)) {
+      throw new AppConfigError(`${where}: the name ${name} is taken by an earlier line`);
+    }
+    if (apps.some((app) => app.repo.toLowerCase() === repo.toLowerCase())) {
+      throw new AppConfigError(`${where}: ${repo} is listed twice`);
+    }
+    apps.push({ name, repo, secretsDir: secretsDir.replace(/\/+$/, ""), networks });
+  }
+  return apps;
+}
+
+// ---------------------------------------------------------------------------
+// The deploy config.
+
+/** A secret file of the app's, read from its secrets directory when the command runs. */
+export type SecretRef = { secret: string };
+
+/** One command run in a one-off container of a service: a seed step. */
+export type Command = {
+  /** What a failure is called in the Deployment's status: `<name> exited 1`. */
+  name: string;
+  service: string;
+  command: (string | SecretRef)[];
+  /** Written to the command's stdin, the only place a real secret should go. */
+  stdin: SecretRef | undefined;
+};
+
+/** Each service's memory and CPU limits, as Compose's `mem_limit` and `cpus` take them. */
+export type Resources = Record<string, { memory: string; cpus: string }>;
+
+export type PrPool = {
+  /** The GitHub Deployments environment its Deployments report to. */
+  environment: string;
+  cap: number;
+  idleDays: number;
+  resources: Resources;
+};
+
+export type SlugPool = {
+  environment: string;
+  cap: number;
+  /** Names no Slug may take, on top of the agent's own list. */
+  reserved: string[];
+  resources: Resources;
+};
+
+export type PreviewsConfig = {
+  /** The template's path in the repo. */
+  template: string;
+  /** Run once on a fresh Preview, before it starts. */
+  seed: Command[];
+  pr: PrPool | undefined;
+  slug: SlugPool | undefined;
+};
+
+/** How a long-lived installation's data is saved before each deploy and put back on a failure. */
+export type SnapshotStrategy = {
+  strategy: "sqlite";
+  /** The database file, at the data volume's root. */
+  database: string;
+  /** The `uid:gid` that owns the data volume's files. */
+  user: string;
+};
+
+export type LongLivedEnvironment = {
+  /** The GitHub Deployments environment, and the installation's name: `<app>-<name>`. */
+  name: string;
+  /** Its host: the app's domain, or one name under it. */
+  host: string;
+  /** Whether a Deployment with `reset: true` in its payload clears its data and seeds it again. */
+  resettable: boolean;
+  /** Run on its first boot, and after a Reset clears its data. */
+  seed: Command[];
+  /** Interpolation variables its template may use, beside the agent's own. */
+  variables: Record<string, string>;
+};
+
+export type LongLivedConfig = {
+  template: string;
+  snapshot: SnapshotStrategy;
+  resources: Resources;
+  /** In deploy order: when two have a deploy waiting, the first goes first. */
+  environments: LongLivedEnvironment[];
+};
+
+export type DeployConfig = {
+  /** Previews live at `pr-<N>.<domain>` and `<slug>.<domain>`. */
+  domain: string;
+  /** The images CI builds, by service: `ghcr.io/<owner>/<name>`, tagged per build. */
+  services: Record<string, { image: string }>;
+  /** The service and port Pangolin routes a Preview's host to. */
+  route: { service: string; port: number };
+  /** A command run in a service; it must exit 0, and, with `commit`, print JSON whose `commit` field is the deployed commit. */
+  health: { service: string; command: string[]; commit: string | undefined };
+  previews: PreviewsConfig | undefined;
+  longLived: LongLivedConfig | undefined;
+};
+
+const SERVICE = /^[a-z][a-z0-9_-]{0,30}$/;
+const SECRET = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** A long-lived environment names a Docker project and volume too, so it is stricter. */
+const LONG_LIVED_NAME = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
+const DOMAIN = /^(?=.{1,200}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const GHCR_IMAGE = /^ghcr\.io\/[a-z0-9-]+\/[a-z0-9._/-]+$/;
+const MEMORY = /^([1-9][0-9]*)([mg])$/;
+const CPUS = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
+const VARIABLE = /^[A-Z][A-Z0-9_]{0,63}$/;
+/** Variables that would steer the agent, Compose or Docker while it renders, rather than the template. */
+const RESERVED_VARIABLE =
+  /^(?:DOCKOLIN_|COMPOSE_|DOCKER_|BUILDKIT_|BUILDX_|XDG_)|^(?:PATH|HOME|TMPDIR|USER|SHELL|PWD)$/;
+const DATABASE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const USER = /^[0-9]+:[0-9]+$/;
+/** Docker's smallest memory limit. */
+const MIN_MEMORY_MB = 6;
+
+/** Reads an object's fields, refusing any it doesn't know. */
+class Fields {
+  constructor(
+    readonly value: Record<string, unknown>,
+    readonly at: string,
+  ) {}
+
+  static of(value: unknown, at: string, known: string[]): Fields {
+    if (!isRecord(value)) throw new AppConfigError(`${at}: expected a mapping`);
+    const unknown = Object.keys(value).filter((key) => !known.includes(key));
+    if (unknown.length > 0) {
+      throw new AppConfigError(
+        `${at}: unknown ${unknown.length === 1 ? "key" : "keys"} ${unknown.join(", ")} (expected ${known.join(", ")})`,
+      );
+    }
+    return new Fields(value, at);
+  }
+
+  path = (key: string) => (this.at === "" ? key : `${this.at}.${key}`);
+
+  has = (key: string) => this.value[key] !== undefined && this.value[key] !== null;
+
+  string(key: string, pattern?: RegExp, expected?: string): string {
+    const value = this.value[key];
+    if (typeof value !== "string" || value === "") {
+      throw new AppConfigError(`${this.path(key)}: expected ${expected ?? "a string"}`);
+    }
+    if (pattern !== undefined && !pattern.test(value)) {
+      throw new AppConfigError(
+        `${this.path(key)}: ${JSON.stringify(value)} isn't ${expected ?? `like ${String(pattern)}`}`,
+      );
+    }
+    return value;
+  }
+
+  optionalString(key: string, pattern: RegExp, expected: string): string | undefined {
+    return this.has(key) ? this.string(key, pattern, expected) : undefined;
+  }
+
+  positive(key: string, whole: boolean): number {
+    const value = this.value[key];
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      (whole && !Number.isInteger(value))
+    ) {
+      throw new AppConfigError(
+        `${this.path(key)}: expected a positive ${whole ? "whole number" : "number"}`,
+      );
+    }
+    return value;
+  }
+
+  boolean(key: string, fallback: boolean): boolean {
+    if (!this.has(key)) return fallback;
+    const value = this.value[key];
+    if (typeof value !== "boolean")
+      throw new AppConfigError(`${this.path(key)}: expected true or false`);
+    return value;
+  }
+
+  list(key: string): unknown[] {
+    if (!this.has(key)) return [];
+    const value = this.value[key];
+    if (!Array.isArray(value)) throw new AppConfigError(`${this.path(key)}: expected a list`);
+    return value;
+  }
+
+  mapping(key: string): Record<string, unknown> {
+    if (!this.has(key)) return {};
+    const value = this.value[key];
+    if (!isRecord(value)) throw new AppConfigError(`${this.path(key)}: expected a mapping`);
+    return value;
+  }
+}
+
+/** The app's deploy config, from the YAML text of {@link DEPLOY_CONFIG_PATH}. */
+export function parseDeployConfig(text: string): DeployConfig {
+  let parsed: unknown;
+  try {
+    parsed = Bun.YAML.parse(text);
+  } catch (error) {
+    throw new AppConfigError(
+      `${DEPLOY_CONFIG_PATH} isn't YAML: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return checkDeployConfig(parsed);
+}
+
+/** The deploy config, checked: see {@link parseDeployConfig}. */
+export function checkDeployConfig(value: unknown): DeployConfig {
+  const top = Fields.of(value, "", [
+    "domain",
+    "services",
+    "route",
+    "health",
+    "previews",
+    "longLived",
+  ]);
+  const domain = top.string("domain", DOMAIN, "a lowercase domain, such as app.example.com");
+
+  const servicesValue = top.mapping("services");
+  const services: DeployConfig["services"] = {};
+  for (const [name, service] of Object.entries(servicesValue)) {
+    const at = `services.${name}`;
+    if (!SERVICE.test(name)) {
+      throw new AppConfigError(`${at}: a service name is lowercase letters, digits, - and _`);
+    }
+    const fields = Fields.of(service, at, ["image"]);
+    services[name] = {
+      image: fields.string(
+        "image",
+        GHCR_IMAGE,
+        "an image on GHCR, such as ghcr.io/owner/app-api, with no tag",
+      ),
+    };
+  }
+  const serviceNames = Object.keys(services);
+  if (serviceNames.length === 0) {
+    throw new AppConfigError(
+      "services: expected at least one service, with the image CI builds for it",
+    );
+  }
+
+  const routeFields = Fields.of(top.value.route, "route", ["service", "port"]);
+  const route = {
+    service: routeFields.string("service", SERVICE, "a service name"),
+    port: routeFields.positive("port", true),
+  };
+  if (route.port > 65_535) throw new AppConfigError("route.port: expected a port, 1 to 65535");
+
+  const healthFields = Fields.of(top.value.health, "health", ["service", "command", "commit"]);
+  const healthCommand = healthFields.list("command");
+  if (healthCommand.length === 0 || !healthCommand.every((arg) => typeof arg === "string")) {
+    throw new AppConfigError(
+      "health.command: expected a list of strings, the command and its arguments",
+    );
+  }
+  const health = {
+    service: healthFields.string("service", SERVICE, "a service name"),
+    command: healthCommand.filter((arg) => typeof arg === "string"),
+    commit: healthFields.optionalString("commit", /^[A-Za-z_][A-Za-z0-9_]*$/, "a JSON field name"),
+  };
+
+  const previews = top.has("previews")
+    ? checkPreviews(top.value.previews, serviceNames)
+    : undefined;
+  const longLived = top.has("longLived")
+    ? checkLongLived(top.value.longLived, domain, serviceNames)
+    : undefined;
+  if (previews === undefined && longLived === undefined) {
+    throw new AppConfigError("expected previews, longLived or both: there is nothing to deploy");
+  }
+
+  const environments = [
+    previews?.pr?.environment,
+    previews?.slug?.environment,
+    ...(longLived?.environments.map((environment) => environment.name) ?? []),
+  ].filter((name) => name !== undefined);
+  const repeated = environments.find((name, index) => environments.indexOf(name) !== index);
+  if (repeated !== undefined) {
+    throw new AppConfigError(`the environment ${repeated} is used twice: each pool needs its own`);
+  }
+
+  return { domain, services, route, health, previews, longLived };
+}
+
+function checkPreviews(value: unknown, services: string[]): PreviewsConfig {
+  const fields = Fields.of(value, "previews", ["template", "seed", "pr", "slug"]);
+  const pr = fields.has("pr") ? checkPrPool(fields.value.pr, services) : undefined;
+  const slug = fields.has("slug") ? checkSlugPool(fields.value.slug, services) : undefined;
+  if (pr === undefined && slug === undefined) {
+    throw new AppConfigError("previews: expected pr, slug or both");
+  }
+  return {
+    template: templatePath(fields, DEFAULT_TEMPLATES.preview),
+    seed: commands(fields, "seed"),
+    pr,
+    slug,
+  };
+}
+
+function checkPrPool(value: unknown, services: string[]): PrPool {
+  const fields = Fields.of(value, "previews.pr", ["environment", "cap", "idleDays", "resources"]);
+  return {
+    environment: fields.string("environment", ENVIRONMENT, "a GitHub environment name"),
+    cap: fields.positive("cap", true),
+    idleDays: fields.positive("idleDays", false),
+    resources: resources(fields, services),
+  };
+}
+
+function checkSlugPool(value: unknown, services: string[]): SlugPool {
+  const fields = Fields.of(value, "previews.slug", ["environment", "cap", "reserved", "resources"]);
+  const reserved = fields.list("reserved").map((name, index) => {
+    if (typeof name !== "string" || !LABEL.test(name)) {
+      throw new AppConfigError(`previews.slug.reserved[${index}]: expected a lowercase host name`);
+    }
+    return name;
+  });
+  return {
+    environment: fields.string("environment", ENVIRONMENT, "a GitHub environment name"),
+    cap: fields.positive("cap", true),
+    reserved,
+    resources: resources(fields, services),
+  };
+}
+
+function checkLongLived(value: unknown, domain: string, services: string[]): LongLivedConfig {
+  const fields = Fields.of(value, "longLived", [
+    "template",
+    "snapshot",
+    "resources",
+    "environments",
+  ]);
+  const snapshot = Fields.of(fields.value.snapshot, "longLived.snapshot", [
+    "strategy",
+    "database",
+    "user",
+  ]);
+  const strategy = snapshot.string("strategy");
+  if (strategy !== "sqlite") {
+    throw new AppConfigError(
+      `longLived.snapshot.strategy: ${JSON.stringify(strategy)} isn't a strategy the agent has: sqlite`,
+    );
+  }
+  const environments = fields
+    .list("environments")
+    .map((environment, index) =>
+      checkLongLivedEnvironment(environment, `longLived.environments[${index}]`, domain),
+    );
+  if (environments.length === 0) {
+    throw new AppConfigError("longLived.environments: expected at least one environment");
+  }
+  const hosts = environments.map((environment) => environment.host);
+  const sharedHost = hosts.find((host, index) => hosts.indexOf(host) !== index);
+  if (sharedHost !== undefined) {
+    throw new AppConfigError(`longLived.environments: two environments are at ${sharedHost}`);
+  }
+  return {
+    template: templatePath(fields, DEFAULT_TEMPLATES.longLived),
+    snapshot: {
+      strategy,
+      database: snapshot.string("database", DATABASE, "a file name, such as app.db"),
+      user: snapshot.has("user")
+        ? snapshot.string("user", USER, "a uid:gid, such as 1000:1000")
+        : "1000:1000",
+    },
+    resources: resources(fields, services),
+    environments,
+  };
+}
+
+function checkLongLivedEnvironment(
+  value: unknown,
+  at: string,
+  domain: string,
+): LongLivedEnvironment {
+  const fields = Fields.of(value, at, ["name", "host", "resettable", "seed", "variables"]);
+  const name = fields.string(
+    "name",
+    LONG_LIVED_NAME,
+    "lowercase letters, digits and -, such as edge",
+  );
+  // `<app>-pr-<N>` and `<app>-slug-<slug>` are the Previews' projects.
+  if (name.startsWith("pr-") || name.startsWith("slug-")) {
+    throw new AppConfigError(`${at}.name: ${name} would look like a Preview's project`);
+  }
+  const host = fields.string("host", DOMAIN, "a lowercase host name");
+  if (
+    host !== domain &&
+    !(host.endsWith(`.${domain}`) && LABEL.test(host.slice(0, -domain.length - 1)))
+  ) {
+    throw new AppConfigError(`${at}.host: ${host} is neither ${domain} nor one name under it`);
+  }
+  if (host.startsWith("pr-")) {
+    throw new AppConfigError(`${at}.host: ${host} would look like a PR Preview's host`);
+  }
+  const variables: Record<string, string> = {};
+  for (const [key, variable] of Object.entries(fields.mapping("variables"))) {
+    if (!VARIABLE.test(key) || RESERVED_VARIABLE.test(key)) {
+      throw new AppConfigError(
+        `${at}.variables.${key}: a variable is uppercase letters, digits and _, and none of the agent's, Compose's or Docker's own (DOCKOLIN_…, COMPOSE_…, DOCKER_…, PATH, HOME…)`,
+      );
+    }
+    if (
+      typeof variable !== "string" &&
+      typeof variable !== "number" &&
+      typeof variable !== "boolean"
+    ) {
+      throw new AppConfigError(`${at}.variables.${key}: expected a string, number or true/false`);
+    }
+    variables[key] = String(variable);
+  }
+  const seed = commands(fields, "seed");
+  const resettable = fields.boolean("resettable", false);
+  if (resettable && seed.length === 0) {
+    throw new AppConfigError(`${at}: a resettable environment needs a seed to run after a Reset`);
+  }
+  return { name, host, resettable, seed, variables };
+}
+
+function templatePath(fields: Fields, fallback: string): string {
+  const path = fields.has("template") ? fields.string("template") : fallback;
+  if (
+    path.startsWith("/") ||
+    path.split("/").some((part) => part === ".." || part === "." || part === "") ||
+    !/^[A-Za-z0-9._/-]+$/.test(path)
+  ) {
+    throw new AppConfigError(`${fields.path("template")}: ${path} isn't a plain path in the repo`);
+  }
+  return path;
+}
+
+function commands(fields: Fields, key: string): Command[] {
+  return fields.list(key).map((value, index) => {
+    const at = `${fields.path(key)}[${index}]`;
+    const command = Fields.of(value, at, ["name", "service", "command", "stdin"]);
+    const argv = command
+      .list("command")
+      .map((arg, argIndex) =>
+        typeof arg === "string" ? arg : secretRef(arg, `${at}.command[${argIndex}]`),
+      );
+    if (argv.length === 0)
+      throw new AppConfigError(`${at}.command: expected the command and its arguments`);
+    return {
+      name: command.has("name")
+        ? command.string("name", /^[a-z][a-z0-9 -]{0,30}$/, "a short lowercase name")
+        : `seed ${index + 1}`,
+      service: command.string("service", SERVICE, "a service name"),
+      command: argv,
+      stdin: command.has("stdin") ? secretRef(command.value.stdin, `${at}.stdin`) : undefined,
+    };
+  });
+}
+
+function secretRef(value: unknown, at: string): SecretRef {
+  const fields = Fields.of(value, at, ["secret"]);
+  return {
+    secret: fields.string("secret", SECRET, "the name of a file in the app's secrets directory"),
+  };
+}
+
+function resources(fields: Fields, services: string[]): Resources {
+  const found: Resources = {};
+  for (const [service, value] of Object.entries(fields.mapping("resources"))) {
+    const at = `${fields.path("resources")}.${service}`;
+    if (!services.includes(service)) {
+      throw new AppConfigError(
+        `${at}: ${service} isn't one of the services (${services.join(", ")})`,
+      );
+    }
+    const limit = Fields.of(value, at, ["memory", "cpus"]);
+    const memory = limit.string("memory", MEMORY, "a memory limit such as 128m or 1g");
+    const match = MEMORY.exec(memory);
+    const megabytes = Number(match?.[1]) * (match?.[2] === "g" ? 1024 : 1);
+    if (megabytes < MIN_MEMORY_MB) {
+      throw new AppConfigError(`${at}.memory: ${memory} is less than Docker's ${MIN_MEMORY_MB}m`);
+    }
+    const cpusValue = limit.value.cpus;
+    const cpus = typeof cpusValue === "number" ? String(cpusValue) : cpusValue;
+    if (typeof cpus !== "string" || !CPUS.test(cpus) || Number(cpus) <= 0) {
+      throw new AppConfigError(`${at}.cpus: expected a positive number of CPUs, such as 0.5 or 2`);
+    }
+    found[service] = { memory, cpus };
+  }
+  return found;
+}
+
+/**
+ * Whether two apps' domains overlap: the same, or one under the other. Two
+ * such apps would each take the other's Pangolin resources for their own.
+ */
+export const domainsOverlap = (a: string, b: string) =>
+  a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);

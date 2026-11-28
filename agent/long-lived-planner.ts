@@ -1,4 +1,3 @@
-import { imageRef, LONG_LIVED_ENVIRONMENTS, type LongLivedEnvironment } from "./naming";
 import { isRecord } from "./parse";
 import {
   type DeploymentStatus,
@@ -9,16 +8,17 @@ import {
 } from "./planner";
 
 // The long-lived pool's one decision, beside planner.ts's and
-// slug-planner.ts's (ADR-0017): given what Docker says of Edge and
-// Production and their newest `edge` and `production` Deployments, which
-// actions bring them in line. There is no cap and no eviction here, and
+// slug-planner.ts's (ADR-0017): given what Docker says of an app's
+// long-lived installations (such as an Edge and a Production) and their newest
+// Deployments, which actions bring them in line. There is no cap and no eviction here, and
 // neither Preview pool ever sees these installations. It is pure, and the
 // agent keeps no state of its own: the previous images to roll back to are
 // read back from the Deployments, so a restart loses nothing (ADR-0008).
 
-/** An `edge` or `production` Deployment, as main-images (and a Release) create it. */
+/** A long-lived installation's Deployment, as the app's workflows create it. */
 export type LongLivedDeployment = {
-  environment: LongLivedEnvironment;
+  /** The installation's environment, as the deploy config names it. */
+  environment: string;
   id: number;
   /** The commit it deploys: the Deployment's ref. */
   sha: string;
@@ -35,8 +35,8 @@ export type LongLivedProject = {
   sha: string | undefined;
   deployedAt: Date | undefined;
   digests: ImageDigests | undefined;
-  api: ServiceState;
-  web: ServiceState;
+  /** The state of each of its template's services. */
+  services: Record<string, ServiceState>;
 };
 
 /** The installation's data volume: missing, or there, with the Deployment whose first boot made it. */
@@ -49,9 +49,18 @@ export type LongLivedInstallation = {
   volume: LongLivedVolume;
 };
 
+/** What the long-lived planner needs to know of the app. */
+export type LongLivedApp = {
+  /** Its installations, in deploy order, and whether a Reset may clear each. */
+  environments: { name: string; resettable: boolean }[];
+  /** Each built service's image, `ghcr.io/<owner>/<name>`, which a payload's digests pin. */
+  images: Record<string, string>;
+};
+
 export type LongLivedPlanInput = {
-  installations: Record<LongLivedEnvironment, LongLivedInstallation>;
-  /** Every `edge` and `production` Deployment read, good payloads or not. */
+  app: LongLivedApp;
+  installations: Record<string, LongLivedInstallation>;
+  /** Every Deployment of the installations' environments read, good payloads or not. */
   deployments: LongLivedDeployment[];
   now: Date;
 };
@@ -60,7 +69,7 @@ export type LongLivedPlanInput = {
 export type Release = { deploymentId: number; sha: string; digests: ImageDigests };
 
 /** Every long-lived pool action says so. */
-type InLongLivedPool<T> = T & { pool: "long-lived"; environment: LongLivedEnvironment };
+type InLongLivedPool<T> = T & { pool: "long-lived"; environment: string };
 
 export type LongLivedAction = InLongLivedPool<
   /**
@@ -79,8 +88,8 @@ export type LongLivedAction = InLongLivedPool<
        */
       volume: "missing" | "own" | "kept";
       /**
-       * A Reset of Edge (see {@link isReset}): the data volume is cleared,
-       * then set up and seeded, after its Snapshot. Never on Production.
+       * A Reset (see {@link isReset}): the data volume is cleared, then
+       * seeded, after its Snapshot. Only on a `resettable` environment.
        */
       reset: boolean;
       /** The newest `success` Deployment's images, to roll back to, if there is one. */
@@ -90,7 +99,7 @@ export type LongLivedAction = InLongLivedPool<
       deployedAt: Date;
     }
   | { kind: "mark-inactive"; deploymentId: number; reason: "superseded" }
-  /** Mark a Deployment whose payload isn't `{ sha, api, web }` for its commit a failure. */
+  /** Mark a Deployment whose payload isn't `{ sha, <service>: <digest>, … }` for its commit a failure. */
   | { kind: "mark-invalid"; deploymentId: number }
 >;
 
@@ -100,22 +109,27 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /**
  * The images a Deployment's payload names, or undefined for any payload but
- * `{ sha, api, web }`: each digest `sha256:` and 64 hex characters, and `sha`
- * the Deployment's own commit. Other fields, such as a reset mark, are
- * ignored.
+ * `{ sha, <service>: <digest>, … }` with a digest for each of `services` (the
+ * built ones): each `sha256:` and 64 hex characters, and `sha` the
+ * Deployment's own commit. Other fields, such as a reset mark, are ignored.
  */
 export function longLivedPayload(
   deployment: Pick<LongLivedDeployment, "sha" | "payload">,
+  services: string[],
 ): ImageDigests | undefined {
   const payload = deployment.payload;
   if (!isRecord(payload)) return undefined;
-  const { sha, api, web } = payload;
+  const { sha } = payload;
   if (typeof sha !== "string" || sha.toLowerCase() !== deployment.sha.toLowerCase()) {
     return undefined;
   }
-  if (typeof api !== "string" || !DIGEST.test(api)) return undefined;
-  if (typeof web !== "string" || !DIGEST.test(web)) return undefined;
-  return { api, web };
+  const digests: ImageDigests = {};
+  for (const service of services) {
+    const digest = payload[service];
+    if (typeof digest !== "string" || !DIGEST.test(digest)) return undefined;
+    digests[service] = digest;
+  }
+  return digests;
 }
 
 /** Whether a Deployment carries the reset mark: `reset: true` in its payload, and nothing else. */
@@ -123,25 +137,26 @@ const hasResetMark = (deployment: Pick<LongLivedDeployment, "payload">): boolean
   isRecord(deployment.payload) && deployment.payload.reset === true;
 
 /**
- * Whether the newest `edge` Deployment deploys as a Reset: it carries the
- * mark, or an older one still waiting with a good payload does, which it
- * supersedes. So a Reset is never lost to a newer push. One a restart cut
- * short once it cleared the database is finished by whichever deploy comes
- * next, from the Reset mark in the volume (snapshot.ts). Production is never
- * reset.
+ * Whether the newest Deployment of a `resettable` environment (an Edge, say)
+ * deploys as a Reset: it carries the mark, or an older one still waiting with
+ * a good payload does, which it supersedes. So a Reset is never lost to a
+ * newer push. One a restart cut short once it cleared the database is
+ * finished by whichever deploy comes next, from the Reset mark in the volume
+ * (snapshot.ts). Any other environment is never reset.
  */
 function isReset(
-  environment: LongLivedEnvironment,
+  resettable: boolean,
   [newest, ...older]: LongLivedDeployment[],
+  services: string[],
 ): boolean {
-  if (environment !== "edge" || newest === undefined) return false;
+  if (!resettable || newest === undefined) return false;
   return (
     hasResetMark(newest) ||
     older.some(
       (deployment) =>
         hasResetMark(deployment) &&
         isWaiting(deployment) &&
-        longLivedPayload(deployment) !== undefined,
+        longLivedPayload(deployment, services) !== undefined,
     )
   );
 }
@@ -154,14 +169,17 @@ export function planLongLived(input: LongLivedPlanInput): LongLivedAction[] {
 export function planLongLivedParts(input: LongLivedPlanInput): PlanParts<LongLivedAction> {
   const upkeep: LongLivedAction[] = [];
   const deploys: Deploy[] = [];
-  for (const environment of LONG_LIVED_ENVIRONMENTS) {
+  const services = Object.keys(input.app.images);
+  const payloadOf = (deployment: LongLivedDeployment) => longLivedPayload(deployment, services);
+  const refsOf = (digests: ImageDigests | undefined) => refsIn(digests, input.app.images);
+  for (const { name: environment, resettable } of input.app.environments) {
     const own = newestFirst(input.deployments.filter((d) => d.environment === environment));
     const [newest, ...older] = own;
     if (newest === undefined) continue;
 
     // A bad payload is never deployed, and marked a failure once.
     for (const deployment of own) {
-      if (longLivedPayload(deployment) === undefined && isWaiting(deployment)) {
+      if (payloadOf(deployment) === undefined && isWaiting(deployment)) {
         upkeep.push({
           pool: "long-lived",
           environment,
@@ -173,7 +191,7 @@ export function planLongLivedParts(input: LongLivedPlanInput): PlanParts<LongLiv
     // Only the newest is ever deployed: the older ones still waiting never
     // will be.
     for (const deployment of older) {
-      if (longLivedPayload(deployment) !== undefined && isWaiting(deployment)) {
+      if (payloadOf(deployment) !== undefined && isWaiting(deployment)) {
         upkeep.push({
           pool: "long-lived",
           environment,
@@ -188,16 +206,16 @@ export function planLongLivedParts(input: LongLivedPlanInput): PlanParts<LongLiv
     // agent never brings back a project someone stopped, and a redeploy is a
     // new Deployment. An `in_progress` one was cut short by a restart, so it
     // is done again.
-    const digests = longLivedPayload(newest);
+    const digests = payloadOf(newest);
     if (digests === undefined || !isWaiting(newest)) continue;
-    const { volume } = input.installations[environment];
-    const rollbackTo = newestSuccess(own);
+    const volume = input.installations[environment]?.volume ?? { exists: false };
+    const rollbackTo = newestSuccess(own, services);
     const keep = new Set([
       ...refsOf(digests),
       ...(rollbackTo === undefined ? [] : refsOf(rollbackTo.digests)),
-      ...LONG_LIVED_ENVIRONMENTS.filter((other) => other !== environment).flatMap((other) =>
-        inUseBy(other, input),
-      ),
+      ...input.app.environments
+        .filter((other) => other.name !== environment)
+        .flatMap((other) => inUseBy(other.name, input)),
     ]);
     deploys.push({
       pool: "long-lived",
@@ -207,22 +225,26 @@ export function planLongLivedParts(input: LongLivedPlanInput): PlanParts<LongLiv
       deploymentId: newest.id,
       digests,
       volume: !volume.exists ? "missing" : volume.deploymentId === newest.id ? "own" : "kept",
-      reset: isReset(environment, own),
+      reset: isReset(resettable, own, services),
       rollbackTo,
-      staleImages: [...new Set(own.flatMap((d) => refsOf(longLivedPayload(d))))].filter(
+      staleImages: [...new Set(own.flatMap((d) => refsOf(payloadOf(d))))].filter(
         (ref) => !keep.has(ref),
       ),
       deployedAt: input.now,
     });
   }
-  // A loop runs one deploy at most: Edge's first, which Production follows.
+  // A loop runs one deploy at most: the config's first environment's first
+  // (an Edge, say), which the next (a Production) follows.
   return { upkeep, deploys };
 }
 
 /** The environment's newest `success` Deployment with a good payload: what a failed deploy rolls back to. */
-function newestSuccess(own: Omit<LongLivedDeployment, "environment">[]): Release | undefined {
+function newestSuccess(
+  own: Omit<LongLivedDeployment, "environment">[],
+  services: string[],
+): Release | undefined {
   for (const deployment of own) {
-    const digests = longLivedPayload(deployment);
+    const digests = longLivedPayload(deployment, services);
     if (deployment.status === "success" && digests !== undefined) {
       return { deploymentId: deployment.id, sha: deployment.sha, digests };
     }
@@ -231,21 +253,33 @@ function newestSuccess(own: Omit<LongLivedDeployment, "environment">[]): Release
 }
 
 /**
- * The images the other installation may still run: its project's, its
- * newest Deployment's and the one it would roll back to. A Release runs
+ * The images another installation of the app may still run: its project's,
+ * its newest Deployment's and the one it would roll back to. A Release runs
  * Edge's very images, so Edge's cleanup must never take Production's.
  */
-function inUseBy(environment: LongLivedEnvironment, input: LongLivedPlanInput): string[] {
+function inUseBy(environment: string, input: LongLivedPlanInput): string[] {
+  const services = Object.keys(input.app.images);
   const own = newestFirst(input.deployments.filter((d) => d.environment === environment));
   return [
-    ...refsOf(input.installations[environment].project?.digests),
-    ...refsOf(own[0] === undefined ? undefined : longLivedPayload(own[0])),
-    ...refsOf(newestSuccess(own)?.digests),
+    ...refsIn(input.installations[environment]?.project?.digests, input.app.images),
+    ...refsIn(
+      own[0] === undefined ? undefined : longLivedPayload(own[0], services),
+      input.app.images,
+    ),
+    ...refsIn(newestSuccess(own, services)?.digests, input.app.images),
   ];
 }
 
-const refsOf = (digests: ImageDigests | undefined): string[] =>
-  digests === undefined ? [] : [imageRef("api", digests.api), imageRef("web", digests.web)];
+/** The images by digest, as the template pins them: `ghcr.io/owner/app-api@sha256:…`. */
+export const imageRef = (image: string, digest: string) => `${image}@${digest}`;
+
+const refsIn = (digests: ImageDigests | undefined, images: Record<string, string>): string[] =>
+  digests === undefined
+    ? []
+    : Object.entries(images).flatMap(([service, image]) => {
+        const digest = digests[service];
+        return digest === undefined ? [] : [imageRef(image, digest)];
+      });
 
 const newestFirst = <T extends { createdAt: Date; id: number }>(deployments: T[]) =>
   deployments.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
@@ -257,11 +291,12 @@ const newestFirst = <T extends { createdAt: Date; id: number }>(deployments: T[]
  * just read holds none still waiting. The agent's full reads catch the rest.
  */
 export function readEnoughLongLived(
+  services: string[],
   read: Omit<LongLivedDeployment, "environment">[],
   lastPage: Omit<LongLivedDeployment, "environment">[],
 ): boolean {
   return (
-    newestSuccess(newestFirst(read)) !== undefined &&
+    newestSuccess(newestFirst(read), services) !== undefined &&
     lastPage.every((deployment) => !isWaiting(deployment))
   );
 }

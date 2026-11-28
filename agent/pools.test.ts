@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { projectsFrom, slugProjectsFrom } from "./docker";
 import { longLivedFrom } from "./long-lived-docker";
-import { projectName } from "./naming";
+import { names } from "./naming";
 import { type Deployment, type PlanInput, plan } from "./planner";
 import { planSlugs, type SlugDeployment, type SlugPlanInput } from "./slug-planner";
+import { exampleApp } from "./test-app";
+
+const APP = exampleApp();
+const { projectName } = APP.names;
 
 // The two pools share one Docker daemon, one Pangolin site and one loop, but
 // each has its own cap (ADR-0011). These tests start from one `docker ps`
@@ -34,7 +38,7 @@ function listing(prs: number, slugs: number) {
     ),
   ].join("\n");
   const listed = { containers, volumes: "", networks: "" };
-  return { prs: projectsFrom(listed), slugs: slugProjectsFrom(listed) };
+  return { prs: projectsFrom(listed, APP), slugs: slugProjectsFrom(listed, APP) };
 }
 
 let nextId = 1;
@@ -62,6 +66,7 @@ const slugDeployment = (
 function plans(options: { prs: number; slugs: number; prDeploy?: number; slugDeploy?: string }) {
   const projects = listing(options.prs, options.slugs);
   const prInput: PlanInput = {
+    app: { repo: APP.repo, names: APP.names, routed: "web" },
     pullRequests: [
       ...projects.prs.map((project) => ({
         number: project.pr,
@@ -94,6 +99,7 @@ function plans(options: { prs: number; slugs: number; prDeploy?: number; slugDep
     now: NOW,
   };
   const slugInput: SlugPlanInput = {
+    app: { names: APP.names, routed: "web" },
     projects: projects.slugs,
     deployments: [
       ...projects.slugs.map((project) => slugDeployment(project.slug, SHA, "success")),
@@ -193,14 +199,14 @@ describe("the Long-lived installations", () => {
   test("are never projects of the PR or the slug pool, nor are their volumes", () => {
     const listed = withLongLived(0, 0);
 
-    expect(projectsFrom(listed)).toEqual([]);
-    expect(slugProjectsFrom(listed)).toEqual([]);
+    expect(projectsFrom(listed, APP)).toEqual([]);
+    expect(slugProjectsFrom(listed, APP)).toEqual([]);
   });
 
   test("never count against a Preview cap, and are never evicted or torn down", () => {
     const listed = withLongLived(5, 9);
-    const prs = projectsFrom(listed);
-    const slugs = slugProjectsFrom(listed);
+    const prs = projectsFrom(listed, APP);
+    const slugs = slugProjectsFrom(listed, APP);
 
     expect(prs.map((project) => project.pr)).toEqual([1, 2, 3, 4, 5]);
     expect(slugs).toHaveLength(9);
@@ -213,20 +219,88 @@ describe("the Long-lived installations", () => {
   });
 
   test("are found by their own adapter only, from the same listing", () => {
-    const found = longLivedFrom({
-      containers: [
-        ["banki-edge", "a".repeat(40), NOW.toISOString(), API, WEB, "api", "False", "running"].join(
-          "\t",
-        ),
-        ["banki-pr-1", "a".repeat(40), NOW.toISOString(), API, WEB, "api", "False", "running"].join(
-          "\t",
-        ),
-      ].join("\n"),
-      volumes: "banki-edge-data\t3\nbanki-pr-1_banki-data\t",
-    });
+    const found = longLivedFrom(
+      {
+        containers: [
+          [
+            "banki-edge",
+            "a".repeat(40),
+            NOW.toISOString(),
+            API,
+            WEB,
+            "api",
+            "False",
+            "running",
+          ].join("\t"),
+          [
+            "banki-pr-1",
+            "a".repeat(40),
+            NOW.toISOString(),
+            API,
+            WEB,
+            "api",
+            "False",
+            "running",
+          ].join("\t"),
+        ].join("\n"),
+        volumes: "banki-edge-data\t3\nbanki-pr-1_banki-data\t",
+      },
+      APP,
+    );
 
-    expect(found.edge.project).toMatchObject({ api: "running" });
-    expect(found.edge.volume).toEqual({ exists: true, deploymentId: 3 });
+    expect(found.edge?.project).toMatchObject({ services: { api: "running" } });
+    expect(found.edge?.volume).toEqual({ exists: true, deploymentId: 3 });
     expect(found.production).toEqual({ project: undefined, volume: { exists: false } });
+  });
+});
+
+/** One listing of two apps' projects, both with a PR 5, a Slug blue and an Edge. */
+const listed = () => {
+  const at = NOW.toISOString();
+  const lines = [
+    "banki-pr-5",
+    "pop-pr-5",
+    "banki-slug-blue",
+    "pop-slug-blue",
+    "banki-edge",
+    "pop-edge",
+  ]
+    .flatMap((project) =>
+      ["api", "web"].map((service) =>
+        [project, SHA, at, API, WEB, service, "False", "running"].join("\t"),
+      ),
+    )
+    .join("\n");
+  return { containers: lines, volumes: "banki-edge-data\t1\npop-edge-data\t2", networks: "" };
+};
+
+describe("two apps on one daemon", () => {
+  // A second app, `pop`, beside banki: one `docker ps` lists both apps'
+  // projects, and each app's adapters see only their own.
+  const pop = exampleApp({
+    name: "pop",
+    repo: "someone/pop",
+    names: names({ name: "pop", domain: "pop.example.com" }),
+  });
+
+  test("find only their own Previews, though both apps have a PR 5 and a Slug blue", () => {
+    expect(projectsFrom(listed(), APP).map((project) => project.pr)).toEqual([5]);
+    expect(projectsFrom(listed(), pop).map((project) => project.pr)).toEqual([5]);
+    expect(slugProjectsFrom(listed(), APP).map((project) => project.slug)).toEqual(["blue"]);
+    expect(slugProjectsFrom(listed(), pop).map((project) => project.slug)).toEqual(["blue"]);
+    expect(APP.names.projectName(5)).not.toBe(pop.names.projectName(5));
+  });
+
+  test("find only their own long-lived installations and data volumes", () => {
+    expect(longLivedFrom(listed(), APP).edge?.volume).toEqual({ exists: true, deploymentId: 1 });
+    expect(longLivedFrom(listed(), pop).edge?.volume).toEqual({ exists: true, deploymentId: 2 });
+  });
+
+  test("never take each other's project for a Preview: an app name has no hyphen", () => {
+    // Were `banki-slug` an app, its PR 5 would be `banki-slug-pr-5`: a Slug
+    // `pr-5` of banki's, which isn't a valid Slug, so banki never takes it.
+    expect(APP.names.slugFromProjectName("banki-slug-pr-5")).toBeUndefined();
+    expect(APP.names.prFromProjectName("pop-pr-5")).toBeUndefined();
+    expect(APP.names.slugFromProjectName("pop-slug-blue")).toBeUndefined();
   });
 });
