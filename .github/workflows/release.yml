@@ -1,0 +1,41 @@
+name: Release
+
+# Versions dockolin, so an app pins a Release of the images workflow (and,
+# later, of the agent) rather than any commit of main.
+#
+# On every push to main, release-please keeps one Release PR open with the next
+# version and its notes (release-please-config.json), from the conventional
+# commit titles since the last Release: a feat bumps the minor version and a
+# fix the patch, while the version is below 1.0.0. The PR is opened with
+# GITHUB_TOKEN, so it runs no workflows: the Maintainer merges it with the
+# ruleset's admin bypass, and CI runs on main right after. Merging it makes
+# release-please tag vX.Y.Z and create the GitHub Release.
+#
+# bun.lock records no version for the root package, so the Release PR changes
+# package.json, CHANGELOG.md and the manifest only.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: release-please
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One at a time, so two pushes never update the Release PR at once.
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
