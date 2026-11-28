@@ -4,9 +4,10 @@ import type { Limits } from "./planner";
 import type { SlugLimits } from "./slug-planner";
 
 // What the agent reads from outside: compose secrets under /run/secrets (the
-// GitHub token, the Pangolin key, the Preview's Email and Password, and
+// GitHub App's private key, the Pangolin key, the Preview's Email and Password, and
 // Edge's, so none of them is in its environment in `docker inspect`), and
-// the Pangolin IDs, which aren't secret, from its environment. All of it is
+// the GitHub App's ID and the Pangolin IDs, which aren't secret, from its
+// environment. All of it is
 // written by `deploy/preview/bootstrap` and `deploy/long-lived/bootstrap`,
 // outside the clone.
 
@@ -39,7 +40,7 @@ export function readSecret(name: string): string {
 }
 
 export const SECRETS = {
-  githubToken: "github-token",
+  githubAppKey: "github-app-key",
   pangolinApiKey: "pangolin-api-key",
   previewEmail: "preview-email",
   previewPassword: "preview-password",
@@ -52,6 +53,20 @@ function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();
   if (value === undefined || value === "") {
     throw new ConfigError(`${name} is not set. Run deploy/preview/bootstrap.`);
+  }
+  return value;
+}
+
+/** The GitHub App's ID (GITHUB_APP_ID), from agent.env, read on start. */
+export function gitHubAppId(env: Record<string, string | undefined> = process.env): string {
+  const value = env.GITHUB_APP_ID?.trim();
+  if (value === undefined || value === "") {
+    throw new ConfigError("GITHUB_APP_ID is not set. Run deploy/preview/bootstrap.");
+  }
+  if (!/^[0-9]+$/.test(value)) {
+    throw new ConfigError(
+      `GITHUB_APP_ID is ${JSON.stringify(value)}, not the App's numeric ID. Run deploy/preview/bootstrap.`,
+    );
   }
   return value;
 }

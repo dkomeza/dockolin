@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { ConfigError, PR_PREVIEW_RESOURCES, previewLimits, slugPreviewLimits } from "./config";
+import {
+  ConfigError,
+  gitHubAppId,
+  PR_PREVIEW_RESOURCES,
+  previewLimits,
+  slugPreviewLimits,
+} from "./config";
 
 // The limits come from agent.env, which a person edits by hand: a wrong value
 // stops the agent on start instead of being guessed at.
@@ -97,5 +103,23 @@ describe("the Slug Preview limits", () => {
         expect(() => slugPreviewLimits({ [name]: cpus })).toThrow(new RegExp(name));
       });
     }
+  }
+});
+
+describe("the GitHub App ID", () => {
+  test("is read from the environment, without surrounding whitespace", () => {
+    expect(gitHubAppId({ GITHUB_APP_ID: " 12345 " })).toBe("12345");
+  });
+
+  for (const value of [undefined, "", " "]) {
+    test(`is required: refuses ${JSON.stringify(value)}`, () => {
+      expect(() => gitHubAppId({ GITHUB_APP_ID: value })).toThrow(/GITHUB_APP_ID is not set/);
+    });
+  }
+
+  for (const value of ["my-app", "Iv23li", "12 34", "-1"]) {
+    test(`refuses ${value}, which isn't a numeric ID`, () => {
+      expect(() => gitHubAppId({ GITHUB_APP_ID: value })).toThrow(ConfigError);
+    });
   }
 });

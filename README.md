@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="" width="96" align="right">
+
 # dockolin
 
 The pull agent that deploys apps' Previews and long-lived environments onto the
@@ -7,7 +9,9 @@ deploy more than one app.
 
 It deploys nothing yet: banki still runs its own copy until the cut-over.
 
-Its docs come later (BAN-114).
+It calls GitHub as a GitHub App: see [docs/github-app.md](docs/github-app.md)
+for registering it and giving its key to the server. The rest of its docs come
+later (BAN-114).
 
 ## Checks
 
