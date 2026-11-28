@@ -38,7 +38,7 @@ const SLUG_SAMPLE = composeEnv({
 const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
 
 const SECRET_FILES = [
-  "github-token",
+  "github-app-key",
   "pangolin-api-key",
   "preview-email",
   "preview-password",
@@ -52,7 +52,7 @@ for (const file of SECRET_FILES) {
 }
 writeFileSync(
   join(secrets, "agent.env"),
-  "PANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\nPANGOLIN_SITE=previews\n",
+  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\nPANGOLIN_SITE=previews\n",
 );
 writeFileSync(
   join(secrets, "newt.env"),
@@ -287,6 +287,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(Object.keys(agent?.environment ?? {}).toSorted()).toEqual([
       "BANKI_PREVIEW_COMMIT",
       "BANKI_PREVIEW_SECRETS",
+      "GITHUB_APP_ID",
       "HOME",
       "PANGOLIN_API_URL",
       "PANGOLIN_ORG_ID",

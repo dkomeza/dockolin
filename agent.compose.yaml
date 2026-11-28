@@ -39,7 +39,8 @@ services:
       # same path: Compose reads the env files and has the daemon mount the
       # secret files from there.
       BANKI_PREVIEW_SECRETS: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}
-    # PANGOLIN_API_URL, PANGOLIN_ORG_ID and PANGOLIN_SITE: not secret.
+    # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID and PANGOLIN_SITE: not
+    # secret.
     # PREVIEW_CAP and PREVIEW_IDLE_DAYS, if set: the limits on PR Previews.
     # SLUG_PREVIEW_CAP and SLUG_PREVIEW_{API,WEB}_{MEMORY,CPUS}, if set: the
     # limits on Slug Previews.
@@ -48,7 +49,7 @@ services:
     # `docker inspect`. edge-email and edge-password come from
     # deploy/long-lived/bootstrap, which must have run before this starts.
     secrets:
-      [github-token, pangolin-api-key, preview-email, preview-password, edge-email, edge-password]
+      [github-app-key, pangolin-api-key, preview-email, preview-password, edge-email, edge-password]
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -106,8 +107,9 @@ volumes:
     name: banki-preview-src
 
 secrets:
-  github-token:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/github-token
+  # The GitHub App's private key (docs/github-app.md).
+  github-app-key:
+    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/github-app-key
   pangolin-api-key:
     file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/pangolin-api-key
   preview-email:

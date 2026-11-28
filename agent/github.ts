@@ -18,10 +18,10 @@ import {
 } from "./planner";
 import { readEnoughSlugDeployments, type SlugDeployment, type SlugProject } from "./slug-planner";
 
-// The GitHub adapter. Every call uses the token: the anonymous limit of 60
-// calls an hour is less than one poll every 30 s needs. The token is a
-// fine-grained one for this repo with Deployments write, which can always read
-// the public repo.
+// The GitHub adapter. Every call sends an installation token of the agent's
+// GitHub App (see github-app.ts): the anonymous limit of 60 calls an hour is
+// less than one poll every 30 s needs. The token is fetched for each call,
+// from the cache, so a long deploy never holds one past its hour.
 
 const API = "https://api.github.com";
 /** A backstop on paging the Deployments: 2000 of them. */
@@ -31,15 +31,16 @@ const [OWNER = "", NAME = ""] = REPO.split("/");
 
 export type GitHub = ReturnType<typeof gitHub>;
 
-export function gitHub(token: string) {
+/** `token` gives the token for each call: an installation token for {@link REPO}. */
+export function gitHub(token: () => Promise<string>) {
   async function call(method: string, url: string, body?: unknown): Promise<Response> {
     const res = await fetch(url.startsWith("https://") ? url : `${API}${url}`, {
       method,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${await token()}`,
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "banki-preview-agent",
+        "User-Agent": "dockolin",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),

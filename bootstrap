@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Writes the Preview pull agent's settings and secrets (ADR-0008), asking for
 # each one. Re-runnable: every value it already has is the default, so Enter
-# keeps it. The Preview's Password is generated, and replaced only when you
-# answer yes to rotating it.
+# keeps it. The GitHub App's private key is copied in from the .pem file
+# GitHub downloads (docs/github-app.md). The Preview's Password is generated,
+# and replaced only when you answer yes to rotating it.
 #
 # Everything goes to $BANKI_PREVIEW_SECRETS (default ~/.config/banki-preview),
 # outside the clone: the directory is 0700 and every file 0600. GitHub never
@@ -53,11 +54,13 @@ current_env() {
 # Asks for a value and prints the answer, or the current value on Enter.
 # FLAGS holds `secret` for a value read without echo, whose current value is
 # never shown, and `env` for one written to agent.env or newt.env: Compose
-# interpolates `$` in those files, so it would silently change the value.
+# interpolates `$` in those files, so it would silently change the value. And
+# `number` for one that must be digits only.
 ask() {
-  local prompt="$1" current="$2" flags=" ${3:-} " secret="" env="" answer hint="" eof=""
+  local prompt="$1" current="$2" flags=" ${3:-} " secret="" env="" number="" answer hint="" eof=""
   if [[ "$flags" == *" secret "* ]]; then secret=1; fi
   if [[ "$flags" == *" env "* ]]; then env=1; fi
+  if [[ "$flags" == *" number "* ]]; then number=1; fi
   if [ -n "$current" ]; then
     if [ -n "$secret" ]; then hint=" [set, Enter keeps it]"; else hint=" [$current]"; fi
   fi
@@ -76,6 +79,32 @@ ask() {
       printf 'No spaces or quotes, please.\n' >&2
     elif [ -n "$env" ] && [[ "$answer" == *'$'* ]]; then
       printf 'No $, please: Compose would read it as a variable.\n' >&2
+    elif [ -n "$number" ] && ! [[ "$answer" =~ ^[0-9]+$ ]]; then
+      printf 'Digits only, please.\n' >&2
+    else
+      printf '%s' "$answer"
+      return 0
+    fi
+    [ -z "$eof" ] || die "no answer for: $prompt"
+  done
+}
+
+# Asks for the path of the GitHub App's private key and prints it, or prints
+# nothing on Enter when the key is already there, which keeps it.
+ask_key_path() {
+  local prompt="Path to the GitHub App's private key (.pem)" have="" answer eof=""
+  if [ -s "$dir/github-app-key" ]; then have=1; fi
+  while :; do
+    answer=""
+    read -r -p "$prompt${have:+ [set, Enter keeps it]}: " answer || eof=1
+    if [ -z "$answer" ] && [ -n "$have" ]; then return 0; fi
+    answer="${answer/#\~/$HOME}"
+    if [ -z "$answer" ]; then
+      printf 'A value is needed.\n' >&2
+    elif [ ! -f "$answer" ] || [ ! -r "$answer" ]; then
+      printf "Can't read %s.\n" "$answer" >&2
+    elif ! grep -Eq -- '-----BEGIN (RSA )?PRIVATE KEY-----' "$answer"; then
+      printf '%s is not a PEM private key.\n' "$answer" >&2
     else
       printf '%s' "$answer"
       return 0
@@ -103,7 +132,8 @@ generate_password() {
 
 printf 'Writing the Preview agent settings to %s\n\n' "$dir" >&2
 
-github_token="$(ask "GitHub token (fine-grained, this repo, Deployments: read and write)" "$(current_file github-token)" secret)"
+github_app_id="$(ask "GitHub App ID" "$(current_env agent.env GITHUB_APP_ID)" "env number")"
+github_app_key_path="$(ask_key_path)"
 pangolin_api_url="$(ask "Pangolin Integration API URL (e.g. https://api.pangolin.example.com/v1)" "$(current_env agent.env PANGOLIN_API_URL)" env)"
 pangolin_api_key="$(ask "Pangolin org API key" "$(current_file pangolin-api-key)" secret)"
 pangolin_org_id="$(ask "Pangolin org ID" "$(current_env agent.env PANGOLIN_ORG_ID)" env)"
@@ -132,11 +162,12 @@ else
   esac
 fi
 
-write github-token "$github_token"
+if [ -n "$github_app_key_path" ]; then write github-app-key "$(<"$github_app_key_path")"; fi
 write pangolin-api-key "$pangolin_api_key"
 write preview-email "$preview_email"
 if [ -n "$new_password" ]; then write preview-password "$new_password"; fi
-write agent.env "PANGOLIN_API_URL=$pangolin_api_url
+write agent.env "GITHUB_APP_ID=$github_app_id
+PANGOLIN_API_URL=$pangolin_api_url
 PANGOLIN_ORG_ID=$pangolin_org_id
 PANGOLIN_SITE=$pangolin_site$limits"
 write newt.env "PANGOLIN_ENDPOINT=$newt_endpoint
@@ -146,5 +177,8 @@ NEWT_SECRET=$newt_secret"
 printf '\nSaved to %s.\n' "$dir" >&2
 if [ -n "$new_password" ]; then
   printf '\nThe Previews sign in with:\n  Email:    %s\n  Password: %s\n\nIt is shown only now.\n' "$preview_email" "$new_password" >&2
+fi
+if [ -e "$dir/github-token" ]; then
+  printf '\nThe agent no longer reads %s: delete it, and revoke that token on GitHub.\n' "$dir/github-token" >&2
 fi
 printf '\nStart or update the agent with:\n  docker compose -f deploy/preview/agent.compose.yaml up -d --build\n' >&2

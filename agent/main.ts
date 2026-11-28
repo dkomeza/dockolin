@@ -2,6 +2,7 @@ import { type AnyAction, NO_PLAN, orderPlans, orSkip, type Pool, runActions } fr
 import * as clone from "./clone";
 import {
   ConfigError,
+  gitHubAppId,
   pangolinSettings,
   PR_PREVIEW_RESOURCES,
   previewLimits,
@@ -14,6 +15,7 @@ import { confirm, deploy, type Services } from "./deploy";
 import * as docker from "./docker";
 import { lookUp } from "./ghcr";
 import { gitHub, type GitHub } from "./github";
+import { installationTokens } from "./github-app";
 import { HELPER, removeFinishedHelper, runHelper, START_WAIT_MS } from "./helper";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
@@ -60,6 +62,7 @@ const SLEEP_MS = 30_000;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
+  github: GitHub;
   previews: Pangolin;
   limits: Limits;
   slugLimits: SlugLimits & { resources: ServiceResources };
@@ -68,6 +71,15 @@ type Settings = {
 async function start(): Promise<Settings> {
   try {
     const limits = previewLimits();
+    // The key is read on every mint, so one `bootstrap` rewrites applies
+    // without a restart; the App ID only on start.
+    const tokens = installationTokens({
+      appId: gitHubAppId(),
+      privateKey: () => readSecret(SECRETS.githubAppKey),
+    });
+    const github = gitHub(() => tokens.tokenFor(REPO));
+    // A first token now, so a missing or wrong App stops the start, not every loop.
+    await tokens.tokenFor(REPO);
     const slugLimits = slugPreviewLimits();
     const previews = await pangolin({
       ...pangolinSettings(),
@@ -90,7 +102,7 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return { previews, limits, slugLimits };
+    return { github, previews, limits, slugLimits };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -148,9 +160,7 @@ async function keepCurrent(): Promise<void> {
 let turn: Pool = "pr";
 
 async function reconcile(settings: Settings, loop: number): Promise<void> {
-  const { previews, limits, slugLimits } = settings;
-  // Read on every loop, so a token `bootstrap` rewrites applies without a restart.
-  const github = gitHub(readSecret(SECRETS.githubToken));
+  const { github, previews, limits, slugLimits } = settings;
   // The Deployments are read only as far back as the open PRs and the Docker
   // projects need, so Docker comes first (it is local and quick). Docker and
   // Pangolin serve every pool (Pangolin only the Previews, but it fails the

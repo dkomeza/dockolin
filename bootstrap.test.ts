@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdtempSync,
@@ -29,14 +29,34 @@ function secretsDir(): string {
   return join(parent, "secrets");
 }
 
+/** A file outside the secrets directory, as GitHub's download would be. */
+function download(name: string, content: string): string {
+  const parent = mkdtempSync(join(tmpdir(), "banki-download-"));
+  dirs.push(parent);
+  const path = join(parent, name);
+  writeFileSync(path, `${content}\n`);
+  return path;
+}
+
 // Fake values, built at runtime so secret scanners don't flag them.
+const PEM_LINE = (edge: string) => ["-----", edge, " RSA ", "PRIVATE KEY", "-----"].join("");
+const APP_KEY = [PEM_LINE("BEGIN"), "ZmFrZS1hcHAta2V5", PEM_LINE("END")].join("\n");
+const OTHER_APP_KEY = [PEM_LINE("BEGIN"), "b3RoZXItYXBwLWtleQ==", PEM_LINE("END")].join("\n");
 const GITHUB_TOKEN = ["fake", "github", "token"].join("-");
 const PANGOLIN_KEY = ["fake", "pangolin", "key"].join("-");
 const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
 const DOLLAR_KEY = ["key", "with", "dollars"].join("$");
 
+// Made once, before any test, so FIRST_ANSWERS can hold its path, and
+// removed after the last.
+const KEY_DIR = mkdtempSync(join(tmpdir(), "banki-download-"));
+const KEY_PATH = join(KEY_DIR, "dockolin.private-key.pem");
+writeFileSync(KEY_PATH, `${APP_KEY}\n`);
+afterAll(() => rmSync(KEY_DIR, { recursive: true, force: true }));
+
 const FIRST_ANSWERS = [
-  GITHUB_TOKEN,
+  "12345",
+  KEY_PATH,
   "https://api.pangolin.example.com/v1",
   PANGOLIN_KEY,
   "my-org",
@@ -93,17 +113,17 @@ describe("bootstrap", () => {
     expect(mode(dir)).toBe(0o700);
     expect(readdirSync(dir).toSorted()).toEqual([
       "agent.env",
-      "github-token",
+      "github-app-key",
       "newt.env",
       "pangolin-api-key",
       "preview-email",
       "preview-password",
     ]);
     for (const file of readdirSync(dir)) expect(mode(join(dir, file))).toBe(0o600);
-    expect(read(dir, "github-token")).toBe(`${GITHUB_TOKEN}\n`);
+    expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
     expect(read(dir, "pangolin-api-key")).toBe(`${PANGOLIN_KEY}\n`);
     expect(read(dir, "agent.env")).toBe(
-      "PANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nPANGOLIN_SITE=previews\n",
+      "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nPANGOLIN_SITE=previews\n",
     );
     expect(read(dir, "newt.env")).toBe(
       `PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=newt-id\nNEWT_SECRET=${NEWT_SECRET}\n`,
@@ -141,14 +161,14 @@ describe("bootstrap", () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
     const answers = keepAll("n");
-    answers[3] = "other-org";
+    answers[4] = "other-org";
 
     await bootstrap(dir, answers);
 
     expect(read(dir, "agent.env")).toBe(
-      "PANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=other-org\nPANGOLIN_SITE=previews\n",
+      "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=other-org\nPANGOLIN_SITE=previews\n",
     );
-    expect(read(dir, "github-token")).toBe(`${GITHUB_TOKEN}\n`);
+    expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
   });
 
   test("keeps the Preview limits set by hand in agent.env, without asking for them", async () => {
@@ -167,13 +187,13 @@ describe("bootstrap", () => {
       `${read(dir, "agent.env")}PREVIEW_CAP=2\nPREVIEW_IDLE_DAYS=0.5\n${slugLimits}\n`,
     );
     const answers = keepAll("n");
-    answers[3] = "other-org";
+    answers[4] = "other-org";
 
     const result = await bootstrap(dir, answers);
 
     expect(result.exitCode).toBe(0);
     expect(read(dir, "agent.env")).toBe(
-      `PANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=other-org\nPANGOLIN_SITE=previews\nPREVIEW_CAP=2\nPREVIEW_IDLE_DAYS=0.5\n${slugLimits}\n`,
+      `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=other-org\nPANGOLIN_SITE=previews\nPREVIEW_CAP=2\nPREVIEW_IDLE_DAYS=0.5\n${slugLimits}\n`,
     );
     expect(mode(env)).toBe(0o600);
   });
@@ -198,8 +218,8 @@ describe("bootstrap", () => {
     const dir = secretsDir();
     const answers = [...FIRST_ANSWERS];
     // The org ID (agent.env), then the Newt secret (newt.env), each asked again.
-    answers.splice(3, 1, "org$HOME", "my-org");
-    answers.splice(8, 1, `${NEWT_SECRET}\${X}`, NEWT_SECRET);
+    answers.splice(4, 1, "org$HOME", "my-org");
+    answers.splice(9, 1, `${NEWT_SECRET}\${X}`, NEWT_SECRET);
 
     const result = await bootstrap(dir, answers);
 
@@ -212,7 +232,7 @@ describe("bootstrap", () => {
   test("allows a $ in a secret that isn't in an env file", async () => {
     const dir = secretsDir();
     const answers = [...FIRST_ANSWERS];
-    answers[2] = DOLLAR_KEY;
+    answers[3] = DOLLAR_KEY;
 
     const result = await bootstrap(dir, answers);
 
@@ -220,10 +240,60 @@ describe("bootstrap", () => {
     expect(read(dir, "pangolin-api-key")).toBe(`${DOLLAR_KEY}\n`);
   });
 
+  test("copies in a new App key only when given its path, in place", async () => {
+    const dir = secretsDir();
+    await bootstrap(dir, FIRST_ANSWERS);
+    const inode = statSync(join(dir, "github-app-key")).ino;
+    const answers = keepAll("n");
+    answers[1] = download("rotated.private-key.pem", OTHER_APP_KEY);
+
+    const result = await bootstrap(dir, answers);
+
+    expect(result.exitCode).toBe(0);
+    expect(read(dir, "github-app-key")).toBe(`${OTHER_APP_KEY}\n`);
+    expect(statSync(join(dir, "github-app-key")).ino).toBe(inode);
+    expect(mode(join(dir, "github-app-key"))).toBe(0o600);
+  });
+
+  test("asks again for an App ID that isn't a number, and a key path that isn't a PEM key", async () => {
+    const dir = secretsDir();
+    const answers = [...FIRST_ANSWERS];
+    answers.splice(
+      0,
+      2,
+      "my-app",
+      "12345",
+      "/no/such/key.pem",
+      download("notes.txt", "hello"),
+      KEY_PATH,
+    );
+
+    const result = await bootstrap(dir, answers);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("Digits only, please.");
+    expect(result.stderr).toContain("Can't read /no/such/key.pem.");
+    expect(result.stderr).toContain("is not a PEM private key.");
+    expect(read(dir, "agent.env")).toStartWith("GITHUB_APP_ID=12345\n");
+    expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
+  });
+
+  test("says to delete and revoke a PAT left from before the App, and never reads it", async () => {
+    const dir = secretsDir();
+    await bootstrap(dir, FIRST_ANSWERS);
+    writeFileSync(join(dir, "github-token"), `${GITHUB_TOKEN}\n`, { mode: 0o600 });
+
+    const result = await bootstrap(dir, keepAll("n"));
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "github-token")}`);
+    expect(result.stderr).not.toContain(GITHUB_TOKEN);
+  });
+
   test("exits 1 and writes nothing when stdin runs out before a needed value", async () => {
     const dir = secretsDir();
 
-    const result = await bootstrap(dir, [GITHUB_TOKEN]);
+    const result = await bootstrap(dir, ["12345", KEY_PATH]);
 
     expect(result.exitCode).toBe(1);
     expect(readdirSync(dir)).toEqual([]);
