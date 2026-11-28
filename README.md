@@ -13,7 +13,8 @@ It deploys the apps in the server's list of apps, each by the deploy config on
 that app's `main`: see [docs/deploy-config.md](docs/deploy-config.md), with
 banki's config as the worked example. It calls GitHub as a GitHub App: see
 [docs/github-app.md](docs/github-app.md) for registering it and giving its key
-to the server. Every app's images are built by one reusable workflow here: see
+to the server, and for how it updates itself from this repo's `main`. Every
+app's images are built by one reusable workflow here: see
 [docs/images-workflow.md](docs/images-workflow.md) for calling it. The rest of
 its docs come later (BAN-114).
 

@@ -1,15 +1,15 @@
 # The Preview pull agent and the Previews' Newt (ADR-0008), on the home
-# server. Start it from a clone of `main`:
+# server. Start it from a clone of this repo's `main`:
 #
-#   docker compose -f deploy/preview/agent.compose.yaml up -d --build
+#   docker compose -f agent.compose.yaml up -d --build
 #
-# From then on the agent updates itself (ADR-0009): when deploy/preview/
-# changes on `main`, a helper container runs that same command on the agent's
-# own clone of `main`, with BANKI_PREVIEW_SECRETS and BANKI_PREVIEW_COMMIT set.
+# From then on the agent updates itself (ADR-0009, BAN-111): when this repo's
+# `main` moves, a helper container runs that same command on the agent's own
+# clone of `main`, with DOCKOLIN_SECRETS and DOCKOLIN_COMMIT set.
 #
-# Its settings and secrets come from `deploy/preview/bootstrap`, which writes
-# them to $BANKI_PREVIEW_SECRETS (default ~/.config/banki-preview), outside
-# the clone. See docs/infra/previews.md. No service publishes a host port.
+# Its settings and secrets come from `./bootstrap`, which writes them to
+# $DOCKOLIN_SECRETS (default ~/.config/banki-preview), outside the clone.
+# See docs/infra/previews.md. No service publishes a host port.
 
 name: banki-preview
 
@@ -32,16 +32,16 @@ services:
     environment:
       # The docker CLI and git keep their config under HOME, on the tmpfs.
       HOME: /tmp
-      # The `main` commit the helper built this agent from; empty when a person
-      # started it, which moves it onto `main` on its first loop.
-      BANKI_PREVIEW_COMMIT: ${BANKI_PREVIEW_COMMIT:-}
+      # The agent repo's `main` commit the helper built this agent from; empty
+      # when a person started it, which moves it onto `main` on its first loop.
+      DOCKOLIN_COMMIT: ${DOCKOLIN_COMMIT:-}
       # The secrets directory's host path, which the helper mounts at that
       # same path: Compose reads the env files and has the daemon mount the
       # secret files from there.
-      BANKI_PREVIEW_SECRETS: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}
+      DOCKOLIN_SECRETS: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}
     # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID and PANGOLIN_SITE: not
     # secret. Each app's limits are in its own deploy config, on its main.
-    env_file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/agent.env
+    env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/agent.env
     # Files under /run/secrets, so none of them is in its environment in
     # `docker inspect`: the agent's own and the list of apps it deploys, and
     # under /run/secrets/apps/banki, banki's secrets directory in `apps`,
@@ -60,7 +60,7 @@ services:
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Its own clone of `main`, which only it writes to.
+      # Its own clone of the agent repo's `main`, which only it writes to.
       - banki-preview-src:/src
     # Root, for the socket. Of root's powers it keeps only reading files it
     # doesn't own: the secrets are the host user's, mode 0600. The clone's
@@ -77,7 +77,7 @@ services:
     # homelab site and is left alone.
     image: fosrl/newt:1.18.1@sha256:7fed6605e0a104a337e1cb903bbb1225f80c7f6e5e56ff1eb1d70c57740d8e0f
     # PANGOLIN_ENDPOINT, NEWT_ID and NEWT_SECRET.
-    env_file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/newt.env
+    env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newt.env
     environment:
       CONFIG_FILE: /tmp/newt.json
       DISABLE_SSH: "true"
@@ -116,17 +116,17 @@ volumes:
 secrets:
   # The GitHub App's private key (docs/github-app.md).
   github-app-key:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/github-app-key
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/github-app-key
   pangolin-api-key:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/pangolin-api-key
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/pangolin-api-key
   # The apps the agent deploys (docs/deploy-config.md), written by bootstrap.
   apps:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/apps
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/apps
   preview-email:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/preview-email
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/preview-email
   preview-password:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/preview-password
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/preview-password
   edge-email:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/edge-email
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/edge-email
   edge-password:
-    file: ${BANKI_PREVIEW_SECRETS:-${HOME}/.config/banki-preview}/edge-password
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/edge-password

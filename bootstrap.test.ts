@@ -74,7 +74,7 @@ const keepAll = (rotate: string) => [...FIRST_ANSWERS.map(() => ""), rotate];
 
 async function bootstrap(dir: string, answers: string[]) {
   const proc = Bun.spawn(["bash", SCRIPT], {
-    env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), BANKI_PREVIEW_SECRETS: dir },
+    env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DOCKOLIN_SECRETS: dir },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",

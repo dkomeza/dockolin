@@ -43,7 +43,7 @@ import {
   type PlanParts,
   planParts,
 } from "./planner";
-import { isCommit, updateDecision } from "./self-update";
+import { updateDecision } from "./self-update";
 import {
   planSlugParts,
   type SlugAction,
@@ -53,12 +53,12 @@ import {
 } from "./slug-planner";
 
 // The pull agent (ADR-0008, ADR-0011, ADR-0017, BAN-109): every 30 s it first
-// moves itself onto `main` when its own code changed there (ADR-0009), then,
-// for every app in the server's list, reads the app's deploy config from the
-// app's `main`, observes its open PRs, Docker projects, Deployments, images
-// and Pangolin resources, asks each pool's planner what to do, and does it,
-// one action at a time. An app whose config is refused, or whose repo can't
-// be read, waits; the others go on.
+// moves itself onto the agent repo's `main` when that moved (ADR-0009,
+// BAN-111), then, for every app in the server's list, reads the app's deploy
+// config from the app's `main`, observes its open PRs, Docker projects,
+// Deployments, images and Pangolin resources, asks each pool's planner what to
+// do, and does it, one action at a time. An app whose config is refused, or
+// whose repo can't be read, waits; the others go on.
 
 const SLEEP_MS = 30_000;
 
@@ -67,6 +67,8 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 type Settings = {
   apps: { entry: AppEntry; github: GitHub }[];
   previews: Pangolin;
+  /** An installation token for the agent repo, which its clone fetches with. */
+  agentToken: () => Promise<string>;
 };
 
 async function start(): Promise<Settings> {
@@ -103,7 +105,7 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return { apps, previews };
+    return { apps, previews, agentToken: () => tokens.tokenFor(clone.AGENT_REPO) };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -114,33 +116,29 @@ async function start(): Promise<Settings> {
 const failedUpdates = new Set<string>();
 
 /**
- * Rebuilds and restarts the agent from its own clone of `main` when its code
- * differs from the commit it runs (ADR-0009). It blocks the loop like any
- * action; on success the new agent replaces this one in the middle of it.
+ * Rebuilds and restarts the agent from its own clone of the agent repo's
+ * `main` when `main` isn't the commit it runs (ADR-0009, BAN-111). It blocks
+ * the loop like any action; on success the new agent replaces this one in the
+ * middle of it.
  */
-async function keepCurrent(): Promise<void> {
+async function keepCurrent({ agentToken }: Settings): Promise<void> {
   let main: string;
   try {
-    main = await clone.fetchMain();
+    main = await clone.fetchMain(await agentToken());
   } catch (error) {
     console.error(`Self-update: couldn't fetch main, trying again next loop: ${errorText(error)}`);
     return;
   }
   // Empty for an agent a person started; the helper sets it to what it builds.
-  const running = process.env.BANKI_PREVIEW_COMMIT?.trim() ?? "";
-  const decision = updateDecision({
-    running,
-    main,
-    changedPaths: isCommit(running) ? await clone.changedPaths(running, main) : undefined,
-    failed: failedUpdates,
-  });
+  const running = process.env.DOCKOLIN_COMMIT?.trim() ?? "";
+  const decision = updateDecision({ running, main, failed: failedUpdates });
   if (decision.kind !== "update") return;
 
   const target = `main ${shortSha(main)}`;
   console.log(`Self-update: rebuilding on ${target}, since ${decision.why}`);
   failedUpdates.add(main);
   try {
-    const exitCode = await runHelper(main, process.env.BANKI_PREVIEW_SECRETS ?? "");
+    const exitCode = await runHelper(main, process.env.DOCKOLIN_SECRETS ?? "");
     console.error(
       exitCode === 0
         ? `Self-update to ${target}: the helper finished, but didn't replace this agent. Keeping it, and not trying ${target} again`
@@ -504,7 +502,7 @@ const settings = await start();
 for (let loop = 0; ; loop++) {
   // A failed update is logged and leaves this agent running: the apps are
   // reconciled regardless.
-  await keepCurrent().catch((error: unknown) => {
+  await keepCurrent(settings).catch((error: unknown) => {
     console.error(`Self-update failed: ${errorText(error)}`);
   });
   try {

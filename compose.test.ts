@@ -86,7 +86,7 @@ const HARDENING = {
 };
 
 const render = (env: Record<string, string> = {}) =>
-  config("agent.compose.yaml", { BANKI_PREVIEW_SECRETS: secrets, ...env });
+  config("agent.compose.yaml", { DOCKOLIN_SECRETS: secrets, ...env });
 
 describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
   test("defines banki-previews as internal, on 172.31.255.0/24", async () => {
@@ -144,8 +144,8 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(Object.keys(agent?.networks ?? {})).toEqual(["default"]);
     // The secrets never reach its environment.
     expect(Object.keys(agent?.environment ?? {}).toSorted()).toEqual([
-      "BANKI_PREVIEW_COMMIT",
-      "BANKI_PREVIEW_SECRETS",
+      "DOCKOLIN_COMMIT",
+      "DOCKOLIN_SECRETS",
       "GITHUB_APP_ID",
       "HOME",
       "PANGOLIN_API_URL",
@@ -156,18 +156,18 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
 
   test("tells the agent the commit the helper built it from, and the secrets directory's host path", async () => {
     const commit = "b".repeat(40);
-    const { services } = await render({ BANKI_PREVIEW_COMMIT: commit });
+    const { services } = await render({ DOCKOLIN_COMMIT: commit });
 
     expect(services.agent?.environment).toMatchObject({
-      BANKI_PREVIEW_COMMIT: commit,
-      BANKI_PREVIEW_SECRETS: secrets,
+      DOCKOLIN_COMMIT: commit,
+      DOCKOLIN_SECRETS: secrets,
     });
   });
 
   test("leaves the commit empty for an agent a person starts, so it moves onto main", async () => {
     const { services } = await render();
 
-    expect(services.agent?.environment?.BANKI_PREVIEW_COMMIT).toBe("");
+    expect(services.agent?.environment?.DOCKOLIN_COMMIT).toBe("");
   });
 
   test("names the clone's volume outside the project, so the helper can mount it", async () => {

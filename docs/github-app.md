@@ -1,8 +1,8 @@
 # The agent's GitHub App
 
 The agent calls GitHub as a private GitHub App on dkomeza's account, not
-with a personal access token (PAT). For each app repo it deploys, it gets an
-installation token that:
+with a personal access token (PAT). For each app repo it deploys, and for
+`dkomeza/dockolin` itself, it gets an installation token that:
 
 - covers only that one repo;
 - carries only the App's permissions, listed below;
@@ -21,7 +21,7 @@ repository permissions. It has no account permissions.
 | ------------- | -------------- | ------------------------------------------------------------------------------------- |
 | Deployments   | Read and write | Reads the Deployments it plans from, creates PR Previews' Deployments, sets statuses. |
 | Pull requests | Read-only      | Lists the open PRs.                                                                   |
-| Contents      | Read-only      | Reads each app's deploy config from its `main` (BAN-109).                             |
+| Contents      | Read-only      | Reads each app's deploy config from its `main` (BAN-109), and fetches its own `main`. |
 | Metadata      | Read-only      | Required by GitHub for every App.                                                     |
 
 It has no Packages permission, because GitHub Apps can't have one (see
@@ -47,8 +47,10 @@ You do this once, on github.com, signed in as dkomeza.
 7. Under **Private keys**, click **Generate a private key**. The browser
    downloads a `.pem` file.
 8. Click **Install App**, then **Install** on dkomeza's account. Pick **Only
-   select repositories** and choose the app repos the agent deploys, such as
-   `dkomeza/banki`.
+   select repositories** and choose `dkomeza/dockolin` and the app repos the
+   agent deploys, such as `dkomeza/banki`. The agent fetches its own code
+   from `dkomeza/dockolin`'s `main` to update itself (see
+   [Self-update](#self-update)), and that repo is private.
 9. Back under **General**, in **Display information**, upload
    [`docs/logo.png`](logo.png) as the logo, and set **Badge background
    color** to `#0b1a2c`. GitHub shows the logo as the avatar of the App's
@@ -95,6 +97,22 @@ For each GitHub call, the agent asks for a token for the repo:
 
 Each call takes its token from the cache. A deploy that runs for many minutes
 never holds a token that expires partway through it.
+
+## Self-update
+
+The agent keeps its own clone of `dkomeza/dockolin`'s `main`. It fetches that
+clone at the start of every loop, with an installation token for
+`dkomeza/dockolin`. When `main` is a commit other than the one the agent was
+built from, a helper container rebuilds the agent from the clone and replaces
+it. A merge to `main` reaches the running agent within a loop or two. An
+agent a person started by hand moves onto `main` on its first loop.
+
+Only `dkomeza/dockolin`'s `main` is ever fetched or built. No app repo's code
+is. If the helper's build fails, the old agent keeps running, and it doesn't
+try that `main` again until the next merge or a restart.
+
+If the App isn't installed on `dkomeza/dockolin`, the agent still deploys the
+apps, but logs on every loop that it couldn't fetch `main`.
 
 ## Rotating the key
 

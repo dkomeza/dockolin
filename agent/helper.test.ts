@@ -24,7 +24,7 @@ describe("the helper's invocation", () => {
       "docker",
       "compose",
       "--file",
-      "/src/deploy/preview/agent.compose.yaml",
+      "/src/agent.compose.yaml",
       "up",
       "--detach",
       "--build",
@@ -52,14 +52,14 @@ describe("the helper's invocation", () => {
   test("gives Compose the secrets directory and the commit it builds", () => {
     expect(valuesOf(argv, "--env")).toEqual([
       "HOME=/tmp",
-      `BANKI_PREVIEW_SECRETS=${SECRETS}`,
-      `BANKI_PREVIEW_COMMIT=${MAIN}`,
+      `DOCKOLIN_SECRETS=${SECRETS}`,
+      `DOCKOLIN_COMMIT=${MAIN}`,
     ]);
   });
 
   for (const secrets of ["", "relative/dir", "/a,b", "/a:/etc"]) {
     test(`refuses a secrets directory of ${JSON.stringify(secrets)}`, () => {
-      expect(() => helperInvocation(MAIN, secrets)).toThrow(/BANKI_PREVIEW_SECRETS/);
+      expect(() => helperInvocation(MAIN, secrets)).toThrow(/DOCKOLIN_SECRETS/);
     });
   }
 });
