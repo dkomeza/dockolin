@@ -1,6 +1,9 @@
 node_modules/
 .tsbuild/
 *.tsbuildinfo
+.env
+.env.*
+!.env.example
 .DS_Store
 
 # bootstrap.test.ts writes its throwaway secrets beside itself.
