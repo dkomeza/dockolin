@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { PangolinResource } from "./planner";
+import type { PangolinResource, ServiceState } from "./planner";
 import { ownedResources } from "./planner";
 import {
   type SlugAction,
@@ -12,6 +12,7 @@ import {
   slugImagesToCheck,
   slugPayload,
 } from "./slug-planner";
+import { BANKI_NAMES } from "./test-app";
 
 // The slug planner decides everything about the Slug Previews, from what
 // Docker, GitHub, GHCR and Pangolin say right now and the time, the way
@@ -48,14 +49,21 @@ const deployment = (
   };
 };
 
-const project = (slug: string, overrides: Partial<SlugProject> = {}): SlugProject => ({
+/** A project of banki's two services, `api` and `web`, each running unless overridden. */
+const project = (
+  slug: string,
+  {
+    api = "running",
+    web = "running",
+    ...overrides
+  }: Partial<SlugProject> & { api?: ServiceState; web?: ServiceState } = {},
+): SlugProject => ({
   slug,
   sha: SHA_A,
   // Deployed a minute after the Deployment was created, as the agent does.
   deployedAt: new Date(EARLIER.getTime() + 60_000),
   digests: { api: API_DIGEST, web: WEB_DIGEST },
-  api: "running",
-  web: "running",
+  services: { api, web },
   ...overrides,
 });
 
@@ -85,6 +93,7 @@ const ready = (slug: string, sha: string) => ({
 });
 
 const input = (overrides: Partial<SlugPlanInput> = {}): SlugPlanInput => ({
+  app: { names: BANKI_NAMES, routed: "web" },
   projects: [],
   deployments: [],
   images: [],
@@ -721,7 +730,7 @@ describe("a bad payload", () => {
 
       const actions = planSlugs(input({ deployments: [broken], images: [ready("blue", SHA_A)] }));
 
-      expect(slugPayload(broken)).toBeUndefined();
+      expect(slugPayload(broken, BANKI_NAMES)).toBeUndefined();
       expect(actions).toEqual([{ pool: "slug", kind: "mark-invalid", deploymentId: broken.id }]);
     });
   }
@@ -755,7 +764,11 @@ describe("a bad payload", () => {
   test("a good payload is read, with its time to live clamped", () => {
     const good = deployment("blue", SHA_A, "queued", { ref: "proto/blue", ttlHours: 999 });
 
-    expect(slugPayload(good)).toEqual({ slug: "blue", ref: "proto/blue", ttlHours: 336 });
+    expect(slugPayload(good, BANKI_NAMES)).toEqual({
+      slug: "blue",
+      ref: "proto/blue",
+      ttlHours: 336,
+    });
   });
 });
 
@@ -996,6 +1009,7 @@ describe("Pangolin resources", () => {
         resource(5, "pr-5.banki.dkomeza.com", [SITE], { name: "banki-pr-5" }),
       ],
       SITE,
+      BANKI_NAMES,
     );
 
     expect(owned).toEqual([
@@ -1011,8 +1025,12 @@ describe("Pangolin resources", () => {
       resource(2, "pr-5.banki.dkomeza.com", [SITE], { name: "banki-pr-5" }),
     ];
 
-    expect(ownedResources(resources, SITE).map((owned) => owned.resourceId)).toEqual([2]);
-    expect(ownedSlugResources(resources, SITE).map((owned) => owned.resourceId)).toEqual([1]);
+    expect(ownedResources(resources, SITE, BANKI_NAMES).map((owned) => owned.resourceId)).toEqual([
+      2,
+    ]);
+    expect(
+      ownedSlugResources(resources, SITE, BANKI_NAMES).map((owned) => owned.resourceId),
+    ).toEqual([1]);
   });
 
   test("neither pool ever owns Edge's or Production's resource, on any site or none", () => {
@@ -1036,8 +1054,8 @@ describe("Pangolin resources", () => {
       )
       .map((each, index) => ({ ...each, resourceId: index + 1 }));
 
-    expect(ownedResources(resources, SITE)).toEqual([]);
-    expect(ownedSlugResources(resources, SITE)).toEqual([]);
+    expect(ownedResources(resources, SITE, BANKI_NAMES)).toEqual([]);
+    expect(ownedSlugResources(resources, SITE, BANKI_NAMES)).toEqual([]);
     expect(planSlugs(input({ resources }))).toEqual([]);
   });
 });
@@ -1071,27 +1089,29 @@ describe("reading Deployments newest first", () => {
       deployment("x", SHA_A, "failure", { payload: {} }),
     ];
 
-    expect(readEnoughSlugDeployments([project("blue")], [made, ...page], page)).toBe(true);
+    expect(readEnoughSlugDeployments(BANKI_NAMES, [project("blue")], [made, ...page], page)).toBe(
+      true,
+    );
   });
 
   test("goes on while a project's Deployment isn't read yet", () => {
     const page = [deployment("cyan", SHA_A, "inactive")];
 
-    expect(readEnoughSlugDeployments([project("blue")], page, page)).toBe(false);
+    expect(readEnoughSlugDeployments(BANKI_NAMES, [project("blue")], page, page)).toBe(false);
   });
 
   test("goes on while the last page holds a Deployment that may still need marking", () => {
     for (const status of ["success", "failure", "queued"] as const) {
       const page = [deployment("blue", SHA_A, status)];
 
-      expect(readEnoughSlugDeployments([], page, page)).toBe(false);
+      expect(readEnoughSlugDeployments(BANKI_NAMES, [], page, page)).toBe(false);
     }
   });
 
   test("goes on while the last page holds a bad payload not yet marked a failure", () => {
     const page = [deployment("blue", SHA_A, "queued", { payload: {} })];
 
-    expect(readEnoughSlugDeployments([], page, page)).toBe(false);
+    expect(readEnoughSlugDeployments(BANKI_NAMES, [], page, page)).toBe(false);
   });
 });
 
@@ -1108,6 +1128,7 @@ describe("a restart", () => {
       resources: [resource(40, host("blue"))],
     });
 
-    expect(planSlugs(observed)).toEqual(planSlugs(structuredClone(observed)));
+    const { app, ...observations } = observed;
+    expect(planSlugs(observed)).toEqual(planSlugs({ ...structuredClone(observations), app }));
   });
 });

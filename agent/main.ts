@@ -1,42 +1,45 @@
-import { type AnyAction, NO_PLAN, orderPlans, orSkip, type Pool, runActions } from "./act";
+import {
+  type AnyAction,
+  type AppAction,
+  type AppPlan,
+  NO_PLAN,
+  orderApps,
+  orderPlans,
+  orSkip,
+  type Pool,
+  runActions,
+} from "./act";
+import { type App, builtServices, imagesOf } from "./app";
+import { type AppEntry, domainsOverlap } from "./app-config";
 import * as clone from "./clone";
 import {
   ConfigError,
   gitHubAppId,
   pangolinSettings,
-  PR_PREVIEW_RESOURCES,
-  previewLimits,
+  readAppSecret,
+  readApps,
   readSecret,
   SECRETS,
-  type ServiceResources,
-  slugPreviewLimits,
 } from "./config";
 import { confirm, deploy, type Services } from "./deploy";
 import * as docker from "./docker";
 import { lookUp } from "./ghcr";
 import { gitHub, type GitHub } from "./github";
-import { installationTokens } from "./github-app";
+import { appJwt, installationTokens } from "./github-app";
 import { HELPER, removeFinishedHelper, runHelper, START_WAIT_MS } from "./helper";
+import { appLoader } from "./load";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts } from "./long-lived-planner";
-import {
-  keyOf,
-  longLivedProject,
-  type PreviewKey,
-  projectName,
-  REPO,
-  shortSha,
-  SLUG_ENVIRONMENT,
-} from "./naming";
-import { type Pangolin, pangolin } from "./pangolin";
+import { keyOf, shortSha } from "./naming";
+import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
   type DockerProject,
   type ImagesReady,
   imagesToCheck,
+  type PangolinResource,
   isFullReadLoop,
-  type Limits,
   type PlanParts,
   planParts,
 } from "./planner";
@@ -45,54 +48,52 @@ import {
   planSlugParts,
   type SlugAction,
   type SlugImagesReady,
-  type SlugLimits,
   type SlugProject,
   slugImagesToCheck,
 } from "./slug-planner";
 
-// The pull agent (ADR-0008, ADR-0011, ADR-0017): every 30 s it first moves
-// itself onto `main` when its own code changed there (ADR-0009), then
-// observes the open PRs, the Docker projects, the `preview`, `slug-preview`,
-// `edge` and `production` Deployments, the images and the Pangolin
-// resources, asks each pool's planner what to do, and does it, one action at
-// a time.
+// The pull agent (ADR-0008, ADR-0011, ADR-0017, BAN-109): every 30 s it first
+// moves itself onto `main` when its own code changed there (ADR-0009), then,
+// for every app in the server's list, reads the app's deploy config from the
+// app's `main`, observes its open PRs, Docker projects, Deployments, images
+// and Pangolin resources, asks each pool's planner what to do, and does it,
+// one action at a time. An app whose config is refused, or whose repo can't
+// be read, waits; the others go on.
 
 const SLEEP_MS = 30_000;
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
-  github: GitHub;
+  apps: { entry: AppEntry; github: GitHub }[];
   previews: Pangolin;
-  limits: Limits;
-  slugLimits: SlugLimits & { resources: ServiceResources };
 };
 
 async function start(): Promise<Settings> {
   try {
-    const limits = previewLimits();
+    const entries = readApps();
+    if (entries.length === 0) throw new ConfigError("The list of apps is empty. Run bootstrap.");
+    const appId = gitHubAppId();
     // The key is read on every mint, so one `bootstrap` rewrites applies
-    // without a restart; the App ID only on start.
+    // without a restart; the App ID only on start. A key that can't sign
+    // stops the start, not every loop.
+    appJwt(appId, readSecret(SECRETS.githubAppKey), new Date());
     const tokens = installationTokens({
-      appId: gitHubAppId(),
+      appId,
       privateKey: () => readSecret(SECRETS.githubAppKey),
     });
-    const github = gitHub(() => tokens.tokenFor(REPO));
-    // A first token now, so a missing or wrong App stops the start, not every loop.
-    await tokens.tokenFor(REPO);
-    const slugLimits = slugPreviewLimits();
+    const apps = entries.map((entry) => ({
+      entry,
+      github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)),
+    }));
     const previews = await pangolin({
       ...pangolinSettings(),
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
-    console.log(`Watching ${REPO}, routing Previews through Pangolin site ${previews.siteId}`);
-    console.log(
-      `At most ${limits.cap} PR Previews run at once, and each is removed ${limits.idleDays} days after its last deploy`,
-    );
-    const { apiMemory, apiCpus, webMemory, webCpus } = slugLimits.resources;
-    console.log(
-      `At most ${slugLimits.cap} Slug Previews run at once, each with api ${apiMemory} / ${apiCpus} CPU and web ${webMemory} / ${webCpus} CPU`,
-    );
+    console.log(`Routing Previews through Pangolin site ${previews.siteId}`);
+    for (const { entry } of apps) {
+      console.log(`${entry.name}: watching ${entry.repo}, with its secrets in ${entry.secretsDir}`);
+    }
     // The helper whose `up` started this agent may still be finishing it.
     const leftover = await removeFinishedHelper(START_WAIT_MS).catch((error: unknown) => {
       console.error(`Couldn't remove the old ${HELPER}: ${errorText(error)}`);
@@ -102,7 +103,7 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return { github, previews, limits, slugLimits };
+    return { apps, previews };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -113,10 +114,9 @@ async function start(): Promise<Settings> {
 const failedUpdates = new Set<string>();
 
 /**
- * Rebuilds and restarts the agent from its own clone of `main` when anything
- * under deploy/preview/ differs from the commit it runs (ADR-0009). It blocks
- * the loop like any action; on success the new agent replaces this one in the
- * middle of it.
+ * Rebuilds and restarts the agent from its own clone of `main` when its code
+ * differs from the commit it runs (ADR-0009). It blocks the loop like any
+ * action; on success the new agent replaces this one in the middle of it.
  */
 async function keepCurrent(): Promise<void> {
   let main: string;
@@ -153,105 +153,221 @@ async function keepCurrent(): Promise<void> {
   }
 }
 
+const loader = appLoader();
+
 /**
- * Which pool's deploy goes first when both have one waiting. Only fairness
- * hangs on it, so losing it to a restart loses nothing that matters.
+ * Which Preview pool's deploy goes first in each app when both have one
+ * waiting, and which app's deploy goes first when more than one has. Only
+ * fairness hangs on them, so losing them to a restart loses nothing that
+ * matters.
  */
-let turn: Pool = "pr";
+const turns = new Map<string, Pool>();
+let appTurn = 0;
 
-async function reconcile(settings: Settings, loop: number): Promise<void> {
-  const { github, previews, limits, slugLimits } = settings;
-  // The Deployments are read only as far back as the open PRs and the Docker
-  // projects need, so Docker comes first (it is local and quick). Docker and
-  // Pangolin serve every pool (Pangolin only the Previews, but it fails the
-  // loop all the same), so failing them fails the loop; each pool's own
-  // GitHub reads fail only that pool, which then waits, untouched.
-  const [projects, installations] = await Promise.all([
-    docker.discoverProjects(),
-    longLivedDocker.discoverLongLived(),
-  ]);
-  const full = isFullReadLoop(loop);
-  const [prRead, slugDeployments, longLivedDeployments, resources] = await Promise.all([
-    orSkip("PR Previews", async () => {
-      const pullRequests = await github.openPullRequests();
-      const deployments = await github.previewDeployments(pullRequests, projects.prs, { full });
-      return { pullRequests, deployments };
-    }),
-    orSkip("Slug Previews", () => github.slugPreviewDeployments(projects.slugs, { full })),
-    orSkip("Long-lived installations", () => github.longLivedDeployments({ full })),
-    previews.resources(),
-  ]);
-  const now = new Date();
-  const shared = { resources, siteId: previews.siteId, now };
+/** The refusals already logged, so each is logged once while it lasts. */
+let refusedBefore = new Set<string>();
 
-  let prPlan: PlanParts<Action> = NO_PLAN;
-  if (prRead !== undefined) {
-    const observed = { ...prRead, ...shared, projects: projects.prs, limits };
-    const images: ImagesReady[] = [];
-    // The PR pool has no timeout, so a failed lookup counts as not ready.
-    for (const { pr, sha } of imagesToCheck(observed)) {
-      const found = await lookUp(pr, sha);
-      if (typeof found === "object") images.push({ pr, sha, digests: found.digests });
-    }
-    prPlan = planParts({ ...observed, images });
-  }
-
-  let slugPlan: PlanParts<SlugAction> = NO_PLAN;
-  if (slugDeployments !== undefined) {
-    const observed = {
-      ...shared,
-      deployments: slugDeployments,
-      projects: projects.slugs,
-      limits: { cap: slugLimits.cap },
-    };
-    const images: SlugImagesReady[] = [];
-    const missing: { slug: string; sha: string }[] = [];
-    for (const { slug, sha } of slugImagesToCheck(observed)) {
-      const found = await lookUp(slug, sha);
-      if (typeof found === "object") images.push({ slug, sha, digests: found.digests });
-      else if (found === "missing") missing.push({ slug, sha });
-    }
-    slugPlan = planSlugParts({ ...observed, images, missing });
-  }
-
-  // No images to look up: a Long-lived Deployment's payload names them.
-  const longLivedPlan =
-    longLivedDeployments === undefined
-      ? NO_PLAN
-      : planLongLivedParts({ installations, deployments: longLivedDeployments, now });
-
-  const ordered = orderPlans(prPlan, slugPlan, turn, longLivedPlan);
-  turn = ordered.turn;
-  const resourcesFor = (key: PreviewKey) =>
-    typeof key === "number" ? PR_PREVIEW_RESOURCES : slugLimits.resources;
-  const context = { github, previews, now, resourcesFor };
-  await runActions(ordered.actions, summary, (action) =>
-    isLongLivedAction(action)
-      ? executeLongLived(action, context)
-      : isSlugAction(action)
-        ? executeSlug(action, context)
-        : execute(action, context),
-  );
-}
-
+/** One app this loop: its config, its GitHub adapter, and what its actions act through. */
 type Context = {
+  app: App;
   github: GitHub;
   previews: Pangolin;
   now: Date;
-  resourcesFor: (key: PreviewKey) => ServiceResources;
 };
 
-const isSlugAction = (action: AnyAction): action is SlugAction =>
+async function reconcile(settings: Settings, loop: number): Promise<void> {
+  const { previews } = settings;
+  const loaded: Context[] = [];
+  const refused = new Set<string>();
+  const now = new Date();
+  for (const { entry, github } of settings.apps) {
+    const app = await loader.load(entry, github);
+    if (app === undefined) continue;
+    // Two apps whose domains overlap would each own the other's Pangolin
+    // resources: the one later in the list waits until one of them moves.
+    const clash = loaded.find((other) =>
+      domainsOverlap(other.app.config.domain, app.config.domain),
+    );
+    let why: string | undefined;
+    if (clash !== undefined) {
+      why = `its domain ${app.config.domain} overlaps ${clash.app.name}'s ${clash.app.config.domain}`;
+    } else if (app.config.previews !== undefined) {
+      const domain = await previews.domainId(app.config.domain).catch((error: unknown) => {
+        // Pangolin's, not the config's: the app waits this loop only.
+        console.error(
+          `${app.name}: couldn't ask Pangolin for its domain, so its deploys wait: ${errorText(error)}`,
+        );
+        return null;
+      });
+      if (domain === null) continue;
+      if (domain === undefined)
+        why = `Pangolin has no domain ${app.config.domain} for its Previews`;
+    }
+    if (why !== undefined) {
+      const message = `${app.name}: the deploy config at main ${shortSha(app.commit)} can't be deployed, so nothing of ${app.repo} is: ${why}`;
+      refused.add(message);
+      if (!refusedBefore.has(message)) console.error(message);
+      continue;
+    }
+    loaded.push({ app, github, previews, now });
+  }
+  refusedBefore = refused;
+
+  // Pangolin serves every app's Previews, so failing it fails the loop.
+  const resources = loaded.some(({ app }) => app.config.previews !== undefined)
+    ? await previews.resources()
+    : [];
+  const full = isFullReadLoop(loop);
+  const plans: { app: string; plan: AppPlan }[] = [];
+  for (const context of loaded) {
+    // Docker failing for one app fails only that app's loop.
+    const plan = await orSkip(context.app.name, () => planApp(context, resources, full));
+    if (plan !== undefined) plans.push({ app: context.app.name, plan });
+  }
+
+  const ordered = orderApps(plans, appTurn);
+  appTurn = ordered.turn;
+  const contexts = new Map(loaded.map((context) => [context.app.name, context]));
+  await runActions(
+    ordered.actions,
+    (action) => summary(action, contexts),
+    (action) => {
+      const context = contexts.get(action.app);
+      if (context === undefined) throw new Error(`no app ${action.app}`);
+      return isLongLivedAction(action)
+        ? executeLongLived(action, context)
+        : isSlugAction(action)
+          ? executeSlug(action, context)
+          : execute(action, context);
+    },
+  );
+}
+
+/** One app's observations, and its pools' plans, ordered. */
+async function planApp(
+  context: Context,
+  resources: PangolinResource[],
+  full: boolean,
+): Promise<AppPlan> {
+  const { app, github, previews, now } = context;
+  const { config, names } = app;
+  const name = app.name;
+  // The Deployments are read only as far back as the open PRs and the Docker
+  // projects need, so Docker comes first (it is local and quick). Each pool's
+  // own GitHub reads fail only that pool, which then waits, untouched.
+  const projects =
+    config.previews === undefined ? { prs: [], slugs: [] } : await docker.discoverProjects(app);
+  const installations =
+    config.longLived === undefined ? {} : await longLivedDocker.discoverLongLived(app);
+  const prPool = config.previews?.pr;
+  const slugPool = config.previews?.slug;
+  const longLived = config.longLived;
+  const [prRead, slugDeployments, longLivedDeployments] = await Promise.all([
+    prPool === undefined
+      ? undefined
+      : orSkip(`${name}: PR Previews`, async () => {
+          const pullRequests = await github.openPullRequests();
+          const deployments = await github.previewDeployments(
+            prPool.environment,
+            pullRequests,
+            projects.prs,
+            { full },
+          );
+          return { pullRequests, deployments };
+        }),
+    slugPool === undefined
+      ? undefined
+      : orSkip(`${name}: Slug Previews`, () =>
+          github.slugPreviewDeployments(slugPool.environment, names, projects.slugs, { full }),
+        ),
+    longLived === undefined
+      ? undefined
+      : orSkip(`${name}: long-lived installations`, () =>
+          github.longLivedDeployments(
+            longLived.environments.map((environment) => environment.name),
+            builtServices(app),
+            { full },
+          ),
+        ),
+  ]);
+  const shared = { resources, siteId: previews.siteId, now };
+  const images = { images: imagesOf(app), projectName: names.projectName };
+  const routed = config.route.service;
+
+  let prPlan: PlanParts<Action> = NO_PLAN;
+  if (prPool !== undefined && prRead !== undefined) {
+    const observed = {
+      ...prRead,
+      ...shared,
+      app: { repo: app.repo, names, routed },
+      projects: projects.prs,
+      limits: { cap: prPool.cap, idleDays: prPool.idleDays },
+    };
+    const ready: ImagesReady[] = [];
+    // The PR pool has no timeout, so a failed lookup counts as not ready.
+    for (const { pr, sha } of imagesToCheck(observed)) {
+      const found = await lookUp(images, pr, sha);
+      if (typeof found === "object") ready.push({ pr, sha, digests: found.digests });
+    }
+    prPlan = planParts({ ...observed, images: ready });
+  }
+
+  let slugPlan: PlanParts<SlugAction> = NO_PLAN;
+  if (slugPool !== undefined && slugDeployments !== undefined) {
+    const observed = {
+      ...shared,
+      app: { names, routed },
+      deployments: slugDeployments,
+      projects: projects.slugs,
+      limits: { cap: slugPool.cap },
+    };
+    const ready: SlugImagesReady[] = [];
+    const missing: { slug: string; sha: string }[] = [];
+    for (const { slug, sha } of slugImagesToCheck(observed)) {
+      const found = await lookUp(images, slug, sha);
+      if (typeof found === "object") ready.push({ slug, sha, digests: found.digests });
+      else if (found === "missing") missing.push({ slug, sha });
+    }
+    slugPlan = planSlugParts({ ...observed, images: ready, missing });
+  }
+
+  // No images to look up: a long-lived Deployment's payload names them.
+  const longLivedPlan =
+    longLived === undefined || longLivedDeployments === undefined
+      ? NO_PLAN
+      : planLongLivedParts({
+          app: {
+            environments: longLived.environments.map((environment) => ({
+              name: environment.name,
+              resettable: environment.resettable,
+            })),
+            images: imagesOf(app),
+          },
+          installations,
+          deployments: longLivedDeployments,
+          now,
+        });
+
+  const ordered = orderPlans(prPlan, slugPlan, turns.get(name) ?? "pr", longLivedPlan);
+  turns.set(name, ordered.turn);
+  return ordered;
+}
+
+const isSlugAction = (action: AnyAction): action is SlugAction & { app: string } =>
   "pool" in action && action.pool === "slug";
 
-const isLongLivedAction = (action: AnyAction): action is LongLivedAction =>
+const isLongLivedAction = (action: AnyAction): action is LongLivedAction & { app: string } =>
   "pool" in action && action.pool === "long-lived";
 
+const routedOf = (app: App): RoutedApp => ({ names: app.names, route: app.config.route });
+
 async function execute(action: Action, context: Context) {
-  const { github, previews } = context;
+  const { app, github, previews } = context;
   switch (action.kind) {
     case "create-deployment": {
-      const id = await github.createDeployment(action.pr, action.sha);
+      const environment = app.config.previews?.pr?.environment;
+      if (environment === undefined) throw new Error(`${app.name} has no PR Previews`);
+      const id = await github.createDeployment(environment, action.pr, action.sha);
       await github.setStatus(id, "queued", `waiting for images of ${shortSha(action.sha)}`);
       return;
     }
@@ -283,14 +399,14 @@ async function execute(action: Action, context: Context) {
         action.reason === "closed" ? "PR closed" : "superseded by a newer deploy",
       );
     case "create-resource":
-      return previews.createOrKeep(action.pr);
+      return previews.createOrKeep(routedOf(app), action.pr);
     case "delete-resource":
       return previews.deleteResource(action.resourceId);
   }
 }
 
 async function executeSlug(action: SlugAction, context: Context) {
-  const { github, previews } = context;
+  const { app, github, previews } = context;
   switch (action.kind) {
     case "mark-queued":
       return github.setStatus(
@@ -321,19 +437,20 @@ async function executeSlug(action: SlugAction, context: Context) {
     case "mark-failed":
       return github.setStatus(action.deploymentId, "failure", action.description);
     case "create-resource":
-      return previews.createOrKeep(action.slug);
+      return previews.createOrKeep(routedOf(app), action.slug);
     case "delete-resource":
       return previews.deleteResource(action.resourceId);
   }
 }
 
-async function executeLongLived(action: LongLivedAction, { github }: Context) {
+async function executeLongLived(action: LongLivedAction, { app, github }: Context) {
   switch (action.kind) {
     case "deploy":
       return deployLongLived(action, {
+        app,
         github,
         docker: longLivedDocker,
-        readSecret,
+        readSecret: (name) => readAppSecret(app, name),
         sleep: (ms) => Bun.sleep(ms),
       });
     case "mark-inactive":
@@ -344,30 +461,34 @@ async function executeLongLived(action: LongLivedAction, { github }: Context) {
 }
 
 async function teardown(project: DockerProject | SlugProject, context: Context): Promise<void> {
-  const target = docker.targetOf(project, context.now, context.resourcesFor(keyOf(project)));
-  const result = await docker.down(target);
+  const prepared = await docker.prepare(docker.targetOf(context.app, project, context.now));
+  const result = await docker.down(prepared);
   if (result.exitCode !== 0) throw new Error(`down ${docker.failure(result)}`);
 }
 
-const services = ({ github, previews, resourcesFor }: Context): Services => ({
+const services = ({ app, github, previews }: Context): Services => ({
+  app,
   github,
-  pangolin: previews,
+  pangolin: { createOrKeep: (key) => previews.createOrKeep(routedOf(app), key) },
   docker,
-  resourcesFor,
-  readSecret,
+  readSecret: (name) => readAppSecret(app, name),
   sleep: (ms) => Bun.sleep(ms),
 });
 
-function summary(action: AnyAction): string {
+function summary(action: AppAction, contexts: Map<string, Context>): string {
+  const names = contexts.get(action.app)?.app.names;
+  if (names === undefined) return `${action.app}: ${action.kind}`;
   if (isLongLivedAction(action)) {
-    const project = longLivedProject(action.environment);
+    const project = names.longLivedProject(action.environment);
     if (action.kind === "deploy") return `${project}: deploy ${shortSha(action.sha)}`;
     return `${project}: ${action.kind} deployment ${action.deploymentId}`;
   }
   if (action.kind === "mark-invalid") {
-    return `${SLUG_ENVIRONMENT} deployment ${action.deploymentId}: mark-invalid`;
+    return `${action.app} Slug Preview deployment ${action.deploymentId}: mark-invalid`;
   }
-  const project = projectName(action.kind === "teardown" ? keyOf(action.project) : keyOf(action));
+  const project = names.projectName(
+    action.kind === "teardown" ? keyOf(action.project) : keyOf(action),
+  );
   if (action.kind === "remove") return `${project}: remove (${action.reason})`;
   if (action.kind === "mark-inactive") {
     return `${project}: mark-inactive deployment ${action.deploymentId} (${action.reason})`;
@@ -381,8 +502,8 @@ function summary(action: AnyAction): string {
 
 const settings = await start();
 for (let loop = 0; ; loop++) {
-  // A failed update is logged and leaves this agent running: the Previews
-  // are reconciled regardless.
+  // A failed update is logged and leaves this agent running: the apps are
+  // reconciled regardless.
   await keepCurrent().catch((error: unknown) => {
     console.error(`Self-update failed: ${errorText(error)}`);
   });

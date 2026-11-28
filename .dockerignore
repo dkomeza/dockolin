@@ -1,7 +1,6 @@
-# The agent's image takes only the Preview and Long-lived templates and the
-# agent's code.
+# The agent's image takes only the agent's code: each app's templates come
+# from that app's main.
 *
-!compose.yaml
-!long-lived.compose.yaml
 !agent/*.ts
 agent/*.test.ts
+agent/test-app.ts

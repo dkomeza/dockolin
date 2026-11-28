@@ -1,5 +1,13 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { type AnyAction, NO_PLAN, orderPlans, orSkip, runActions } from "./act";
+import {
+  type AnyAction,
+  type AppPlan,
+  NO_PLAN,
+  orderApps,
+  orderPlans,
+  orSkip,
+  runActions,
+} from "./act";
 import { ConfigError } from "./config";
 import type { LongLivedAction } from "./long-lived-planner";
 import type { Action, DockerProject } from "./planner";
@@ -13,8 +21,7 @@ const project = (pr: number): DockerProject => ({
   sha: "a".repeat(40),
   deployedAt: new Date("2026-10-20T11:00:00Z"),
   digests: undefined,
-  api: "running",
-  web: "running",
+  services: { api: "running", web: "running" },
 });
 
 const removal = (pr: number, reason: "evicted" | "idle"): Extract<Action, { kind: "remove" }> => ({
@@ -45,8 +52,7 @@ const slugProject = (slug: string): SlugProject => ({
   sha: "a".repeat(40),
   deployedAt: new Date("2026-10-20T11:00:00Z"),
   digests: undefined,
-  api: "running",
-  web: "running",
+  services: { api: "running", web: "running" },
 });
 
 /** A Slug Preview's eviction. */
@@ -343,5 +349,72 @@ describe("observing one pool", () => {
     );
 
     expect(outcome).toBe("stopped");
+  });
+});
+
+const plan = (actions: Partial<AppPlan>): AppPlan => ({
+  upkeep: [],
+  longLivedDeploys: [],
+  previewDeploys: [],
+  ...actions,
+});
+const appLabel = (action: AnyAction & { app: string }) => `${action.app} ${label(action)}`;
+
+describe("more than one app", () => {
+  test("runs every app's upkeep first, then the long-lived deploys, then the Previews'", () => {
+    const { actions } = orderApps(
+      [
+        { app: "banki", plan: plan({ upkeep: [removal(1, "idle")], previewDeploys: [deploy(3)] }) },
+        {
+          app: "pop",
+          plan: plan({ upkeep: [removal(2, "idle")], longLivedDeploys: [longLivedDeploy("edge")] }),
+        },
+      ],
+      0,
+    );
+
+    expect(actions.map(appLabel)).toEqual([
+      "banki remove 1",
+      "pop remove 2",
+      "pop deploy edge",
+      "banki deploy 3",
+    ]);
+  });
+
+  test("pass the first deploy to the next app when more than one has one waiting", () => {
+    const plans = [
+      { app: "banki", plan: plan({ previewDeploys: [deploy(3)] }) },
+      { app: "pop", plan: plan({ previewDeploys: [deploy(4)] }) },
+    ];
+    const first = orderApps(plans, 0);
+    const second = orderApps(plans, first.turn);
+
+    expect(first.actions.map(appLabel)).toEqual(["banki deploy 3", "pop deploy 4"]);
+    expect(second.actions.map(appLabel)).toEqual(["pop deploy 4", "banki deploy 3"]);
+    expect(orderApps([plans[0]!], 0).turn).toBe(0);
+  });
+
+  test("an app's failed cleanup holds back only its own deploys: another app's PR 1 is another Preview", async () => {
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    const calls: string[] = [];
+    try {
+      const { actions } = orderApps(
+        [
+          { app: "banki", plan: plan({ upkeep: [removal(1, "evicted")] }) },
+          { app: "pop", plan: plan({ previewDeploys: [deploy(3, [1])] }) },
+        ],
+        0,
+      );
+      await runActions(actions, appLabel, async (action) => {
+        calls.push(appLabel(action));
+        if (action.app === "banki") throw new Error("boom");
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+
+    expect(calls).toEqual(["banki remove 1", "pop deploy 3"]);
   });
 });

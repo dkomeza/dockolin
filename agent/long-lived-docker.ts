@@ -1,51 +1,43 @@
-import { join } from "node:path";
-import { failure, lines, serviceState, setupInvocation, UP_WAIT_SECONDS } from "./docker";
+import { type App, builtServices, imagesOf } from "./app";
+import { compose, digestsOf, failure, lines, type Prepared, serviceState } from "./docker";
 import { AGENT_IMAGE } from "./helper";
 import type {
   LongLivedInstallation,
   LongLivedProject,
   LongLivedVolume,
 } from "./long-lived-planner";
-import {
-  LONG_LIVED_LABELS,
-  type LongLivedEnvironment,
-  longLivedHost,
-  longLivedProject,
-  longLivedVolume,
-} from "./naming";
-import type { ImageDigests } from "./planner";
-import { run, type RunOptions, type RunResult } from "./run";
+import type { ImageDigests, ServiceState } from "./planner";
+import { run, type RunResult } from "./run";
+import { type Injection, render, writeRendered } from "./template";
 
-// The Docker adapter of the Long-lived installations (ADR-0017): finds Edge's
-// and Production's projects and data volumes, runs the Long-lived template's
-// `docker compose` commands, and the Snapshot script in a one-off container.
+// The Docker adapter of an app's long-lived installations (ADR-0017): finds
+// their projects and data volumes, renders the app's long-lived template as
+// template.ts checks it, and runs the Snapshot script in a one-off
+// container. The `docker compose` commands themselves are docker.ts's, on
+// the rendered file.
 
-/** The Long-lived template, baked into the agent's image beside the Preview one. */
-const TEMPLATE = join(import.meta.dir, "..", "long-lived.compose.yaml");
+export { health, pull, runCommand, serviceStates, up } from "./docker";
 
 const COMPOSE_PROJECT = "com.docker.compose.project";
 
-const LABEL_FIELDS = [
-  COMPOSE_PROJECT,
-  LONG_LIVED_LABELS.sha,
-  LONG_LIVED_LABELS.deployedAt,
-  LONG_LIVED_LABELS.apiDigest,
-  LONG_LIVED_LABELS.webDigest,
-];
-const CONTAINER_FORMAT = [
-  ...LABEL_FIELDS.map((label) => `{{.Label "${label}"}}`),
-  `{{.Label "com.docker.compose.service"}}`,
-  `{{.Label "com.docker.compose.oneoff"}}`,
-  "{{.State}}",
-].join("\t");
-const VOLUME_FORMAT = `{{.Name}}\t{{.Label "${LONG_LIVED_LABELS.deployment}"}}`;
-
 const LIST_TIMEOUT_MS = 30_000;
 
-/** Edge's and Production's projects and data volumes, as Docker has them. */
-export async function discoverLongLived(): Promise<
-  Record<LongLivedEnvironment, LongLivedInstallation>
-> {
+/** An app's long-lived installations' projects and data volumes, as Docker has them. */
+export async function discoverLongLived(app: App): Promise<Record<string, LongLivedInstallation>> {
+  const labels = app.names.longLivedLabels;
+  const containerFormat = [
+    COMPOSE_PROJECT,
+    labels.sha,
+    labels.deployedAt,
+    ...builtServices(app).map(labels.digest),
+  ]
+    .map((label) => `{{.Label "${label}"}}`)
+    .concat([
+      `{{.Label "com.docker.compose.service"}}`,
+      `{{.Label "com.docker.compose.oneoff"}}`,
+      "{{.State}}",
+    ])
+    .join("\t");
   const [containers, volumes] = await Promise.all([
     list([
       "docker",
@@ -54,11 +46,11 @@ export async function discoverLongLived(): Promise<
       "--filter",
       `label=${COMPOSE_PROJECT}`,
       "--format",
-      CONTAINER_FORMAT,
+      containerFormat,
     ]),
-    list(["docker", "volume", "ls", "--format", VOLUME_FORMAT]),
+    list(["docker", "volume", "ls", "--format", `{{.Name}}\t{{.Label "${labels.deployment}"}}`]),
   ]);
-  return longLivedFrom({ containers, volumes });
+  return longLivedFrom({ containers, volumes }, app);
 }
 
 async function list(argv: string[]): Promise<string> {
@@ -70,45 +62,61 @@ async function list(argv: string[]): Promise<string> {
 }
 
 /**
- * Each installation from the listed containers of exactly `banki-edge` or
- * `banki-production`, and the volume of exactly its name. Pure, so it is
- * unit-tested.
+ * Each of the app's installations from the listed containers of exactly its
+ * project, `<app>-<environment>`, and the volume of exactly its name. Pure,
+ * so it is unit-tested.
  */
-export function longLivedFrom(listed: {
-  containers: string;
-  volumes: string;
-}): Record<LongLivedEnvironment, LongLivedInstallation> {
+export function longLivedFrom(
+  listed: { containers: string; volumes: string },
+  app: Pick<App, "names" | "config" | "longLivedTemplate">,
+): Record<string, LongLivedInstallation> {
+  const built = builtServices(app);
+  const expected = app.longLivedTemplate?.services ?? built;
   const containers = lines(listed.containers).map((line) => line.split("\t"));
   const volumes = lines(listed.volumes).map((line) => line.split("\t"));
-  const installation = (environment: LongLivedEnvironment): LongLivedInstallation => {
+  const installations: Record<string, LongLivedInstallation> = {};
+  for (const { name: environment } of app.config.longLived?.environments ?? []) {
     const services = containers.filter(
-      ([project, , , , , , oneoff]) =>
-        project === longLivedProject(environment) && oneoff !== "True",
+      (fields) =>
+        fields[0] === app.names.longLivedProject(environment) &&
+        fields[3 + built.length + 1] !== "True",
     );
-    const volume = volumes.find(([name]) => name === longLivedVolume(environment));
-    return { project: projectOf(services), volume: volumeOf(volume) };
-  };
-  return { edge: installation("edge"), production: installation("production") };
+    const volume = volumes.find(([name]) => name === app.names.longLivedVolume(environment));
+    installations[environment] = {
+      project: projectOf(services, built, expected),
+      volume: volumeOf(volume),
+    };
+  }
+  return installations;
 }
 
-function projectOf(services: string[][]): LongLivedProject | undefined {
-  if (services.length === 0) return undefined;
+function projectOf(
+  containers: string[][],
+  built: string[],
+  expected: string[],
+): LongLivedProject | undefined {
+  if (containers.length === 0) return undefined;
   const label = (index: number) =>
-    services.map((fields) => fields[index]).find((value) => value !== undefined && value !== "");
-  const state = (name: string) => {
-    const found = services.find((fields) => fields[5] === name);
-    return found === undefined ? "missing" : serviceState(found[7] ?? "");
-  };
-  const [sha, deployedAt, api, web] = [label(1), label(2), label(3), label(4)];
+    containers.map((fields) => fields[index]).find((value) => value !== undefined && value !== "");
+  const serviceAt = 3 + built.length;
+  const services: Record<string, ServiceState> = {};
+  for (const service of expected) services[service] = "missing";
+  const seen = new Set<string>();
+  for (const fields of containers) {
+    const name = fields[serviceAt] ?? "";
+    if (seen.has(name)) continue;
+    seen.add(name);
+    services[name] = serviceState(fields[serviceAt + 2] ?? "");
+  }
+  const [sha, deployedAt] = [label(1), label(2)];
   return {
     sha,
     deployedAt:
       deployedAt === undefined || Number.isNaN(Date.parse(deployedAt))
         ? undefined
         : new Date(deployedAt),
-    digests: api !== undefined && web !== undefined ? { api, web } : undefined,
-    api: state("api"),
-    web: state("web"),
+    digests: digestsOf(built, (index) => label(3 + index)),
+    services,
   };
 }
 
@@ -121,44 +129,82 @@ function volumeOf(fields: string[] | undefined): LongLivedVolume {
   };
 }
 
-/** What the Long-lived template needs to render: the installation, its commit, the images and when. */
+/** What the long-lived template needs to render: the app, the installation, its commit, the images and when. */
 export type LongLivedTarget = {
-  environment: LongLivedEnvironment;
+  app: App;
+  environment: string;
   sha: string;
   deployedAt: Date;
   digests: ImageDigests;
 };
 
-/** The template's variables for a target. Pure, so the template's tests render with it. */
-export function longLivedEnv(target: LongLivedTarget): Record<string, string> {
+/** The environment's settings in the deploy config. */
+function environmentOf(target: Pick<LongLivedTarget, "app" | "environment">) {
+  const found = target.app.config.longLived?.environments.find(
+    (environment) => environment.name === target.environment,
+  );
+  if (found === undefined) {
+    throw new Error(`${target.app.name} has no long-lived environment ${target.environment}`);
+  }
+  return found;
+}
+
+/**
+ * The interpolation variables a long-lived template may use: the agent's,
+ * then the environment's own from the deploy config. Pure, so it is
+ * unit-tested.
+ */
+export function longLivedVariables(target: LongLivedTarget): Record<string, string> {
+  const environment = environmentOf(target);
   return {
-    LONG_LIVED_ENV: target.environment,
-    LONG_LIVED_HOST: longLivedHost(target.environment),
-    LONG_LIVED_VOLUME: longLivedVolume(target.environment),
-    LONG_LIVED_SHA: target.sha,
-    LONG_LIVED_DEPLOYED_AT: target.deployedAt.toISOString(),
-    LONG_LIVED_RELEASE: String(target.environment === "production"),
-    API_DIGEST: target.digests.api,
-    WEB_DIGEST: target.digests.web,
+    ...environment.variables,
+    DOCKOLIN_ENVIRONMENT: target.environment,
+    DOCKOLIN_HOST: environment.host,
+    DOCKOLIN_SHA: target.sha,
+    DOCKOLIN_DEPLOYED_AT: target.deployedAt.toISOString(),
   };
 }
 
-const logName = (target: { environment: LongLivedEnvironment }, step: string) =>
-  `${longLivedProject(target.environment)} ${step}`;
+/** What the agent sets in an installation's rendered template. Pure, so it is unit-tested. */
+export function longLivedInjection(target: LongLivedTarget): Injection {
+  const { app } = target;
+  const labels = app.names.longLivedLabels;
+  const images = imagesOf(app);
+  return {
+    images: Object.fromEntries(
+      Object.entries(images).map(([service, image]) => [
+        service,
+        `${image}@${target.digests[service] ?? ""}`,
+      ]),
+    ),
+    labels: {
+      [labels.environment]: target.environment,
+      [labels.sha]: target.sha,
+      [labels.deployedAt]: target.deployedAt.toISOString(),
+      ...Object.fromEntries(
+        Object.keys(images).map((service) => [
+          labels.digest(service),
+          target.digests[service] ?? "",
+        ]),
+      ),
+    },
+    resources: app.config.longLived?.resources ?? {},
+    dataVolume: app.names.longLivedVolume(target.environment),
+  };
+}
 
-function compose(target: LongLivedTarget, args: string[], options: RunOptions): Promise<RunResult> {
-  return run(
-    [
-      "docker",
-      "compose",
-      "--project-name",
-      longLivedProject(target.environment),
-      "--file",
-      TEMPLATE,
-      ...args,
-    ],
-    { ...options, env: { ...longLivedEnv(target), ...options.env } },
+/** Renders the app's long-lived template for the target, checks it and writes it. */
+export async function prepare(target: LongLivedTarget): Promise<Prepared> {
+  const template = target.app.longLivedTemplate;
+  if (template === undefined) throw new Error(`${target.app.name} has no long-lived template`);
+  const project = target.app.names.longLivedProject(target.environment);
+  const rendered = await render(
+    template,
+    project,
+    longLivedVariables(target),
+    longLivedInjection(target),
   );
+  return { project, file: writeRendered(project, rendered) };
 }
 
 /**
@@ -166,64 +212,21 @@ function compose(target: LongLivedTarget, args: string[], options: RunOptions): 
  * `--volumes`: the data volume is external anyway, and only a first boot's
  * own is ever removed, by {@link removeVolume}.
  */
-export const down = (target: LongLivedTarget) =>
-  compose(target, ["down", "--remove-orphans"], {
+export const down = (prepared: Prepared) =>
+  compose(prepared, ["down", "--remove-orphans"], {
     timeoutMs: 180_000,
-    logAs: logName(target, "down"),
-  });
-
-export const pull = (target: LongLivedTarget) =>
-  compose(target, ["pull", "--quiet"], { timeoutMs: 600_000, logAs: logName(target, "pull") });
-
-/** `banki setup` on a first boot of Edge: the Password on stdin only. */
-export function setup(target: LongLivedTarget, email: string, password: string) {
-  const { args, stdin } = setupInvocation(email, password);
-  return compose(target, args, { timeoutMs: 120_000, stdin, logAs: logName(target, "setup") });
-}
-
-export const seed = (target: LongLivedTarget) =>
-  compose(target, ["run", "--rm", "-T", "api", "bun", "run", "banki", "seed"], {
-    timeoutMs: 120_000,
-    logAs: logName(target, "seed"),
-  });
-
-/** Starts the target's images; the api migrates the data on its start. */
-export const up = (target: LongLivedTarget) =>
-  compose(target, ["up", "--detach", "--wait", "--wait-timeout", String(UP_WAIT_SECONDS)], {
-    timeoutMs: (UP_WAIT_SECONDS + 60) * 1000,
-    logAs: logName(target, "up"),
-  });
-
-/** Each service's state and health (empty for `web`, which has no healthcheck). */
-export async function serviceStates(
-  target: LongLivedTarget,
-): Promise<{ service: string; state: string; health: string }[]> {
-  const result = await compose(
-    target,
-    ["ps", "--all", "--format", "{{.Service}}\t{{.State}}\t{{.Health}}"],
-    { timeoutMs: LIST_TIMEOUT_MS },
-  );
-  return lines(result.stdout).map((line) => {
-    const [service = "", state = "", health = ""] = line.split("\t");
-    return { service, state, health };
-  });
-}
-
-/** `/api/health` from inside `web`, through Caddy to the API, as for a Preview. */
-export const health = (target: LongLivedTarget) =>
-  compose(target, ["exec", "-T", "web", "wget", "-qO-", "http://localhost:8080/api/health"], {
-    timeoutMs: 30_000,
+    logAs: `${prepared.project} down`,
   });
 
 /**
  * Stops the installation's services, whichever images they run, and removes
  * any one-off container a timed-out `run` left behind. Fails when they
- * didn't stop, so nothing touches the data while the api may still write.
+ * didn't stop, so nothing touches the data while a service may still write.
  */
-export async function stop(target: LongLivedTarget): Promise<RunResult> {
-  const stopped = await compose(target, ["stop"], {
+export async function stop(prepared: Prepared): Promise<RunResult> {
+  const stopped = await compose(prepared, ["stop"], {
     timeoutMs: 60_000,
-    logAs: logName(target, "stop"),
+    logAs: `${prepared.project} stop`,
   });
   if (stopped.exitCode !== 0) return stopped;
   const oneoffs = await run(
@@ -233,7 +236,7 @@ export async function stop(target: LongLivedTarget): Promise<RunResult> {
       "--all",
       "--quiet",
       "--filter",
-      `label=${COMPOSE_PROJECT}=${longLivedProject(target.environment)}`,
+      `label=${COMPOSE_PROJECT}=${prepared.project}`,
       "--filter",
       "label=com.docker.compose.oneoff=True",
     ],
@@ -245,28 +248,36 @@ export async function stop(target: LongLivedTarget): Promise<RunResult> {
   return run(["docker", "rm", "--force", ...ids], { timeoutMs: 60_000 });
 }
 
+/** An installation, by its app and environment: what its volume and Snapshots need. */
+export type Installation = Pick<LongLivedTarget, "app" | "environment">;
+
+const logName = (installation: Installation, step: string) =>
+  `${installation.app.names.longLivedProject(installation.environment)} ${step}`;
+
 /** The data volume of a first boot, labelled with the Deployment that made it. */
-export const createVolume = (environment: LongLivedEnvironment, deploymentId: number) =>
-  run(
+export const createVolume = (installation: Installation, deploymentId: number) => {
+  const { names } = installation.app;
+  return run(
     [
       "docker",
       "volume",
       "create",
       "--label",
-      `${LONG_LIVED_LABELS.environment}=${environment}`,
+      `${names.longLivedLabels.environment}=${installation.environment}`,
       "--label",
-      `${LONG_LIVED_LABELS.deployment}=${deploymentId}`,
-      longLivedVolume(environment),
+      `${names.longLivedLabels.deployment}=${deploymentId}`,
+      names.longLivedVolume(installation.environment),
     ],
-    { timeoutMs: LIST_TIMEOUT_MS, logAs: logName({ environment }, "volume create") },
+    { timeoutMs: LIST_TIMEOUT_MS, logAs: logName(installation, "volume create") },
   );
+};
 
 /** Removes the data volume: only ever a failed or interrupted first boot's own. */
-export const removeVolume = (environment: LongLivedEnvironment) =>
-  run(["docker", "volume", "rm", longLivedVolume(environment)], {
-    timeoutMs: LIST_TIMEOUT_MS,
-    logAs: logName({ environment }, "volume rm"),
-  });
+export const removeVolume = (installation: Installation) =>
+  run(
+    ["docker", "volume", "rm", installation.app.names.longLivedVolume(installation.environment)],
+    { timeoutMs: LIST_TIMEOUT_MS, logAs: logName(installation, "volume rm") },
+  );
 
 /** The Snapshot script's commands (snapshot.ts). */
 export type SnapshotCommand = ["take" | "restore" | "clear", number] | ["prune"] | ["seeded"];
@@ -274,13 +285,13 @@ export type SnapshotCommand = ["take" | "restore" | "clear", number] | ["prune"]
 /**
  * The `docker run` of the Snapshot script: the agent's own image, with only
  * the installation's volume at /data, no network, a read-only root, every
- * capability dropped, as the volume's owner (the app images' `bun`, uid
- * 1000). Pure, so it is unit-tested.
+ * capability dropped, as the volume's owner (the deploy config's snapshot
+ * user). Pure, so it is unit-tested.
  */
-export function snapshotInvocation(
-  environment: LongLivedEnvironment,
-  command: SnapshotCommand,
-): string[] {
+export function snapshotInvocation(installation: Installation, command: SnapshotCommand): string[] {
+  const { app } = installation;
+  const snapshot = app.config.longLived?.snapshot;
+  if (snapshot === undefined) throw new Error(`${app.name} has no snapshot strategy`);
   return [
     "docker",
     "run",
@@ -297,20 +308,22 @@ export function snapshotInvocation(
     "--security-opt",
     "no-new-privileges:true",
     "--user",
-    "1000:1000",
+    snapshot.user,
     "--volume",
-    `${longLivedVolume(environment)}:/data`,
+    `${app.names.longLivedVolume(installation.environment)}:/data`,
     AGENT_IMAGE,
     "bun",
     "agent/snapshot.ts",
+    "--database",
+    snapshot.database,
     ...command.map(String),
   ];
 }
 
-export const snapshot = (environment: LongLivedEnvironment, command: SnapshotCommand) =>
-  run(snapshotInvocation(environment, command), {
+export const snapshot = (installation: Installation, command: SnapshotCommand) =>
+  run(snapshotInvocation(installation, command), {
     timeoutMs: 300_000,
-    logAs: logName({ environment }, `snapshot ${command[0]}`),
+    logAs: logName(installation, `snapshot ${command[0]}`),
   });
 
 /** Removes a local image by digest. One a container still uses, or already gone, fails harmlessly. */

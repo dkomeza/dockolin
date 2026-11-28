@@ -11,23 +11,23 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-// Takes, restores and prunes a Long-lived installation's Snapshots
-// (ADR-0017), and clears its database for a Reset. The agent runs it in a
+// Takes, restores and prunes a long-lived installation's Snapshots
+// (ADR-0017), with the `sqlite` strategy of its app's deploy config, and
+// clears its database for a Reset. The agent runs it in a
 // one-off container of its own image, with only the installation's data
 // volume mounted at /data, no network, a read-only root and the volume
 // owner's uid, so it works the same whatever the app image, the one that just
 // failed included:
 //
-//   bun agent/snapshot.ts take <deploymentId>
-//   bun agent/snapshot.ts restore <deploymentId>
-//   bun agent/snapshot.ts prune
-//   bun agent/snapshot.ts clear <deploymentId>
-//   bun agent/snapshot.ts seeded
+//   bun agent/snapshot.ts --database <file> take <deploymentId>
+//   bun agent/snapshot.ts --database <file> restore <deploymentId>
+//   bun agent/snapshot.ts --database <file> prune
+//   bun agent/snapshot.ts --database <file> clear <deploymentId>
+//   bun agent/snapshot.ts --database <file> seeded
 //
-// Only `banki.db` is copied or cleared: uploads and the key files stay in
-// place in the volume.
+// Only the database file, at the volume's root, is copied or cleared:
+// uploads and key files stay in place in the volume.
 
-const DATABASE = "banki.db";
 const SNAPSHOTS = "snapshots";
 
 /** How many Snapshots each installation keeps, newest first. */
@@ -72,7 +72,11 @@ function writeWhole(target: string, write: (partial: string) => void) {
  * or half set up, so the Snapshot is a copy of the one taken before the
  * Reset, and `resetting` says the deploy must finish the Reset.
  */
-export function take(dataDir: string, deploymentId: number): "taken" | "kept" | "resetting" {
+export function take(
+  dataDir: string,
+  deploymentId: number,
+  database: string,
+): "taken" | "kept" | "resetting" {
   const target = snapshotFile(dataDir, deploymentId);
   const from = resetFrom(dataDir);
   if (from !== undefined) {
@@ -84,7 +88,7 @@ export function take(dataDir: string, deploymentId: number): "taken" | "kept" | 
     return "resetting";
   }
   if (existsSync(target)) return "kept";
-  const source = join(dataDir, DATABASE);
+  const source = join(dataDir, database);
   if (!existsSync(source)) throw new Error(`${source} doesn't exist`);
   mkdirSync(join(dataDir, SNAPSHOTS), { recursive: true });
   writeWhole(target, (partial) => {
@@ -99,18 +103,18 @@ export function take(dataDir: string, deploymentId: number): "taken" | "kept" | 
 }
 
 /**
- * Puts the Snapshot back as `banki.db`, removing the WAL and shared-memory
+ * Puts the Snapshot back as the database, removing the WAL and shared-memory
  * files, which belong to the database it replaces, and any Reset mark: the
  * database is whole again.
  */
-export function restore(dataDir: string, deploymentId: number): void {
+export function restore(dataDir: string, deploymentId: number, database: string): void {
   const source = snapshotFile(dataDir, deploymentId);
   if (!existsSync(source)) throw new Error(`${source} doesn't exist`);
-  const database = join(dataDir, DATABASE);
-  const partial = `${database}.restoring`;
+  const file = join(dataDir, database);
+  const partial = `${file}.restoring`;
   copyFileSync(source, partial);
-  for (const suffix of ["-wal", "-shm"]) rmSync(`${database}${suffix}`, { force: true });
-  renameSync(partial, database);
+  for (const suffix of ["-wal", "-shm"]) rmSync(`${file}${suffix}`, { force: true });
+  renameSync(partial, file);
   rmSync(resetMark(dataDir), { force: true });
 }
 
@@ -134,20 +138,20 @@ export function prune(dataDir: string, keep = KEEP_SNAPSHOTS): number[] {
 }
 
 /**
- * Deletes `banki.db` and its WAL and shared-memory files, with the api
- * stopped, so the next `banki setup` starts on an empty database: a Reset.
+ * Deletes the database and its WAL and shared-memory files, with the app
+ * stopped, so the next seed starts on an empty database: a Reset.
  * Uploads, the key files and `snapshots/` stay. First it marks the Reset
  * under way, from the Snapshot `deploymentId` took, unless one already is:
  * a Reset cut short keeps the Snapshot it started from, and clears again.
  */
-export function clear(dataDir: string, deploymentId: number): void {
+export function clear(dataDir: string, deploymentId: number, database: string): void {
   if (resetFrom(dataDir) === undefined) {
     const snapshot = snapshotFile(dataDir, deploymentId);
     if (!existsSync(snapshot)) throw new Error(`${snapshot} doesn't exist: take it first`);
     writeWhole(resetMark(dataDir), (partial) => writeFileSync(partial, `${deploymentId}\n`));
   }
-  const database = join(dataDir, DATABASE);
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${database}${suffix}`, { force: true });
+  const file = join(dataDir, database);
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${file}${suffix}`, { force: true });
 }
 
 /** Ends a Reset once its database is set up and seeded: the next take is of it again. */
@@ -162,22 +166,31 @@ function deploymentIdOf(arg: string | undefined): number {
   return Number(arg);
 }
 
+/** A database file at the volume's root, as the deploy config names it. */
+function databaseOf(flag: string | undefined, name: string | undefined): string {
+  if (flag !== "--database" || name === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {
+    throw new Error(`expected --database <file>, got ${JSON.stringify([flag, name])}`);
+  }
+  return name;
+}
+
 /** The command line: one of the five, against `dataDir`. Its one line of output says what it did. */
 export function main(args: string[], dataDir = "/data"): string {
-  const [command, arg] = args;
+  const [flag, name, command, arg] = args;
+  const database = databaseOf(flag, name);
   switch (command) {
     case "take":
-      return `${take(dataDir, deploymentIdOf(arg))} ${SNAPSHOTS}/${arg}.db`;
+      return `${take(dataDir, deploymentIdOf(arg), database)} ${SNAPSHOTS}/${arg}.db`;
     case "restore":
-      restore(dataDir, deploymentIdOf(arg));
+      restore(dataDir, deploymentIdOf(arg), database);
       return `restored ${SNAPSHOTS}/${arg}.db`;
     case "prune": {
       const removed = prune(dataDir);
       return removed.length === 0 ? "pruned none" : `pruned ${removed.join(", ")}`;
     }
     case "clear":
-      clear(dataDir, deploymentIdOf(arg));
-      return `cleared ${DATABASE}`;
+      clear(dataDir, deploymentIdOf(arg), database);
+      return `cleared ${database}`;
     case "seeded":
       seeded(dataDir);
       return "reset done";

@@ -1,10 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { PR_PREVIEW_RESOURCES } from "./config";
-import { composeEnv, projectsFrom, slugProjectsFrom, targetOf } from "./docker";
+import {
+  commandInvocation,
+  type Listed,
+  previewInjection,
+  previewVariables,
+  projectsFrom as projectsOf,
+  slugProjectsFrom as slugProjectsOf,
+  targetOf,
+} from "./docker";
+import { exampleApp } from "./test-app";
 
 // `docker ps`, `docker volume ls` and `docker network ls` print one line per
 // object in the agent's format: the project, the Preview labels, and for a
 // container its service, whether it is a one-off and its state.
+
+const APP = exampleApp();
+const projectsFrom = (listed: Listed) => projectsOf(listed, APP);
+const slugProjectsFrom = (listed: Listed) => slugProjectsOf(listed, APP);
 
 const SHA = "a".repeat(40);
 const API = `sha256:${"1".repeat(64)}`;
@@ -32,8 +44,7 @@ describe("projectsFrom", () => {
         sha: SHA,
         deployedAt: new Date(AT),
         digests: { api: API, web: WEB },
-        api: "running",
-        web: "running",
+        services: { api: "running", web: "running" },
       },
     ]);
   });
@@ -46,7 +57,7 @@ describe("projectsFrom", () => {
     });
 
     expect(projects).toEqual([
-      expect.objectContaining({ pr: 5, sha: SHA, api: "missing", web: "missing" }),
+      expect.objectContaining({ pr: 5, sha: SHA, services: { api: "missing", web: "missing" } }),
     ]);
   });
 
@@ -66,7 +77,9 @@ describe("projectsFrom", () => {
       networks: "",
     });
 
-    expect(projects).toEqual([expect.objectContaining({ api: "restarting", web: "paused" })]);
+    expect(projects).toEqual([
+      expect.objectContaining({ services: { api: "restarting", web: "paused" } }),
+    ]);
   });
 
   test("every other state is stopped", () => {
@@ -83,18 +96,22 @@ describe("projectsFrom", () => {
     );
 
     for (const project of projects) {
-      expect(project).toEqual(expect.objectContaining({ api: "stopped", web: "stopped" }));
+      expect(project).toEqual(
+        expect.objectContaining({ services: { api: "stopped", web: "stopped" } }),
+      );
     }
   });
 
-  test("a one-off container from banki setup finds the project, but isn't its api", () => {
+  test("a one-off container from a seed command finds the project, but isn't its api", () => {
     const projects = projectsFrom({
       containers: container("banki-pr-5", "api", "running", "True"),
       volumes: "",
       networks: "",
     });
 
-    expect(projects).toEqual([expect.objectContaining({ pr: 5, api: "missing", web: "missing" })]);
+    expect(projects).toEqual([
+      expect.objectContaining({ pr: 5, services: { api: "missing", web: "missing" } }),
+    ]);
   });
 
   test("the service containers' labels win over the volume's", () => {
@@ -117,8 +134,7 @@ describe("projectsFrom", () => {
         sha: undefined,
         deployedAt: undefined,
         digests: undefined,
-        api: "missing",
-        web: "missing",
+        services: { api: "missing", web: "missing" },
       },
     ]);
   });
@@ -167,8 +183,7 @@ describe("slugProjectsFrom", () => {
         sha: SHA,
         deployedAt: new Date(AT),
         digests: { api: API, web: WEB },
-        api: "running",
-        web: "restarting",
+        services: { api: "running", web: "restarting" },
       },
     ]);
   });
@@ -203,63 +218,121 @@ describe("slugProjectsFrom", () => {
   });
 });
 
-describe("the template's variables", () => {
-  const resources = { apiMemory: "128m", apiCpus: "0.5", webMemory: "48m", webCpus: "0.25" };
-  const at = new Date(AT);
-
-  test("name a PR Preview's pool, host and limits", () => {
-    const target = targetOf(
+describe("a template's services", () => {
+  test("each start missing, so one the template has but Docker doesn't is never up", () => {
+    const app = exampleApp({
+      previewTemplate: { ...exampleApp().previewTemplate!, services: ["api", "web", "db"] },
+    });
+    const projects = projectsOf(
       {
-        pr: 5,
-        sha: SHA,
-        deployedAt: at,
-        digests: { api: API, web: WEB },
-        api: "running",
-        web: "running",
+        containers: [
+          container("banki-pr-5", "api", "running"),
+          container("banki-pr-5", "web", "running"),
+        ].join("\n"),
+        volumes: "",
+        networks: "",
       },
-      at,
-      PR_PREVIEW_RESOURCES,
+      app,
     );
 
-    expect(composeEnv(target)).toEqual({
-      PREVIEW_POOL: "pr",
-      PREVIEW_KEY: "5",
-      PREVIEW_HOST: "pr-5.banki.dkomeza.com",
-      PREVIEW_SHA: SHA,
-      PREVIEW_DEPLOYED_AT: AT,
-      API_DIGEST: API,
-      WEB_DIGEST: WEB,
-      API_MEMORY: "256m",
-      API_CPUS: "1.0",
-      WEB_MEMORY: "128m",
-      WEB_CPUS: "0.5",
+    expect(projects[0]?.services).toEqual({ api: "running", web: "running", db: "missing" });
+  });
+});
+
+describe("what the agent sets in a Preview's template", () => {
+  const at = new Date(AT);
+  const running = { api: "running", web: "running" } as const;
+
+  test("for a PR Preview: its pool, host and commit, its images pinned, its labels and the PR pool's limits", () => {
+    const target = targetOf(
+      APP,
+      { pr: 5, sha: SHA, deployedAt: at, digests: { api: API, web: WEB }, services: running },
+      at,
+    );
+
+    expect(previewVariables(target)).toEqual({
+      DOCKOLIN_POOL: "pr",
+      DOCKOLIN_KEY: "5",
+      DOCKOLIN_HOST: "pr-5.banki.dkomeza.com",
+      DOCKOLIN_SHA: SHA,
+      DOCKOLIN_DEPLOYED_AT: AT,
+    });
+    expect(previewInjection(target)).toEqual({
+      images: { api: `ghcr.io/dkomeza/banki-api@${API}`, web: `ghcr.io/dkomeza/banki-web@${WEB}` },
+      labels: {
+        "banki.preview.pr": "5",
+        "banki.preview.sha": SHA,
+        "banki.preview.deployed-at": AT,
+        "banki.preview.api-digest": API,
+        "banki.preview.web-digest": WEB,
+      },
+      resources: { api: { memory: "256m", cpus: "1" }, web: { memory: "128m", cpus: "0.5" } },
     });
   });
 
-  test("name a Slug Preview's pool, host and limits", () => {
+  test("for a Slug Preview: the Slug, and the slug pool's lower limits", () => {
     const target = targetOf(
-      {
-        slug: "blue",
-        sha: undefined,
-        deployedAt: undefined,
-        digests: undefined,
-        api: "missing",
-        web: "missing",
-      },
+      APP,
+      { slug: "blue", sha: undefined, deployedAt: undefined, digests: undefined, services: {} },
       at,
-      resources,
     );
 
-    expect(composeEnv(target)).toMatchObject({
-      PREVIEW_POOL: "slug",
-      PREVIEW_KEY: "blue",
-      PREVIEW_HOST: "blue.banki.dkomeza.com",
-      PREVIEW_SHA: "unknown",
-      PREVIEW_DEPLOYED_AT: AT,
-      API_MEMORY: "128m",
-      API_CPUS: "0.5",
-      WEB_MEMORY: "48m",
-      WEB_CPUS: "0.25",
+    expect(previewVariables(target)).toMatchObject({
+      DOCKOLIN_POOL: "slug",
+      DOCKOLIN_KEY: "blue",
+      DOCKOLIN_HOST: "blue.banki.dkomeza.com",
+      DOCKOLIN_SHA: "unknown",
+    });
+    const injection = previewInjection(target);
+    expect(injection.labels).toMatchObject({ "banki.preview.slug": "blue" });
+    expect(injection.resources).toEqual({
+      api: { memory: "128m", cpus: "0.5" },
+      web: { memory: "48m", cpus: "0.25" },
+    });
+    // Unknown images: a digest no image has, so `down --rmi all` skips them.
+    expect(injection.images.api).toBe(`ghcr.io/dkomeza/banki-api@sha256:${"0".repeat(64)}`);
+  });
+});
+
+describe("a seed command", () => {
+  const secrets: Record<string, string> = {
+    "preview-email": "preview@banki.dkomeza.com",
+    "preview-password": "abcd-efgh",
+  };
+  const read = (name: string) => {
+    const value = secrets[name];
+    if (value === undefined) throw new Error(`no ${name}`);
+    return value;
+  };
+
+  test("runs in a one-off container of its service, a secret in stdin going nowhere else", () => {
+    const [setup] = APP.config.previews?.seed ?? [];
+    const invocation = commandInvocation(setup!, read);
+
+    expect(invocation).toEqual({
+      args: [
+        "run",
+        "--rm",
+        "-T",
+        "api",
+        "bun",
+        "run",
+        "banki",
+        "setup",
+        "--email",
+        "preview@banki.dkomeza.com",
+        "--password-stdin",
+      ],
+      stdin: "abcd-efgh\n",
+    });
+    expect(invocation.args.join(" ")).not.toContain("abcd-efgh");
+  });
+
+  test("with no stdin, gets none", () => {
+    const seed = APP.config.previews?.seed[1];
+    expect(commandInvocation(seed!, read)).toEqual({
+      args: ["run", "--rm", "-T", "api", "bun", "run", "banki", "seed"],
+      stdin: undefined,
     });
   });
 });

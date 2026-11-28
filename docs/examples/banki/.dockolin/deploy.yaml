@@ -1,0 +1,92 @@
+# banki's deploy config: .dockolin/deploy.yaml on dkomeza/banki's main. The
+# agent reads it, and the two templates beside it, from main only, on every
+# loop. See docs/deploy-config.md for every field.
+
+domain: banki.dkomeza.com
+
+# The images CI builds: pr-<N>-<sha> and slug-<slug>-<sha> for Previews, and
+# by digest in an edge or production Deployment's payload.
+services:
+  api:
+    image: ghcr.io/dkomeza/banki-api
+  web:
+    image: ghcr.io/dkomeza/banki-web
+
+# Pangolin routes pr-<N>.banki.dkomeza.com and <slug>.banki.dkomeza.com to
+# the Preview's web container, on Caddy's port.
+route:
+  service: web
+  port: 8080
+
+# From inside web, so it checks the whole path through Caddy to the API.
+health:
+  service: web
+  command: [wget, -qO-, http://localhost:8080/api/health]
+  commit: commit
+
+previews:
+  template: .dockolin/preview.compose.yaml
+  # On every fresh Preview: the Preview's User, then the sample data. The
+  # Password reaches `banki setup` on stdin only.
+  seed:
+    - name: setup
+      service: api
+      command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
+      stdin: { secret: preview-password }
+    - name: seed
+      service: api
+      command: [bun, run, banki, seed]
+  pr:
+    environment: preview
+    cap: 5
+    idleDays: 7
+    resources:
+      api: { memory: 256m, cpus: 1.0 }
+      web: { memory: 128m, cpus: 0.5 }
+  # ADR-0011: lower limits than a PR Preview's. The api peaks at about 80 MiB
+  # on `banki setup` and on every sign-in, hashing the Password, and is
+  # OOM-killed at 64m; web peaks at about 21 MiB.
+  slug:
+    environment: slug-preview
+    cap: 9
+    # The Runner's Dashboard, at runner.banki.dkomeza.com (ADR-0015).
+    reserved: [runner]
+    resources:
+      api: { memory: 128m, cpus: 0.5 }
+      web: { memory: 48m, cpus: 0.25 }
+
+longLived:
+  template: .dockolin/long-lived.compose.yaml
+  snapshot:
+    strategy: sqlite
+    database: banki.db
+    # The app images' `bun` user, which owns the data volume.
+    user: "1000:1000"
+  # The same for Edge and Production, so Edge runs exactly what Production
+  # will get.
+  resources:
+    api: { memory: 512m, cpus: 1.0 }
+    web: { memory: 128m, cpus: 0.5 }
+  # Edge first: when both have a deploy waiting, Edge's goes first.
+  environments:
+    - name: edge
+      host: edge.banki.dkomeza.com
+      # reset-edge.yml's Deployments clear Edge and seed it again (ADR-0007).
+      resettable: true
+      seed:
+        - name: setup
+          service: api
+          command: [bun, run, banki, setup, --email, { secret: edge-email }, --password-stdin]
+          stdin: { secret: edge-password }
+        - name: seed
+          service: api
+          command: [bun, run, banki, seed]
+      variables:
+        # Edge runs the very images Production gets, so /api/health and
+        # Settings tell them apart by this, not by the build.
+        RELEASE: "false"
+    # No seed: Production starts empty, for the Maintainer's Setup by hand.
+    - name: production
+      host: banki.dkomeza.com
+      variables:
+        RELEASE: "true"

@@ -1,17 +1,27 @@
-import { ConfigError, SECRETS } from "./config";
-import { AGENT_ERROR, check, checkHealthOf, DeployFailure, errorText, notUpOf } from "./deploy";
+import type { App, ReadSecret } from "./app";
+import {
+  AGENT_ERROR,
+  check,
+  checkHealthOf,
+  DeployFailure,
+  errorText,
+  notUpOf,
+  runSeed,
+} from "./deploy";
+import type { Prepared } from "./docker";
 import type { GitHub } from "./github";
 import type * as longLivedDocker from "./long-lived-docker";
 import type { LongLivedTarget } from "./long-lived-docker";
 import type { LongLivedAction } from "./long-lived-planner";
-import { longLivedProject, longLivedUrl, shortSha } from "./naming";
+import { shortSha } from "./naming";
 
-// One deploy of Edge or Production (ADR-0017), start to finish. Unlike a
-// Preview's, it keeps the installation's data: the api is stopped, a
-// Snapshot taken, and the new images migrate the data on their start. A
-// failure restores the Snapshot and the previous images, or, when even that
-// fails, leaves both services stopped. A Reset of Edge clears the data after
-// its Snapshot, and sets it up and seeds it again, as a first boot does. It
+// One deploy of a long-lived installation (ADR-0017), such as an app's Edge
+// or Production, start to finish. Unlike a Preview's, it keeps the
+// installation's data: its services are stopped, a Snapshot taken, and the
+// new images migrate the data on their start. A failure restores the
+// Snapshot and the previous images, or, when even that fails, leaves every
+// service stopped. A Reset of a resettable one clears the data after its
+// Snapshot, and seeds it again, as a first boot does. It
 // blocks the loop like a Preview's, with a timeout on each step, and its
 // Deployment's description is one of a few fixed, short reasons, the detail
 // going to the agent's log.
@@ -21,10 +31,10 @@ export type LongLivedDeployAction = Extract<LongLivedAction, { kind: "deploy" }>
 /** The Docker steps a deploy runs: long-lived-docker.ts in the agent, a fake in tests. */
 export type LongLivedDockerSteps = Pick<
   typeof longLivedDocker,
+  | "prepare"
   | "down"
   | "pull"
-  | "setup"
-  | "seed"
+  | "runCommand"
   | "up"
   | "serviceStates"
   | "health"
@@ -36,10 +46,11 @@ export type LongLivedDockerSteps = Pick<
 >;
 
 export type LongLivedServices = {
+  app: App;
   github: Pick<GitHub, "setStatus">;
   docker: LongLivedDockerSteps;
-  /** Reads one of the agent's secret files (config.ts's readSecret). */
-  readSecret: (name: string) => string;
+  /** Reads one of the app's secret files. */
+  readSecret: ReadSecret;
   sleep: (ms: number) => Promise<void>;
 };
 
@@ -49,7 +60,7 @@ type Progress = {
   ownsVolume: boolean;
   /** Its Snapshot exists: taken now, or by the try a restart cut short. */
   snapshot: boolean;
-  /** It resets Edge: asked to, or finishing a Reset a restart cut short. */
+  /** It resets the installation: asked to, or finishing a Reset a restart cut short. */
   reset: boolean;
 };
 
@@ -58,13 +69,20 @@ export async function deployLongLived(
   services: LongLivedServices,
 ): Promise<void> {
   const { environment, deploymentId, sha } = action;
-  const name = longLivedProject(environment);
+  const { app } = services;
+  const name = app.names.longLivedProject(environment);
+  const url = `https://${hostOf(app, environment)}`;
   const target: LongLivedTarget = {
+    app,
     environment,
     sha,
     deployedAt: action.deployedAt,
     digests: action.digests,
   };
+  // Rendered before anything is written: the template was checked when the
+  // config was read, so a failure here is the agent's, and the Deployment
+  // waits for the next loop.
+  const prepared = await services.docker.prepare(target);
   const firstBoot = action.volume !== "kept";
   await services.github.setStatus(
     deploymentId,
@@ -80,8 +98,8 @@ export async function deployLongLived(
   let reason: string | undefined;
   try {
     await (firstBoot
-      ? bootSteps(action, target, services, progress)
-      : upgradeSteps(action, target, services, progress));
+      ? bootSteps(action, target, prepared, services, progress)
+      : upgradeSteps(action, target, prepared, services, progress));
   } catch (error) {
     if (error instanceof DeployFailure) {
       reason = error.reason;
@@ -93,13 +111,8 @@ export async function deployLongLived(
 
   if (reason === undefined) {
     const done = progress.reset ? "reset to" : "deployed";
-    console.log(`${name}: ${done} ${shortSha(sha)} at ${longLivedUrl(environment)}`);
-    await services.github.setStatus(
-      deploymentId,
-      "success",
-      `${done} ${shortSha(sha)}`,
-      longLivedUrl(environment),
-    );
+    console.log(`${name}: ${done} ${shortSha(sha)} at ${url}`);
+    await services.github.setStatus(deploymentId, "success", `${done} ${shortSha(sha)}`, url);
     await tidy(action, services, progress);
     return;
   }
@@ -108,11 +121,11 @@ export async function deployLongLived(
   if (firstBoot) {
     // It holds nothing but this deploy's own first boot, so it goes, and the
     // next Deployment starts afresh.
-    await removeFirstBoot(target, services, progress);
+    await removeFirstBoot(target, prepared, services, progress);
     await services.github.setStatus(deploymentId, "failure", reason);
     return;
   }
-  const rolledBackTo = await rollBack(action, target, services, progress);
+  const rolledBackTo = await rollBack(action, target, prepared, services, progress);
   await services.github.setStatus(
     deploymentId,
     "failure",
@@ -122,59 +135,58 @@ export async function deployLongLived(
   );
 }
 
+/** The environment's host, from the deploy config. */
+function hostOf(app: App, environment: string): string {
+  const found = app.config.longLived?.environments.find((each) => each.name === environment);
+  if (found === undefined)
+    throw new Error(`${app.name} has no long-lived environment ${environment}`);
+  return found.host;
+}
+
 /**
- * A first boot: a fresh data volume, labelled with this Deployment, then on
- * Edge `banki setup` and `banki seed` (ADR-0007). Production starts empty,
- * for the Maintainer's Setup by hand.
+ * A first boot: a fresh data volume, labelled with this Deployment, then the
+ * environment's seed, if it has one, such as an Edge's first User and sample
+ * data (ADR-0007). One without, such as a Production, starts empty, for its
+ * owner's setup by hand.
  */
 async function bootSteps(
   action: LongLivedDeployAction,
   target: LongLivedTarget,
+  prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
 ) {
   const run = services.docker;
   if (action.volume === "own") {
     // This same Deployment's first boot, cut short: it starts over.
-    check(await run.down(target), "down", "couldn't remove the interrupted first boot");
+    check(await run.down(prepared), "down", "couldn't remove the interrupted first boot");
     check(
-      await run.removeVolume(target.environment),
+      await run.removeVolume(target),
       "volume rm",
       "couldn't remove the interrupted first boot's volume",
     );
     progress.ownsVolume = false;
   }
   check(
-    await run.createVolume(target.environment, action.deploymentId),
+    await run.createVolume(target, action.deploymentId),
     "volume create",
     "couldn't create the data volume",
   );
   progress.ownsVolume = true;
-  check(await run.pull(target), "pull", "couldn't pull the images");
+  check(await run.pull(prepared), "pull", "couldn't pull the images");
 
-  if (target.environment === "edge") await setUpAndSeed(target, services);
-  await start(target, services);
+  await seed(target, prepared, services);
+  await start(prepared, target.sha, services);
 }
 
-/**
- * Edge's `banki setup`, with its own Email and Password, and `banki seed`
- * (ADR-0007), on an empty database: a first boot's, or a Reset's.
- */
-async function setUpAndSeed(target: LongLivedTarget, services: LongLivedServices) {
-  // Read now, so an Email or Password `bootstrap` rewrote applies to this deploy.
-  let email: string;
-  let password: string;
-  try {
-    email = services.readSecret(SECRETS.edgeEmail);
-    password = services.readSecret(SECRETS.edgePassword);
-  } catch (error) {
-    if (!(error instanceof ConfigError)) throw error;
-    console.error(`${longLivedProject(target.environment)}: ${error.message}`);
-    throw new DeployFailure("no Edge Email or Password, run deploy/long-lived/bootstrap");
-  }
-  check(await services.docker.setup(target, email, password), "setup");
-  check(await services.docker.seed(target), "seed");
-}
+/** The environment's seed commands, on an empty database: a first boot's, or a Reset's. */
+const seed = (target: LongLivedTarget, prepared: Prepared, services: LongLivedServices) =>
+  runSeed(
+    services.app.config.longLived?.environments.find((each) => each.name === target.environment)
+      ?.seed ?? [],
+    prepared,
+    services,
+  );
 
 /**
  * Any later deploy: the running api stopped, so the Snapshot holds every
@@ -187,70 +199,81 @@ async function setUpAndSeed(target: LongLivedTarget, services: LongLivedServices
 async function upgradeSteps(
   action: LongLivedDeployAction,
   target: LongLivedTarget,
+  prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
 ) {
   const run = services.docker;
-  check(await run.pull(target), "pull", "couldn't pull the images");
-  check(await run.stop(target), "stop", "couldn't stop the running version");
-  const taken = await run.snapshot(target.environment, ["take", action.deploymentId]);
+  check(await run.pull(prepared), "pull", "couldn't pull the images");
+  check(await run.stop(prepared), "stop", "couldn't stop the running version");
+  const taken = await run.snapshot(target, ["take", action.deploymentId]);
   check(taken, "snapshot", "couldn't take the Snapshot");
   progress.snapshot = true;
   // A Reset a restart cut short, under this Deployment or an older one.
   if (/^resetting /m.test(taken.stdout)) progress.reset = true;
   if (progress.reset) {
     check(
-      await run.snapshot(target.environment, ["clear", action.deploymentId]),
+      await run.snapshot(target, ["clear", action.deploymentId]),
       "clear",
       "couldn't clear the database",
     );
-    await setUpAndSeed(target, services);
-    check(await run.snapshot(target.environment, ["seeded"]), "seeded", "couldn't end the Reset");
+    await seed(target, prepared, services);
+    check(await run.snapshot(target, ["seeded"]), "seeded", "couldn't end the Reset");
   }
-  await start(target, services);
+  await start(prepared, target.sha, services);
 }
 
-/** `up --wait`, then the health check of the target's commit. */
-async function start(target: LongLivedTarget, services: LongLivedServices) {
-  const up = await services.docker.up(target);
+/** `up --wait`, then the health check of `sha`, the commit `prepared` runs. */
+async function start(prepared: Prepared, sha: string, services: LongLivedServices) {
+  const { app } = services;
+  const up = await services.docker.up(prepared);
   if (up.exitCode !== 0) {
-    throw new DeployFailure(await notUpOf(up, () => services.docker.serviceStates(target)));
+    throw new DeployFailure(
+      await notUpOf(
+        up,
+        () => services.docker.serviceStates(prepared),
+        app.longLivedTemplate?.services ?? [],
+      ),
+    );
   }
   await checkHealthOf(
-    longLivedProject(target.environment),
-    target.sha,
-    () => services.docker.health(target),
+    prepared.project,
+    sha,
+    () => services.docker.health(prepared, app.config.health),
     services.sleep,
+    app.config.health.commit,
   );
 }
 
 /**
  * Puts the data and the previous images back: the commit it rolled back to,
- * or undefined when that failed, leaving both services stopped so nothing
+ * or undefined when that failed, leaving every service stopped so nothing
  * writes to the data until the Maintainer steps in. The Snapshot stays.
  */
 async function rollBack(
   action: LongLivedDeployAction,
   target: LongLivedTarget,
+  prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
 ): Promise<string | undefined> {
-  const name = longLivedProject(target.environment);
+  const name = prepared.project;
   const run = services.docker;
   const previous = action.rollbackTo;
   try {
-    check(await run.stop(target), "stop");
+    check(await run.stop(prepared), "stop");
     // Without a Snapshot, the new images never started on the data.
     if (progress.snapshot) {
-      check(await run.snapshot(target.environment, ["restore", action.deploymentId]), "restore");
+      check(await run.snapshot(target, ["restore", action.deploymentId]), "restore");
     }
     if (previous === undefined) throw new DeployFailure("no success Deployment to roll back to");
-    await start({ ...target, sha: previous.sha, digests: previous.digests }, services);
+    const back = await run.prepare({ ...target, sha: previous.sha, digests: previous.digests });
+    await start(back, previous.sha, services);
     console.log(`${name}: rolled back to ${shortSha(previous.sha)}`);
     return previous.sha;
   } catch (error) {
     console.error(`${name}: rollback failed, stopping it: ${errorText(error)}`);
-    const stopped = await run.stop(target).catch((stopError: unknown) => {
+    const stopped = await run.stop(prepared).catch((stopError: unknown) => {
       console.error(`${name}: couldn't stop it: ${errorText(stopError)}`);
     });
     if (stopped !== undefined && stopped.exitCode !== 0) {
@@ -263,10 +286,11 @@ async function rollBack(
 /** Removes a failed first boot: its project and the volume it made. Failures are logged. */
 async function removeFirstBoot(
   target: LongLivedTarget,
+  prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
 ) {
-  const name = longLivedProject(target.environment);
+  const name = prepared.project;
   const quietly = async (step: string, result: Promise<{ exitCode: number }>) => {
     const done = await result.catch((error: unknown) => {
       console.error(`${name}: ${step}: ${errorText(error)}`);
@@ -275,9 +299,9 @@ async function removeFirstBoot(
       console.error(`${name}: ${step} exited ${done.exitCode}`);
     }
   };
-  await quietly("down", services.docker.down(target));
+  await quietly("down", services.docker.down(prepared));
   if (progress.ownsVolume) {
-    await quietly("volume rm", services.docker.removeVolume(target.environment));
+    await quietly("volume rm", services.docker.removeVolume(target));
   }
 }
 
@@ -290,10 +314,11 @@ async function tidy(
   services: LongLivedServices,
   progress: Progress,
 ) {
-  const name = longLivedProject(action.environment);
+  const installation = { app: services.app, environment: action.environment };
+  const name = services.app.names.longLivedProject(action.environment);
   if (progress.snapshot) {
     const pruned = await services.docker
-      .snapshot(action.environment, ["prune"])
+      .snapshot(installation, ["prune"])
       .catch((error: unknown) => {
         console.error(`${name}: snapshot prune: ${errorText(error)}`);
       });

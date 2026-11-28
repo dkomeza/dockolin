@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { failure } from "./docker";
-import { REPO } from "./naming";
 import { run, type RunResult } from "./run";
 import { isCommit } from "./self-update";
 
@@ -13,7 +12,13 @@ import { isCommit } from "./self-update";
 /** Where agent.compose.yaml mounts the clone's volume. */
 export const CLONE_DIR = "/src";
 
-const URL = `https://github.com/${REPO}.git`;
+/**
+ * The repo the agent's own code is cloned from. It is still the app repo the
+ * agent moved out of, until the agent follows its own repo (BAN-111): no
+ * app's deploys hang on it.
+ */
+const SOURCE_REPO = "dkomeza/banki";
+const URL = `https://github.com/${SOURCE_REPO}.git`;
 /** The one ref the clone keeps: `main` as last fetched. */
 const MAIN = "refs/remotes/origin/main";
 
