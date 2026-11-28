@@ -1,13 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
 <defs>
-  <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#16324f"/><stop offset="1" stop-color="#0b1a2c"/>
-  </linearGradient>
   <clipPath id="body"><path d="M 176 362 C 168 250, 228 150, 304 150 C 384 150, 428 214, 430 286 C 434 340, 452 380, 480 398 C 446 404, 404 392, 380 366 C 362 362, 330 362, 300 362 Z"/></clipPath>
 </defs>
-<rect width="512" height="512" rx="112" fill="url(#bg)"/>
+<rect width="512" height="512" fill="#0b1a2c"/>
 <!-- the dock: a quay line it stands on -->
-<g transform="translate(-15 -14)">
+<g transform="translate(256 256) scale(1.05) translate(-268 -280)">
 <rect x="56" y="398" width="430" height="12" rx="6" fill="#2b5a85"/>
 <!-- legs -->
 <rect x="204" y="340" width="34" height="62" rx="14" fill="#5a2c10"/>
