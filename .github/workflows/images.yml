@@ -1,0 +1,579 @@
+name: Images
+
+# The one workflow that builds every app's images (BAN-110). An app repo calls
+# it from a workflow of its own that runs on its pull requests, its pushes to
+# main, a daily schedule and a dispatch: see docs/images-workflow.md. It runs
+# on GitHub-hosted runners, in the caller's repo and with the caller's
+# GITHUB_TOKEN, and never on the home server.
+#
+# - A push to a same-repo pull request builds each service for linux/amd64 and
+#   pushes it tagged pr-<N> and pr-<N>-<sha>. Fork and Dependabot pull
+#   requests build nothing: their code would otherwise run on the home server,
+#   and their token can't write packages anyway.
+# - Closing a pull request deletes the image versions of every closed one.
+# - A push to main builds each service for each platform, natively on its own
+#   runner, and joins them into one manifest tagged sha-<sha>.
+# - The schedule and a dispatch sweep all but the ten newest main builds.
+#
+# It only builds: the agent creates the Deployments. No `${{ }}` ever goes
+# into a script: everything reaches one through an environment variable.
+
+on:
+  workflow_call:
+    inputs:
+      services:
+        description: >-
+          The services to build, as a JSON object by service name, each
+          { "image": "ghcr.io/<owner>/<name>", "dockerfile": "<path>",
+          "context": "<path>", "commit-arg": "<build arg>" }. context
+          defaults to "."; commit-arg, when set, is a build arg that gets the
+          commit's SHA.
+        type: string
+        required: true
+      platforms:
+        description: >-
+          The platforms of a main build: linux/amd64, or
+          linux/amd64,linux/arm64 for one manifest that holds both. A pull
+          request's build is always linux/amd64 only.
+        type: string
+        default: linux/amd64
+    outputs:
+      digests:
+        description: >-
+          On a push to main, each service's sha-<sha> index digest, as a JSON
+          object by service name.
+        value: ${{ jobs.merge.outputs.digests }}
+
+jobs:
+  # Checks the inputs on every run, so a typo fails loudly, and says what the
+  # run does: pr, cleanup, main, sweep or none.
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      services: ${{ steps.plan.outputs.services }}
+      packages: ${{ steps.plan.outputs.packages }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      pr_matrix: ${{ steps.plan.outputs.pr_matrix }}
+      main_matrix: ${{ steps.plan.outputs.main_matrix }}
+    steps:
+      - name: Plan the run
+        id: plan
+        env:
+          SERVICES: ${{ inputs.services }}
+          PLATFORMS: ${{ inputs.platforms }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REF: ${{ github.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+
+          # Only pull_request, never pull_request_target: a fork's code must
+          # never run with this repo's token.
+          mode=none
+          case "$EVENT" in
+            pull_request)
+              if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || [ "$PR_USER" = "dependabot[bot]" ] || [ "$ACTOR" = "dependabot[bot]" ]; then
+                echo "A fork's or Dependabot's pull request: nothing is built or deleted"
+              else
+                case "$ACTION" in
+                  opened | synchronize | reopened) mode=pr ;;
+                  closed) mode=cleanup ;;
+                  *) echo "Nothing to do when a pull request is $ACTION" ;;
+                esac
+              fi
+              ;;
+            push)
+              if [ "$REF" = refs/heads/main ]; then
+                mode=main
+              else
+                echo "Nothing to do on a push to $REF: only main builds"
+              fi
+              ;;
+            schedule | workflow_dispatch) mode=sweep ;;
+            *) echo "Nothing to do on $EVENT" ;;
+          esac
+
+          if ! jq -e 'type == "object"' <<<"$SERVICES" >/dev/null 2>&1; then
+            fail "services isn't a JSON object"
+          fi
+          # Service names as the deploy config takes them. Package names are
+          # one path segment, so the packages API needs no escaping.
+          errors="$(jq -r --arg owner "$owner" '
+            def nonempty($value): ($value | type) == "string" and $value != "";
+            def problem($service; $why): "services.\($service): \($why)";
+            to_entries
+            | if length == 0 then "services names no service" else
+                (.[] | .key as $service | .value as $spec
+                  | if ($service | test("^[a-z][a-z0-9_-]{0,30}$") | not) then
+                      problem($service; "is not a service name: a lowercase letter, then lowercase letters, digits, _ or -")
+                    elif ($spec | type) != "object" then
+                      problem($service; "is not an object")
+                    else
+                      ($spec | keys_unsorted[] | select(IN("image", "dockerfile", "context", "commit-arg") | not)
+                        | problem($service; "\(.) is unknown")),
+                      (if nonempty($spec.image) and ($spec.image | test("^ghcr\\.io/\($owner)/[a-z0-9]+([._-][a-z0-9]+)*$")) then empty
+                        else problem($service; "image must be ghcr.io/\($owner)/<name>, with no tag") end),
+                      (if nonempty($spec.dockerfile) then empty
+                        else problem($service; "dockerfile must be a path") end),
+                      (if $spec | has("context") | not then empty
+                        elif nonempty($spec.context) then empty
+                        else problem($service; "context must be a path") end),
+                      (if $spec | has("commit-arg") | not then empty
+                        elif nonempty($spec["commit-arg"]) and ($spec["commit-arg"] | test("^[A-Za-z_][A-Za-z0-9_]*$")) then empty
+                        else problem($service; "commit-arg must be a build arg name") end)
+                    end),
+                ([.[].value | objects | .image | strings] | group_by(.) | .[] | select(length > 1)
+                  | "services: more than one service builds \(.[0])")
+              end
+          ' <<<"$SERVICES")"
+          if [ -n "$errors" ]; then
+            while IFS= read -r error; do echo "::error::$error"; done <<<"$errors"
+            exit 1
+          fi
+
+          platforms="$(jq -cRn --arg platforms "$PLATFORMS" '$platforms | split(",") | map(gsub("^\\s+|\\s+$"; "")) | unique')"
+          case "$platforms" in
+            '["linux/amd64"]' | '["linux/amd64","linux/arm64"]') ;;
+            *) fail "platforms must be linux/amd64, or linux/amd64,linux/arm64, not $PLATFORMS" ;;
+          esac
+
+          # Each build's cache is its package's, and arm64's its own beside
+          # it. A pull request's build shares amd64's with main, so its first
+          # build starts from main's cache.
+          services="$(jq -c '
+            to_entries | map({
+              service: .key,
+              image: .value.image,
+              package: (.value.image | split("/") | last),
+              dockerfile: .value.dockerfile,
+              context: (.value.context // "."),
+              commit_arg: (.value["commit-arg"] // "")
+            })
+          ' <<<"$SERVICES")"
+          {
+            echo "mode=$mode"
+            echo "services=$services"
+            echo "packages=$(jq -r 'map(.package) | join(" ")' <<<"$services")"
+            echo "platforms=$platforms"
+            echo "pr_matrix=$(jq -c '{ include: map(. + { cache: .package }) }' <<<"$services")"
+            echo "main_matrix=$(jq -c --argjson platforms "$platforms" '{ include: [
+              .[] as $service | $platforms[] | ltrimstr("linux/") as $arch
+              | $service + {
+                  arch: $arch,
+                  platform: "linux/\($arch)",
+                  runner: (if $arch == "arm64" then "ubuntu-24.04-arm" else "ubuntu-latest" end),
+                  cache: (if $arch == "arm64" then "\($service.package)-arm64" else $service.package end)
+                }
+            ] }' <<<"$services")"
+          } >>"$GITHUB_OUTPUT"
+          echo "This run: $mode"
+
+  pr:
+    name: build (${{ matrix.service }})
+    needs: plan
+    if: needs.plan.outputs.mode == 'pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix: ${{ fromJSON(needs.plan.outputs.pr_matrix) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # The head commit, not the merge commit the event points at, so the
+      # image holds exactly what its SHA tag names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A rebuild of a SHA that's already pushed (a re-run, or a reopen with no
+      # new commit) gets a new digest: every tag would move to it and orphan
+      # the old version untagged, where cleanup never finds it. Runs after the
+      # login, since the package may be private. Any failure here means a
+      # build: a needless rebuild is the safe side.
+      - name: Check whether this commit is already pushed
+        id: pushed
+        continue-on-error: true
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:pr-$PR-$SHA" >/dev/null 2>&1; then
+            echo "$IMAGE:pr-$PR-$SHA is already pushed, skipping the build"
+            echo "exists=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "$IMAGE:pr-$PR-$SHA isn't pushed yet, building it"
+          fi
+      # pr-<N> moves to the newest push; pr-<N>-<sha> is what the agent waits
+      # on and pulls by digest, since only PR <N> ever pushes it, and it lets
+      # cleanup find every version the PR ever pushed. No sha-<sha>: sha-…
+      # tags mark main builds only. One plain image per push, so each push is
+      # one package version and nothing untagged is left for cleanup to miss.
+      # The home server is x86, so linux/amd64 only.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.pushed.outputs.exists != 'true'
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ matrix.image }}:pr-${{ github.event.pull_request.number }}
+            ${{ matrix.image }}:pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
+          provenance: false
+          sbom: false
+          build-args: ${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.event.pull_request.head.sha) || '' }}
+          cache-from: type=gha,scope=${{ matrix.cache }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}
+
+  cleanup:
+    name: cleanup
+    needs: plan
+    if: needs.plan.outputs.mode == 'cleanup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Listing the open PRs needs pull-requests: read.
+    permissions:
+      packages: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PACKAGES: ${{ needs.plan.outputs.packages }}
+    # The packages API can't select versions by tag, and has no tag filter, so
+    # this lists every version and filters with jq. The caller's repo has
+    # admin access to the packages its workflow first published, which DELETE
+    # needs.
+    #
+    # A version is deleted when one of its tags is pr-<M> or pr-<M>-…, PR <M>
+    # is no longer open (this PR included), and every tag it has is a pr-… or
+    # sha-… tag (banki's PR images were tagged sha-<head> too, before sha-…
+    # meant a main build). A version with any other tag, such as a Release's,
+    # is never touched, and neither is a main build: it never has a pr-<M> tag.
+    #
+    # GHCR refuses to delete a package's last tagged version, and a public
+    # version downloaded more than 5000 times (HTTP 400). Such a version stays:
+    # the last tagged one until a later cleanup sweeps it, once a newer PR has
+    # pushed, or for good once a release version lives in the same package.
+    steps:
+      - name: Delete closed PRs' image versions
+        id: cleanup
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          errors="$(mktemp)"
+          open_prs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[].number' | jq -cs .)"
+          echo "Open PRs: $open_prs"
+          for pkg in $PACKAGES; do
+            versions="users/$owner/packages/container/$pkg/versions"
+            if ! pages="$(gh api --paginate "$versions?per_page=100" 2>"$errors")"; then
+              if grep -q "(HTTP 404)" "$errors"; then
+                echo "$pkg: no package, nothing to delete"
+                continue
+              fi
+              cat "$errors" >&2
+              exit 1
+            fi
+            # M is the digits right after pr-, up to the end of the tag or the
+            # next -, so pr-1 is never read from pr-12's tags. Pages arrive as
+            # concatenated arrays.
+            matches="$(jq -rs --argjson open "$open_prs" '
+              add // []
+              | .[]
+              | (.metadata.container.tags // []) as $tags
+              | select(
+                  ($tags | length > 0)
+                  and all($tags[]; startswith("pr-") or startswith("sha-"))
+                  and any(
+                    $tags[] | capture("^pr-(?<m>[0-9]+)(-|$)") | .m | tonumber;
+                    . as $m | $open | any(. == $m) | not
+                  )
+                )
+              | "\(.id)\t\($tags | join(" "))"
+            ' <<<"$pages")"
+            if [ -z "$matches" ]; then
+              echo "$pkg: no versions of closed PRs"
+              continue
+            fi
+            while IFS=$'\t' read -r id tags; do
+              echo "$pkg: deleting version $id ($tags)"
+              if ! gh api --method DELETE "$versions/$id" --silent </dev/null 2>"$errors"; then
+                if grep "(HTTP 400)" "$errors" | grep -q \
+                  -e "You cannot delete the last tagged version of a package" \
+                  -e "Publicly visible package versions with more than 5000 downloads cannot be deleted"; then
+                  echo "$pkg: kept version $id, GHCR won't delete it"
+                  continue
+                fi
+                # Another PR's cleanup, sweeping at the same time, got there first.
+                if grep -q "(HTTP 404)" "$errors"; then
+                  echo "$pkg: version $id is already deleted"
+                  continue
+                fi
+                cat "$errors" >&2
+                exit 1
+              fi
+            done <<<"$matches"
+          done
+
+  main:
+    name: build (${{ matrix.service }}, ${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.mode == 'main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix: ${{ fromJSON(needs.plan.outputs.main_matrix) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ matrix.image }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # A re-run of a commit whose manifest is already pushed: a rebuild would
+      # get a new digest, move sha-<sha> to it and orphan the old index
+      # untagged. Any failure here means a build: a needless rebuild is the
+      # safe side.
+      - name: Check whether this commit is already pushed
+        id: pushed
+        continue-on-error: true
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:sha-$SHA" >/dev/null 2>&1; then
+            echo "$IMAGE:sha-$SHA is already pushed, skipping the build"
+            echo "exists=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "$IMAGE:sha-$SHA isn't pushed yet, building it"
+          fi
+      # Pushed by digest, untagged: the merge job tags the manifest that joins
+      # the platforms. One plain image per platform, so a build is one index
+      # and one manifest per platform, which the sweep deletes together.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        if: steps.pushed.outputs.exists != 'true'
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          sbom: false
+          build-args: ${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.sha) || '' }}
+          cache-from: type=gha,scope=${{ matrix.cache }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}
+      # Empty when the build was skipped: the merge job then reads the
+      # manifest already pushed.
+      - name: Write the digest
+        id: digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGESTS: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIGESTS"
+          printf '%s' "$DIGEST" >"$DIGESTS/$SERVICE-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dockolin-digest-${{ matrix.service }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.service }}-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of this job uploads it again.
+          overwrite: true
+
+  merge:
+    name: merge
+    needs: [plan, main]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    outputs:
+      digests: ${{ steps.merge.outputs.digests }}
+    env:
+      SHA: ${{ github.sha }}
+      SERVICES: ${{ needs.plan.outputs.services }}
+      PLATFORMS: ${{ needs.plan.outputs.platforms }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dockolin-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Joins each service's platform digests into one manifest tagged
+      # sha-<sha>, or keeps the one a run before pushed, and reads back its
+      # index digest, which the agent deploys by.
+      - name: Merge the platform images
+        id: merge
+        env:
+          DIGESTS: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          want="$(jq -c 'sort' <<<"$PLATFORMS")"
+          digests='{}'
+          # Service names and platforms were checked by plan: no word splits.
+          for service in $(jq -r '.[].service' <<<"$SERVICES"); do
+            image="$(jq -r --arg service "$service" '.[] | select(.service == $service) | .image' <<<"$SERVICES")"
+            if docker buildx imagetools inspect "$image:sha-$SHA" >/dev/null 2>&1; then
+              echo "$image:sha-$SHA is already pushed, keeping it"
+            else
+              refs=()
+              for platform in $(jq -r '.[]' <<<"$PLATFORMS"); do
+                digest="$(cat "$DIGESTS/$service-${platform#linux/}" 2>/dev/null || true)"
+                if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  fail "no $platform image of $service was built for $SHA"
+                fi
+                refs+=("$image@$digest")
+              done
+              docker buildx imagetools create --tag "$image:sha-$SHA" "${refs[@]}"
+              echo "Pushed $image:sha-$SHA"
+            fi
+            manifest="$(docker buildx imagetools inspect "$image:sha-$SHA" --format '{{json .Manifest}}')"
+            index="$(jq -r '.digest // empty' <<<"$manifest")"
+            platforms="$(jq -c '[.manifests[]?.platform | "\(.os)/\(.architecture)"] | sort' <<<"$manifest")"
+            if ! [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              fail "$image:sha-$SHA has no index digest"
+            fi
+            if [ "$platforms" != "$want" ]; then
+              fail "$image:sha-$SHA holds $platforms, not $want"
+            fi
+            echo "$image:sha-$SHA is $index"
+            digests="$(jq -c --arg service "$service" --arg index "$index" '. + { ($service): $index }' <<<"$digests")"
+          done
+          echo "digests=$digests" >>"$GITHUB_OUTPUT"
+
+  sweep:
+    name: sweep images
+    needs: plan
+    if: needs.plan.outputs.mode == 'sweep'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PACKAGES: ${{ needs.plan.outputs.packages }}
+    # In each package, a main build is a version whose tags are all sha-…, and
+    # there is at least one. The sweep keeps the ten newest by created_at and
+    # deletes the rest: each one's platform manifests first (the digests its
+    # index lists, matched to versions by name), then the index. A version
+    # with any other tag (a Release's v…, latest, banki's old main, a PR's
+    # pr-… or a Slug's slug-…) is never touched, and PR cleanup never touches
+    # main builds. Untagged leftovers of a failed merge job are left alone.
+    #
+    # GHCR refuses to delete a package's last tagged version, and a public
+    # version downloaded more than 5000 times (HTTP 400): those stay. A 404 is
+    # a version already deleted.
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Delete all but the ten newest main builds
+        id: sweep
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          errors="$(mktemp)"
+          delete_version() {
+            local pkg="$1" id="$2"
+            if ! gh api --method DELETE "users/$owner/packages/container/$pkg/versions/$id" --silent </dev/null 2>"$errors"; then
+              if grep "(HTTP 400)" "$errors" | grep -q \
+                -e "You cannot delete the last tagged version of a package" \
+                -e "Publicly visible package versions with more than 5000 downloads cannot be deleted"; then
+                echo "$pkg: kept version $id, GHCR won't delete it"
+                return 0
+              fi
+              if grep -q "(HTTP 404)" "$errors"; then
+                echo "$pkg: version $id is already deleted"
+                return 0
+              fi
+              cat "$errors" >&2
+              exit 1
+            fi
+          }
+          for pkg in $PACKAGES; do
+            if ! pages="$(gh api --paginate "users/$owner/packages/container/$pkg/versions?per_page=100" 2>"$errors")"; then
+              if grep -q "(HTTP 404)" "$errors"; then
+                echo "$pkg: no package, nothing to delete"
+                continue
+              fi
+              cat "$errors" >&2
+              exit 1
+            fi
+            # Pages arrive as concatenated arrays.
+            listed="$(jq -cs 'add // []' <<<"$pages")"
+            doomed="$(jq -r '
+              map(select(
+                (.metadata.container.tags // []) as $tags
+                | ($tags | length > 0) and all($tags[]; startswith("sha-"))
+              ))
+              | sort_by([.created_at, .id]) | reverse | .[10:]
+              | .[] | "\(.id)\t\(.name)\t\(.metadata.container.tags | join(" "))"
+            ' <<<"$listed")"
+            if [ -z "$doomed" ]; then
+              echo "$pkg: no main builds past the newest ten"
+              continue
+            fi
+            while IFS=$'\t' read -r id digest tags; do
+              echo "$pkg: deleting build $id ($tags)"
+              manifests="$(docker buildx imagetools inspect "ghcr.io/$owner/$pkg@$digest" --format '{{json .Manifest}}' </dev/null)"
+              for platform in $(jq -r '.manifests[]?.digest' <<<"$manifests"); do
+                platform_id="$(jq -r --arg name "$platform" 'map(select(.name == $name)) | .[0].id // empty' <<<"$listed")"
+                if [ -z "$platform_id" ]; then
+                  echo "$pkg: platform manifest $platform isn't listed"
+                  continue
+                fi
+                echo "$pkg: deleting platform manifest $platform_id ($platform)"
+                delete_version "$pkg" "$platform_id"
+              done
+              delete_version "$pkg" "$id"
+            done <<<"$doomed"
+          done
