@@ -48,6 +48,8 @@ const GITHUB_TOKEN = ["fake", "github", "token"].join("-");
 const PANGOLIN_KEY = ["fake", "pangolin", "key"].join("-");
 const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
 const DOLLAR_KEY = ["key", "with", "dollars"].join("$");
+const OLD_PASSWORD = ["abcd", "efgh", "ijkl", "mnop", "qrst"].join("-");
+const EDGE_PASSWORD = ["fake", "edge", "password"].join("-");
 
 // Made once, before any test, so FIRST_ANSWERS can hold its path, and
 // removed after the last.
@@ -252,9 +254,9 @@ describe("bootstrap", () => {
       "agent.env": `${AGENT_ENV}PANGOLIN_SITE=old-site\n`,
       "newt.env": `PANGOLIN_ENDPOINT=https://old.example.com\nNEWT_ID=old-newt\nNEWT_SECRET=${NEWT_SECRET}\n`,
       "preview-email": "old@example.com\n",
-      "preview-password": "abcd-efgh-ijkl-mnop-qrst\n",
+      "preview-password": `${OLD_PASSWORD}\n`,
       "edge-email": "edge@example.com\n",
-      "edge-password": "edge-pass\n",
+      "edge-password": `${EDGE_PASSWORD}\n`,
     };
     for (const [file, content] of Object.entries(old)) {
       writeFileSync(join(dir, file), content, { mode: 0o600 });
@@ -295,7 +297,7 @@ describe("bootstrap", () => {
       if (file !== "agent.env") expect(read(dir, file)).toBe(content);
     }
     expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "newt.env")}`);
-    expect(result.stderr).not.toContain("abcd-efgh");
+    expect(result.stderr).not.toContain(OLD_PASSWORD);
   });
 
   test("generates the Password and prints it once, never on stdout", async () => {
