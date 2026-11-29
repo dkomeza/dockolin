@@ -1,0 +1,112 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { type AppEntry, assignableRange, newtAddress } from "./app-config";
+import { failure } from "./docker";
+import { newtsNames } from "./naming";
+import { run } from "./run";
+import { writeRendered } from "./template";
+
+// Each app's two networks and two Newts (BAN-113), which the agent keeps up
+// as the Compose project `<app>-newts`, from the app's line in the server's
+// list of apps. Nothing of it comes from the app's repo.
+//
+// - `<app>-previews`: the routed container of each of the app's Previews,
+//   and its Previews Newt, which serves the app's Previews site in Pangolin.
+// - `<app>-long-lived`: the routed container of each of its long-lived
+//   installations, and its long-lived Newt, which serves its long-lived site.
+//
+// Both are internal, so nothing on them leaves the host, and each is on the
+// app's own /24, with its Newt at `.2`: Docker hands out addresses from the
+// upper half only, so after a reboot no container that starts before its
+// Newt can take the Newt's address and become the proxy every `web` trusts.
+// No other app's container joins either: template.ts lets a template join
+// only its own app's network of its kind. The agent joins neither.
+
+/** The Newt every app's sites run, as the Previews' Newt ran before (ADR-0008). */
+export const NEWT_IMAGE =
+  "fosrl/newt:1.18.1@sha256:7fed6605e0a104a337e1cb903bbb1225f80c7f6e5e56ff1eb1d70c57740d8e0f";
+
+/** The two Newts of an app, by their service in `<app>-newts`. */
+export const NEWTS = ["previews", "long-lived"] as const;
+export type NewtKind = (typeof NEWTS)[number];
+
+/** The env file of an app's Newt: PANGOLIN_ENDPOINT, NEWT_ID and NEWT_SECRET, written by bootstrap. */
+export const newtEnvFile = (dir: string, app: string, kind: NewtKind) =>
+  join(dir, `${app}-${kind}.env`);
+
+type NewtsEntry = Pick<AppEntry, "name" | "subnets">;
+
+/**
+ * The Compose file of an app's `<app>-newts` project: its two internal
+ * networks, and a hardened Newt on each, with its settings from its env file
+ * in `envDir`, which Compose reads in the agent's container. Pure, so it is
+ * unit-tested.
+ */
+export function newtsCompose(entry: NewtsEntry, envDir: string) {
+  const appNames = newtsNames(entry.name);
+  const networkOf = {
+    previews: { name: appNames.previewsNetwork, subnet: entry.subnets.previews },
+    "long-lived": { name: appNames.longLivedNetwork, subnet: entry.subnets.longLived },
+  };
+  const services: Record<string, Record<string, unknown>> = {};
+  const networks: Record<string, Record<string, unknown>> = {
+    // The Newts' way out, to the VPS; no container of the app's is on it.
+    tunnel: {},
+  };
+  for (const kind of NEWTS) {
+    const { name, subnet } = networkOf[kind];
+    services[kind] = {
+      image: NEWT_IMAGE,
+      read_only: true,
+      tmpfs: ["/tmp"],
+      security_opt: ["no-new-privileges:true"],
+      cap_drop: ["ALL"],
+      restart: "unless-stopped",
+      env_file: [newtEnvFile(envDir, entry.name, kind)],
+      environment: { CONFIG_FILE: "/tmp/newt.json", DISABLE_SSH: "true", DISABLE_CLIENTS: "true" },
+      // No Docker socket and no blueprint file: the agent alone makes resources.
+      networks: { [kind]: { ipv4_address: newtAddress(subnet) }, tunnel: {} },
+    };
+    networks[kind] = {
+      name,
+      internal: true,
+      ipam: { config: [{ subnet, ip_range: assignableRange(subnet) }] },
+    };
+  }
+  return { services, networks };
+}
+
+/** Well past a first pull of Newt's image, short of hanging the loop. */
+const UP_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Brings the app's `<app>-newts` project up as {@link newtsCompose} has it:
+ * a no-op while it already is, and a Newt recreated when its settings
+ * changed. Throws when an env file is missing or `up` fails, and the app's
+ * deploys then wait.
+ */
+export async function ensureNewts(entry: NewtsEntry, envDir: string): Promise<void> {
+  for (const kind of NEWTS) {
+    const file = newtEnvFile(envDir, entry.name, kind);
+    if (!existsSync(file)) {
+      throw new Error(`its ${kind} Newt's settings ${file} are missing: run bootstrap`);
+    }
+  }
+  const project = newtsNames(entry.name).newtsProject;
+  const file = writeRendered(project, newtsCompose(entry, envDir));
+  const result = await run(
+    [
+      "docker",
+      "compose",
+      "--project-name",
+      project,
+      "--file",
+      file,
+      "up",
+      "--detach",
+      "--remove-orphans",
+    ],
+    { timeoutMs: UP_TIMEOUT_MS },
+  );
+  if (result.exitCode !== 0) throw new Error(`${project} up ${failure(result)}`);
+}

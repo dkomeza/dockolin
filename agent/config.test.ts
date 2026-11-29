@@ -64,12 +64,18 @@ describe("an app's secrets", () => {
 
 describe("the list of apps", () => {
   // SECRETS_DIR is read on import, so the agent's own directory is /run/secrets here.
-  test("refuses an app whose secrets directory holds the agent's own secrets", () => {
-    for (const dir of ["/run/secrets", "/run", "/"]) {
-      expect(() => readAppsFrom(`banki dkomeza/banki ${dir}`)).toThrow(
-        "holds the agent's own secrets",
-      );
-    }
-    expect(readAppsFrom("banki dkomeza/banki /run/secrets/apps/banki")).toHaveLength(1);
+  test("gives each app its own secrets directory under app-secrets, which holds none of the agent's", () => {
+    const apps = readAppsFrom(
+      "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24\npop dkomeza/pop pop-previews 10.0.1.0/24 10.0.2.0/24",
+    );
+    expect(apps.map((app) => app.secretsDir)).toEqual([
+      "/run/secrets/app-secrets/banki",
+      "/run/secrets/app-secrets/pop",
+    ]);
+  });
+
+  test("stops the agent on a line it can't parse, saying to fix it", () => {
+    expect(() => readAppsFrom("banki dkomeza/banki /run/secrets")).toThrow(ConfigError);
+    expect(() => readAppsFrom("banki dkomeza/banki /run/secrets")).toThrow("Fix it");
   });
 });

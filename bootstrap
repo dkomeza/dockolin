@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Writes the Preview pull agent's settings and secrets (ADR-0008), asking for
-# each one. Re-runnable: every value it already has is the default, so Enter
+# Writes the pull agent's settings and secrets (ADR-0008), asking for each
+# one. Re-runnable: every value it already has is the default, so Enter
 # keeps it. The GitHub App's private key is copied in from the .pem file
-# GitHub downloads (docs/github-app.md). The Preview's Password is generated,
-# and replaced only when you answer yes to rotating it.
+# GitHub downloads (docs/github-app.md). banki's Preview Password is
+# generated, and replaced only when you answer yes to rotating it.
 #
 # It also writes the list of apps the agent deploys (`apps`, see
 # docs/deploy-config.md) on its first run, with banki's entry. Later runs
-# keep the list as it is: add an app by editing it.
+# keep the list as it is: add an app by editing it, then run this again.
+# For every app in the list it makes the app's own secrets directory,
+# app-secrets/<app>, and asks for its two Newts' settings, which it writes
+# to newts/<app>-previews.env and newts/<app>-long-lived.env (BAN-113).
 #
 # Everything goes to $DOCKOLIN_SECRETS (default ~/.config/banki-preview),
-# outside the clone: the directory is 0700 and every file 0600. GitHub never
-# holds any of it. agent.compose.yaml hands the files to the agent as compose
-# secrets, and the two .env files to the agent and Newt as their environment.
+# outside the clone: every directory is 0700 and every file 0600. GitHub
+# never holds any of it. agent.compose.yaml hands the agent's files to it as
+# compose secrets, agent.env as its environment, and app-secrets/ and newts/
+# read-only; the agent hands each app's Newts their env files.
 #
 # Usage: ./bootstrap
 set -euo pipefail
@@ -134,18 +138,16 @@ generate_password() {
   printf '%s-%s-%s-%s-%s' "${raw:0:4}" "${raw:4:4}" "${raw:8:4}" "${raw:12:4}" "${raw:16:4}"
 }
 
-printf 'Writing the Preview agent settings to %s\n\n' "$dir" >&2
+# The list's line format, which the agent parses (agent/app-config.ts).
+list_format="<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>"
+
+printf 'Writing the agent settings to %s\n\n' "$dir" >&2
 
 github_app_id="$(ask "GitHub App ID" "$(current_env agent.env GITHUB_APP_ID)" "env number")"
 github_app_key_path="$(ask_key_path)"
 pangolin_api_url="$(ask "Pangolin Integration API URL (e.g. https://api.pangolin.example.com/v1)" "$(current_env agent.env PANGOLIN_API_URL)" env)"
 pangolin_api_key="$(ask "Pangolin org API key" "$(current_file pangolin-api-key)" secret)"
 pangolin_org_id="$(ask "Pangolin org ID" "$(current_env agent.env PANGOLIN_ORG_ID)" env)"
-pangolin_site="$(ask "The Previews site's niceId" "$(current_env agent.env PANGOLIN_SITE)" env)"
-newt_endpoint="$(ask "Newt PANGOLIN_ENDPOINT (e.g. https://pangolin.example.com)" "$(current_env newt.env PANGOLIN_ENDPOINT)" env)"
-newt_id="$(ask "Newt ID" "$(current_env newt.env NEWT_ID)" env)"
-newt_secret="$(ask "Newt secret" "$(current_env newt.env NEWT_SECRET)" "secret env")"
-current_email="$(current_file preview-email)"
 # The Preview limits that used to be set by hand in agent.env: each app's
 # deploy config holds its own now, so they are dropped, and named below.
 dropped=""
@@ -153,53 +155,150 @@ for key in PREVIEW_CAP PREVIEW_IDLE_DAYS SLUG_PREVIEW_CAP SLUG_PREVIEW_API_MEMOR
   SLUG_PREVIEW_API_CPUS SLUG_PREVIEW_WEB_MEMORY SLUG_PREVIEW_WEB_CPUS; do
   if [ -n "$(current_env agent.env "$key")" ]; then dropped+=" $key"; fi
 done
-preview_email="$(ask "The Preview's Email" "${current_email:-$default_email}")"
+# The one Previews site every app shared: banki's, in its line of the list now.
+old_site="$(current_env agent.env PANGOLIN_SITE)"
 
-password="$(current_file preview-password)"
-new_password=""
-if [ -z "$password" ]; then
-  new_password="$(generate_password)"
-else
-  read -r -p "Rotate the Password? Each Preview takes the new one from its next deploy. [y/N]: " rotate || rotate=""
-  case "$rotate" in
-    y | Y | yes | YES | Yes) new_password="$(generate_password)" ;;
-  esac
+# The apps the agent deploys, one per line: its name, which every Docker
+# object of it carries, its repo, its Previews site in Pangolin, and the /24
+# of each of its two networks. banki's are the subnets its own agent's
+# networks had, so its Newts keep their addresses.
+apps_text=""
+if [ -s "$dir/apps" ]; then apps_text="$(<"$dir/apps")"; fi
+new_apps=""
+if [ -z "$apps_text" ]; then
+  new_apps=1
+  banki_site="$(ask "banki's Previews site niceId in Pangolin" "$old_site" env)"
+  apps_text="# $list_format
+banki dkomeza/banki $banki_site 172.31.255.0/24 172.31.254.0/24"
 fi
 
+# Each app's name, checked as far as this script needs: a directory and
+# file names are made from it. The agent checks the rest when it starts.
+app_names=()
+line_number=0
+while IFS= read -r line || [ -n "$line" ]; do
+  line_number=$((line_number + 1))
+  fields=()
+  read -r -a fields <<<"${line%%#*}" || true
+  if [ "${#fields[@]}" -eq 0 ]; then continue; fi
+  if [ "${#fields[@]}" -ne 5 ]; then
+    die "$dir/apps line $line_number isn't \"$list_format\": fix it (see docs/deploy-config.md), then run this again"
+  fi
+  if ! [[ "${fields[0]}" =~ ^[a-z][a-z0-9]{0,29}$ ]]; then
+    die "$dir/apps line $line_number: ${fields[0]} isn't lowercase letters and digits from a letter"
+  fi
+  app_names+=("${fields[0]}")
+done <<<"$apps_text"
+
+# Every app's Newts reach the same Pangolin: its endpoint is asked once,
+# from any Newt that has one already.
+endpoint_default=""
+for path in "$dir"/newts/*.env "$dir/newt.env"; do
+  if [ -z "$endpoint_default" ]; then
+    endpoint_default="$(current_env "${path#"$dir"/}" PANGOLIN_ENDPOINT)"
+  fi
+done
+newt_endpoint="$(ask "Newt PANGOLIN_ENDPOINT (e.g. https://pangolin.example.com)" "$endpoint_default" env)"
+
+# Each app's two Newts, one per Pangolin site: "<app> <kind> <ID> <secret>"
+# per line. banki's Previews Newt defaults to the one Newt the agent ran
+# before, from newt.env.
+newts=""
+for name in ${app_names[@]+"${app_names[@]}"}; do
+  for kind in previews long-lived; do
+    file="newts/$name-$kind.env"
+    id="$(current_env "$file" NEWT_ID)"
+    secret="$(current_env "$file" NEWT_SECRET)"
+    if [ "$name" = banki ] && [ "$kind" = previews ]; then
+      id="${id:-$(current_env newt.env NEWT_ID)}"
+      secret="${secret:-$(current_env newt.env NEWT_SECRET)}"
+    fi
+    if [ "$kind" = previews ]; then what="Previews"; else what="long-lived"; fi
+    id="$(ask "$name's $what Newt ID" "$id" env)"
+    secret="$(ask "$name's $what Newt secret" "$secret" "secret env")"
+    newts+="$name $kind $id $secret"$'\n'
+  done
+done
+
+# banki's own secrets: its Previews' User. Before BAN-113 they sat beside the
+# agent's; they live in banki's own directory now, and are copied in from
+# there on the first run that has it.
+has_banki=""
+for name in ${app_names[@]+"${app_names[@]}"}; do
+  if [ "$name" = banki ]; then has_banki=1; fi
+done
+banki_dir="app-secrets/banki"
+new_password=""
+if [ -n "$has_banki" ]; then
+  current_email="$(current_file "$banki_dir/preview-email")"
+  current_email="${current_email:-$(current_file preview-email)}"
+  preview_email="$(ask "banki's Preview Email" "${current_email:-$default_email}")"
+  password="$(current_file "$banki_dir/preview-password")"
+  password="${password:-$(current_file preview-password)}"
+  if [ -z "$password" ]; then
+    new_password="$(generate_password)"
+  else
+    read -r -p "Rotate banki's Preview Password? Each Preview takes the new one from its next deploy. [y/N]: " rotate || rotate=""
+    case "$rotate" in
+      y | Y | yes | YES | Yes) new_password="$(generate_password)" ;;
+    esac
+  fi
+fi
+
+# Asked for everything: now it writes.
+for sub in app-secrets newts; do
+  mkdir -p "$dir/$sub"
+  chmod 700 "$dir/$sub"
+done
+for name in ${app_names[@]+"${app_names[@]}"}; do
+  mkdir -p "$dir/app-secrets/$name"
+  chmod 700 "$dir/app-secrets/$name"
+done
 if [ -n "$github_app_key_path" ]; then write github-app-key "$(<"$github_app_key_path")"; fi
 write pangolin-api-key "$pangolin_api_key"
-write preview-email "$preview_email"
-if [ -n "$new_password" ]; then write preview-password "$new_password"; fi
 write agent.env "GITHUB_APP_ID=$github_app_id
 PANGOLIN_API_URL=$pangolin_api_url
-PANGOLIN_ORG_ID=$pangolin_org_id
-PANGOLIN_SITE=$pangolin_site"
-write newt.env "PANGOLIN_ENDPOINT=$newt_endpoint
-NEWT_ID=$newt_id
-NEWT_SECRET=$newt_secret"
-# The apps the agent deploys, one per line: its name, which every Docker
-# object of it carries, its repo, the directory of its own secrets in the
-# agent's container, and the external networks its templates may join.
-# banki's secrets are the files above, which agent.compose.yaml mounts under
-# /run/secrets/apps/banki.
-new_apps=""
-if [ ! -s "$dir/apps" ]; then
-  new_apps=1
-  write apps "# <name> <owner/repo> <secrets directory in the agent's container> [<network>,...]
-banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived"
+PANGOLIN_ORG_ID=$pangolin_org_id"
+if [ -n "$new_apps" ]; then write apps "$apps_text"; fi
+while read -r name kind id secret; do
+  [ -n "$name" ] || continue
+  write "newts/$name-$kind.env" "PANGOLIN_ENDPOINT=$newt_endpoint
+NEWT_ID=$id
+NEWT_SECRET=$secret"
+done <<<"$newts"
+copied=""
+if [ -n "$has_banki" ]; then
+  # Copied, not moved: whatever still reads them where they were keeps working.
+  for file in preview-password edge-email edge-password; do
+    if [ -s "$dir/$file" ] && [ ! -e "$dir/$banki_dir/$file" ]; then
+      write "$banki_dir/$file" "$(<"$dir/$file")"
+      copied+=" $file"
+    fi
+  done
+  write "$banki_dir/preview-email" "$preview_email"
+  if [ -n "$new_password" ]; then write "$banki_dir/preview-password" "$new_password"; fi
 fi
 
 printf '\nSaved to %s.\n' "$dir" >&2
 if [ -n "$new_apps" ]; then
-  printf '\nThe agent deploys the apps in %s: add one by editing it.\n' "$dir/apps" >&2
+  printf '\nThe agent deploys the apps in %s: add one by editing it, then run this again for its Newts.\n' "$dir/apps" >&2
 fi
 if [ -n "$dropped" ]; then
   printf '\nDropped from agent.env:%s. Each app sets its own limits in its .dockolin/deploy.yaml now.\n' "$dropped" >&2
 fi
+if [ -n "$old_site" ]; then
+  printf "\nDropped PANGOLIN_SITE from agent.env: each app's Previews site is in its line of %s now.\n" "$dir/apps" >&2
+fi
+if [ -n "$copied" ]; then
+  printf "\nCopied into banki's own secrets directory, %s:%s.\n" "$dir/$banki_dir" "$copied" >&2
+fi
 if [ -n "$new_password" ]; then
-  printf '\nThe Previews sign in with:\n  Email:    %s\n  Password: %s\n\nIt is shown only now.\n' "$preview_email" "$new_password" >&2
+  printf "\nbanki's Previews sign in with:\n  Email:    %s\n  Password: %s\n\nIt is shown only now.\n" "$preview_email" "$new_password" >&2
 fi
 if [ -e "$dir/github-token" ]; then
   printf '\nThe agent no longer reads %s: delete it, and revoke that token on GitHub.\n' "$dir/github-token" >&2
+fi
+if [ -e "$dir/newt.env" ]; then
+  printf "\nThe agent no longer reads %s: each app's Newts are in %s now. Delete it once nothing else does.\n" "$dir/newt.env" "$dir/newts" >&2
 fi
 printf '\nStart or update the agent with:\n  docker compose -f agent.compose.yaml up -d --build\n' >&2

@@ -61,6 +61,19 @@ const POSITIVE_INT = "[1-9][0-9]*";
 /** A Preview's subdomain under its app's domain: `pr-<N>` or the Slug. */
 const previewSubdomain = (key: PreviewKey) => (typeof key === "number" ? `pr-${key}` : key);
 
+/** The names of an app's two networks and its Newts' project, from its name alone (BAN-113). */
+export const newtsNames = (app: string) => ({
+  /**
+   * The app's Previews network: its Previews' routed containers and its
+   * Previews Newt, and nothing of any other app. Internal.
+   */
+  previewsNetwork: `${app}-previews`,
+  /** The app's long-lived network: its installations' routed containers and its long-lived Newt. Internal. */
+  longLivedNetwork: `${app}-long-lived`,
+  /** The Compose project of the app's two Newts and two networks, which the agent keeps up. */
+  newtsProject: `${app}-newts`,
+});
+
 export type Names = ReturnType<typeof names>;
 
 /** Every name of one app's objects. */
@@ -160,5 +173,7 @@ export function names(options: {
 
     /** The installation's data volume, external to its project, so no `down` can remove it. */
     longLivedVolume: (environment: string) => `${app}-${environment}-data`,
+
+    ...newtsNames(app),
   };
 }

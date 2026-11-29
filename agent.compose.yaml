@@ -1,5 +1,5 @@
-# The Preview pull agent and the Previews' Newt (ADR-0008), on the home
-# server. Start it from a clone of this repo's `main`:
+# The pull agent (ADR-0008), on the home server. Start it from a clone of
+# this repo's `main`:
 #
 #   docker compose -f agent.compose.yaml up -d --build
 #
@@ -10,6 +10,9 @@
 # Its settings and secrets come from `./bootstrap`, which writes them to
 # $DOCKOLIN_SECRETS (default ~/.config/banki-preview), outside the clone.
 # See docs/infra/previews.md. No service publishes a host port.
+#
+# Each app's networks and Newts aren't here: the agent keeps them up itself,
+# as the project `<app>-newts`, for every app in the list (BAN-113).
 
 name: banki-preview
 
@@ -39,74 +42,51 @@ services:
       # same path: Compose reads the env files and has the daemon mount the
       # secret files from there.
       DOCKOLIN_SECRETS: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}
-    # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID and PANGOLIN_SITE: not
-    # secret. Each app's limits are in its own deploy config, on its main.
+    # GITHUB_APP_ID, PANGOLIN_API_URL and PANGOLIN_ORG_ID: not secret. Each
+    # app's limits are in its own deploy config, on its main, and its
+    # Previews site is its line in the list of apps.
     env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/agent.env
     # Files under /run/secrets, so none of them is in its environment in
-    # `docker inspect`: the agent's own and the list of apps it deploys, and
-    # under /run/secrets/apps/banki, banki's secrets directory in `apps`,
-    # banki's own. An app's directory never holds the agent's secrets, so no
-    # deploy config can hand them to its containers. edge-email and
-    # edge-password come from deploy/long-lived/bootstrap, which must have
-    # run before this starts.
+    # `docker inspect`: the agent's own and the list of apps it deploys.
     secrets:
       - github-app-key
       - pangolin-api-key
       - apps
-      - { source: preview-email, target: /run/secrets/apps/banki/preview-email }
-      - { source: preview-password, target: /run/secrets/apps/banki/preview-password }
-      - { source: edge-email, target: /run/secrets/apps/banki/edge-email }
-      - { source: edge-password, target: /run/secrets/apps/banki/edge-password }
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
       # Its own clone of the agent repo's `main`, which only it writes to.
       - banki-preview-src:/src
+      # Each app's own secrets, in app-secrets/<app>: its seed commands read
+      # only their own app's. None of the agent's is in there, so no deploy
+      # config can hand them to its containers. bootstrap makes the
+      # directories, and a missing one stops the agent from starting.
+      - type: bind
+        source: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/app-secrets
+        target: /run/secrets/app-secrets
+        read_only: true
+        bind: { create_host_path: false }
+      # Each app's Newts' settings, newts/<app>-previews.env and
+      # newts/<app>-long-lived.env, which Compose reads in here when the
+      # agent brings the app's Newts up (agent/newts.ts). Never in an app's
+      # secrets directory, so no seed command can read them.
+      - type: bind
+        source: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newts
+        target: /run/secrets/newts
+        read_only: true
+        bind: { create_host_path: false }
     # Root, for the socket. Of root's powers it keeps only reading files it
     # doesn't own: the secrets are the host user's, mode 0600. The clone's
     # volume is root's own, so git needs nothing more.
     cap_drop: [ALL]
     cap_add: [DAC_READ_SEARCH]
     # Its own network, for GitHub, GHCR and Pangolin. Never an app's
-    # network: banki-previews and banki-long-lived included.
+    # network: each app's two networks and its two Newts are the project
+    # `<app>-newts`, which the agent keeps up but never joins.
     networks: [default]
-
-  newt:
-    <<: *hardening
-    # The Previews site's Newt. The home server's own systemd Newt serves the
-    # homelab site and is left alone.
-    image: fosrl/newt:1.18.1@sha256:7fed6605e0a104a337e1cb903bbb1225f80c7f6e5e56ff1eb1d70c57740d8e0f
-    # PANGOLIN_ENDPOINT, NEWT_ID and NEWT_SECRET.
-    env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newt.env
-    environment:
-      CONFIG_FILE: /tmp/newt.json
-      DISABLE_SSH: "true"
-      DISABLE_CLIENTS: "true"
-    # No Docker socket and no blueprint file: the agent alone makes resources.
-    cap_drop: [ALL]
-    networks:
-      # The one trusted proxy every Preview's `web` sees (BANKI_TRUSTED_PROXIES).
-      banki-previews:
-        ipv4_address: 172.31.255.2
-      # Its tunnel to the VPS.
-      tunnel: {}
 
 networks:
   default: {}
-  tunnel: {}
-  # Every Preview's `web` and Newt, and nothing that leaves the host. The
-  # Preview template joins it by name.
-  banki-previews:
-    name: banki-previews
-    internal: true
-    ipam:
-      config:
-        - subnet: 172.31.255.0/24
-          # Docker hands out addresses to Previews' `web` from the upper half
-          # only, so none can take Newt's 172.31.255.2: after a reboot a
-          # Preview may start before Newt, and if it took .2, Newt would fail
-          # to start and that Preview would be the proxy every `web` trusts.
-          ip_range: 172.31.255.128/25
 
 volumes:
   # Named outside the project, so the helper can mount it by name.
@@ -122,11 +102,3 @@ secrets:
   # The apps the agent deploys (docs/deploy-config.md), written by bootstrap.
   apps:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/apps
-  preview-email:
-    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/preview-email
-  preview-password:
-    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/preview-password
-  edge-email:
-    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/edge-email
-  edge-password:
-    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/edge-password

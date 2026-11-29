@@ -15,6 +15,7 @@ import * as clone from "./clone";
 import {
   ConfigError,
   gitHubAppId,
+  NEWTS_DIR,
   pangolinSettings,
   readAppSecret,
   readApps,
@@ -32,6 +33,7 @@ import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts } from "./long-lived-planner";
 import { keyOf, shortSha } from "./naming";
+import { ensureNewts } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
@@ -65,7 +67,8 @@ const SLEEP_MS = 30_000;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
-  apps: { entry: AppEntry; github: GitHub }[];
+  /** Each app, with its own Previews site's numeric ID. */
+  apps: { entry: AppEntry; github: GitHub; siteId: number }[];
   previews: Pangolin;
   /** An installation token for the agent repo, which its clone fetches with. */
   agentToken: () => Promise<string>;
@@ -84,17 +87,19 @@ async function start(): Promise<Settings> {
       appId,
       privateKey: () => readSecret(SECRETS.githubAppKey),
     });
-    const apps = entries.map((entry) => ({
-      entry,
-      github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)),
-    }));
-    const previews = await pangolin({
+    const previews = pangolin({
       ...pangolinSettings(),
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
-    console.log(`Routing Previews through Pangolin site ${previews.siteId}`);
-    for (const { entry } of apps) {
-      console.log(`${entry.name}: watching ${entry.repo}, with its secrets in ${entry.secretsDir}`);
+    // Each app's own site, so its Previews' resources are made there and
+    // nowhere else. A site the org lacks stops the start, as a bad list does.
+    const apps: Settings["apps"] = [];
+    for (const entry of entries) {
+      const siteId = await previews.siteId(entry.previewsSite);
+      apps.push({ entry, github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)), siteId });
+      console.log(
+        `${entry.name}: watching ${entry.repo}, routing its Previews through Pangolin site ${entry.previewsSite} (${siteId}), with its secrets in ${entry.secretsDir}`,
+      );
     }
     // The helper whose `up` started this agent may still be finishing it.
     const leftover = await removeFinishedHelper(START_WAIT_MS).catch((error: unknown) => {
@@ -170,6 +175,8 @@ type Context = {
   app: App;
   github: GitHub;
   previews: Pangolin;
+  /** The app's own Previews site. */
+  siteId: number;
   now: Date;
 };
 
@@ -178,7 +185,19 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   const loaded: Context[] = [];
   const refused = new Set<string>();
   const now = new Date();
-  for (const { entry, github } of settings.apps) {
+  for (const { entry, github, siteId } of settings.apps) {
+    // The app's networks and Newts first: its Previews and installations
+    // join those networks, and Pangolin routes to them through those Newts.
+    const newts = await ensureNewts(entry, NEWTS_DIR).then(
+      () => undefined,
+      (error: unknown) => errorText(error),
+    );
+    if (newts !== undefined) {
+      const message = `${entry.name}: couldn't bring up its networks and Newts, so its deploys wait: ${newts}`;
+      refused.add(message);
+      if (!refusedBefore.has(message)) console.error(message);
+      continue;
+    }
     const app = await loader.load(entry, github);
     if (app === undefined) continue;
     // Two apps whose domains overlap would each own the other's Pangolin
@@ -207,7 +226,7 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
       if (!refusedBefore.has(message)) console.error(message);
       continue;
     }
-    loaded.push({ app, github, previews, now });
+    loaded.push({ app, github, previews, siteId, now });
   }
   refusedBefore = refused;
 
@@ -247,7 +266,7 @@ async function planApp(
   resources: PangolinResource[],
   full: boolean,
 ): Promise<AppPlan> {
-  const { app, github, previews, now } = context;
+  const { app, github, siteId, now } = context;
   const { config, names } = app;
   const name = app.name;
   // The Deployments are read only as far back as the open PRs and the Docker
@@ -288,7 +307,7 @@ async function planApp(
           ),
         ),
   ]);
-  const shared = { resources, siteId: previews.siteId, now };
+  const shared = { resources, siteId, now };
   const images = { images: imagesOf(app), projectName: names.projectName };
   const routed = config.route.service;
 
@@ -357,7 +376,11 @@ const isSlugAction = (action: AnyAction): action is SlugAction & { app: string }
 const isLongLivedAction = (action: AnyAction): action is LongLivedAction & { app: string } =>
   "pool" in action && action.pool === "long-lived";
 
-const routedOf = (app: App): RoutedApp => ({ names: app.names, route: app.config.route });
+const routedOf = ({ app, siteId }: Context): RoutedApp => ({
+  names: app.names,
+  route: app.config.route,
+  siteId,
+});
 
 async function execute(action: Action, context: Context) {
   const { app, github, previews } = context;
@@ -397,14 +420,14 @@ async function execute(action: Action, context: Context) {
         action.reason === "closed" ? "PR closed" : "superseded by a newer deploy",
       );
     case "create-resource":
-      return previews.createOrKeep(routedOf(app), action.pr);
+      return previews.createOrKeep(routedOf(context), action.pr);
     case "delete-resource":
       return previews.deleteResource(action.resourceId);
   }
 }
 
 async function executeSlug(action: SlugAction, context: Context) {
-  const { app, github, previews } = context;
+  const { github, previews } = context;
   switch (action.kind) {
     case "mark-queued":
       return github.setStatus(
@@ -435,7 +458,7 @@ async function executeSlug(action: SlugAction, context: Context) {
     case "mark-failed":
       return github.setStatus(action.deploymentId, "failure", action.description);
     case "create-resource":
-      return previews.createOrKeep(routedOf(app), action.slug);
+      return previews.createOrKeep(routedOf(context), action.slug);
     case "delete-resource":
       return previews.deleteResource(action.resourceId);
   }
@@ -464,12 +487,12 @@ async function teardown(project: DockerProject | SlugProject, context: Context):
   if (result.exitCode !== 0) throw new Error(`down ${docker.failure(result)}`);
 }
 
-const services = ({ app, github, previews }: Context): Services => ({
-  app,
-  github,
-  pangolin: { createOrKeep: (key) => previews.createOrKeep(routedOf(app), key) },
+const services = (context: Context): Services => ({
+  app: context.app,
+  github: context.github,
+  pangolin: { createOrKeep: (key) => context.previews.createOrKeep(routedOf(context), key) },
   docker,
-  readSecret: (name) => readAppSecret(app, name),
+  readSecret: (name) => readAppSecret(context.app, name),
   sleep: (ms) => Bun.sleep(ms),
 });
 

@@ -1,5 +1,5 @@
 import { type App, builtServices, imagesOf, previewResources, type ReadSecret } from "./app";
-import type { Command } from "./app-config";
+import { type Command, newtAddress } from "./app-config";
 import { keyOf, poolOf, type PreviewKey } from "./naming";
 import type { DockerProject, ImageDigests, ServiceState } from "./planner";
 import { run, type RunOptions, type RunResult } from "./run";
@@ -200,6 +200,8 @@ export function previewVariables(target: ComposeTarget): Record<string, string> 
     DOCKOLIN_HOST: target.app.names.previewHost(target.key),
     DOCKOLIN_SHA: target.sha,
     DOCKOLIN_DEPLOYED_AT: target.deployedAt.toISOString(),
+    // The app's Previews Newt, the one proxy in front of its Previews.
+    DOCKOLIN_PROXY: newtAddress(target.app.subnets.previews),
   };
 }
 

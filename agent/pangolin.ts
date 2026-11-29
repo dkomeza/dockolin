@@ -26,27 +26,29 @@ export class PangolinError extends Error {
 
 export type Pangolin = Awaited<ReturnType<typeof pangolin>>;
 
-/** What a Preview's resource needs of its app: its names, and the service and port it routes to. */
-export type RoutedApp = { names: Names; route: { service: string; port: number } };
+/**
+ * What a Preview's resource needs of its app: its names, the service and
+ * port it routes to, and its own Previews site's numeric ID, the only site
+ * its resources are made on (BAN-113).
+ */
+export type RoutedApp = { names: Names; route: { service: string; port: number }; siteId: number };
 
 /**
- * Connects to the org and resolves the Previews site's numeric ID (from its
- * niceId). Throws when it is missing, so the agent can stop with a clear
- * error on start. Each app's domain is looked up when it is first needed.
+ * The org's Pangolin adapter. Each app's Previews site is resolved from its
+ * niceId with {@link findSite}, and each app's domain when it is first needed.
+ * `fetchFn` is a fake in tests.
  */
-export async function pangolin(options: {
-  apiUrl: string;
-  apiKey: string;
-  orgId: string;
-  siteNiceId: string;
-}) {
+export function pangolin(
+  options: { apiUrl: string; apiKey: string; orgId: string },
+  fetchFn: (url: string, init: RequestInit) => Promise<Response> = fetch,
+) {
   // The Integration API's URL, with or without its /v1.
   const trimmed = options.apiUrl.replace(/\/+$/, "");
   const base = trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
   const org = `/org/${encodeURIComponent(options.orgId)}`;
 
   async function call(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await fetch(`${base}${path}`, {
+    const res = await fetchFn(`${base}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${options.apiKey}`,
@@ -69,18 +71,17 @@ export async function pangolin(options: {
     return wrapped.data;
   }
 
-  let siteId: number;
-  try {
-    const site = asObject(
-      await call("GET", `${org}/site/${encodeURIComponent(options.siteNiceId)}`),
-      "site",
-    );
-    siteId = asNumber(site.siteId, "site.siteId");
-  } catch (error) {
-    throw new Error(
-      `Can't find the Previews site "${options.siteNiceId}" in org "${options.orgId}": ${message(error)}`,
-      { cause: error },
-    );
+  /** The numeric ID of the org's site `niceId`. Throws, naming it, when the org has none such. */
+  async function findSite(niceId: string): Promise<number> {
+    try {
+      const site = asObject(await call("GET", `${org}/site/${encodeURIComponent(niceId)}`), "site");
+      return asNumber(site.siteId, "site.siteId");
+    } catch (error) {
+      throw new Error(
+        `Can't find the Previews site "${niceId}" in org "${options.orgId}": ${message(error)}`,
+        { cause: error },
+      );
+    }
   }
 
   const domainIds = new Map<string, string>();
@@ -135,7 +136,7 @@ export async function pangolin(options: {
   }
 
   return {
-    siteId,
+    siteId: findSite,
 
     domainId,
 
@@ -145,13 +146,14 @@ export async function pangolin(options: {
     /**
      * Creates the Preview's resource unless an owned one exists: HTTP to its
      * routed service's container, such as `<app>-pr-<N>-web-1:8080`, on the
-     * Previews site, with SSO off (the app's own sign-in is the only gate). A
+     * app's own Previews site, whose Newt alone is on the app's Previews
+     * network, with SSO off (the app's own sign-in is the only gate). A
      * half-made resource is deleted again, and so is an orphan an earlier,
      * cut-short create left holding the host. Only the key's own pool's
      * resources count as owned.
      */
     async createOrKeep(app: RoutedApp, key: PreviewKey): Promise<void> {
-      const { names, route } = app;
+      const { names, route, siteId } = app;
       const host = names.previewHost(key);
       const all = await resources();
       const owned =

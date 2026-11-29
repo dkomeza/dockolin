@@ -72,12 +72,12 @@ const hardening = (overrides: Record<string, unknown>) => {
 };
 
 /** What the hardening check says of a template joining the external network banki-edge_default. */
-const networked = (networks: string[]) => {
+const networked = (networks: string[], joins = "banki-previews") => {
   try {
     checkHardening(
       {
         services: { api: service() },
-        networks: { mine: { name: "banki-edge_default", external: true }, own: {} },
+        networks: { mine: { name: joins, external: true }, own: {} },
       },
       "t.yaml",
       networks,
@@ -220,10 +220,20 @@ describe("after rendering, the hardening", () => {
     expect(hardening({ cap_add: ["NET_ADMIN"] })).toContain("adds capabilities");
   });
 
-  test("refuses an external network the server's list of apps doesn't let the app join", () => {
-    expect(networked([])).toContain("the external network banki-edge_default isn't one");
-    expect(networked(["banki-previews"])).toContain("isn't one");
-    expect(networked(["banki-edge_default"])).toBe("accepted");
+  test("refuses any external network but the app's own of the template's kind", () => {
+    expect(networked(["banki-previews"])).toBe("accepted");
+    // Another app's, its own of the other kind, an installation's, the agent's.
+    for (const network of [
+      "pop-previews",
+      "banki-long-lived",
+      "banki-edge_default",
+      "banki-preview_default",
+    ]) {
+      expect(networked(["banki-previews"], network)).toContain(
+        `the external network ${network} isn't banki-previews, the only one this template may join`,
+      );
+    }
+    expect(networked([])).toContain("isn't one this template may join");
   });
 
   test("refuses any mount but the project's volumes and tmpfs", () => {

@@ -78,8 +78,11 @@ export async function loadAt(
     longLivedTemplate: undefined,
   };
 
+  // Each template may join one external network: its app's own of its kind.
+  const networkOf = (kind: TemplateKind) =>
+    kind === "preview" ? app.names.previewsNetwork : app.names.longLivedNetwork;
   const template = async (path: string, kind: TemplateKind, required: string[]) =>
-    checkTemplateSource(await read(path), path, kind, built, required, entry.networks);
+    checkTemplateSource(await read(path), path, kind, built, required, [networkOf(kind)]);
   if (config.previews !== undefined) {
     app.previewTemplate = await template(config.previews.template, "preview", [
       config.route.service,

@@ -10,6 +10,7 @@
 #   DOCKOLIN_KEY          the PR number, or the Slug
 #   DOCKOLIN_SHA          the commit it runs
 #   DOCKOLIN_DEPLOYED_AT  when this deploy started (ISO 8601)
+#   DOCKOLIN_PROXY        banki's Previews Newt's address on banki-previews
 #
 # Nothing here holds the Password: it reaches `banki setup` on stdin only.
 # AUTH_SECRET stays unset, so the API generates one in the fresh volume of
@@ -36,8 +37,9 @@ services:
     environment:
       # The api's ORIGIN: an https one, so Caddy sends HSTS.
       BANKI_ORIGIN: https://${DOCKOLIN_HOST:?}
-      # Newt on `banki-previews`, the only proxy in front of a Preview.
-      BANKI_TRUSTED_PROXIES: 172.31.255.2
+      # banki's Previews Newt on `banki-previews`, the only proxy in front
+      # of a Preview.
+      BANKI_TRUSTED_PROXIES: ${DOCKOLIN_PROXY:?}
     networks: [default, banki-previews]
     depends_on:
       api:
@@ -55,8 +57,9 @@ networks:
   # api <-> web only, with no way out: a Preview has no internet access.
   default:
     internal: true
-  # Shared by every Preview's `web` and Newt, defined in the agent's
-  # agent.compose.yaml. Previews can reach each other's `web` on it.
+  # banki's Previews network: every banki Preview's `web` and banki's
+  # Previews Newt, which the agent keeps up (BAN-113). banki's Previews can
+  # reach each other's `web` on it; no other app's container is on it.
   banki-previews:
     external: true
 

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isRecord } from "./agent/parse";
@@ -8,25 +8,15 @@ import { isRecord } from "./agent/parse";
 // itself reads it, and checks what it promises: hardening, networks, the
 // secrets as files, and no host port anywhere. Skipped without a docker CLI;
 // nothing is started. Each app's templates are its own, in its repo:
-// example.test.ts checks banki's.
+// example.test.ts checks banki's. Each app's networks and Newts are the
+// agent's to keep up: newts.test.ts checks them.
 
 const hasDocker = Bun.which("docker") !== null;
 
 // A runner's first `docker compose` can take seconds to start, past bun's 5s default.
 setDefaultTimeout(30_000);
 
-// A fake value, built at runtime so secret scanners don't flag it.
-const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
-
-const SECRET_FILES = [
-  "github-app-key",
-  "pangolin-api-key",
-  "apps",
-  "preview-email",
-  "preview-password",
-  "edge-email",
-  "edge-password",
-];
+const SECRET_FILES = ["github-app-key", "pangolin-api-key", "apps"];
 
 const secrets = mkdtempSync(join(tmpdir(), "banki-preview-secrets-"));
 for (const file of SECRET_FILES) {
@@ -34,12 +24,10 @@ for (const file of SECRET_FILES) {
 }
 writeFileSync(
   join(secrets, "agent.env"),
-  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\nPANGOLIN_SITE=previews\n",
+  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\n",
 );
-writeFileSync(
-  join(secrets, "newt.env"),
-  `PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=id\nNEWT_SECRET=${NEWT_SECRET}\n`,
-);
+mkdirSync(join(secrets, "app-secrets", "banki"), { recursive: true, mode: 0o700 });
+mkdirSync(join(secrets, "newts"), { mode: 0o700 });
 afterAll(() => rmSync(secrets, { recursive: true, force: true }));
 
 type Service = Record<string, unknown> & {
@@ -78,51 +66,19 @@ async function config(file: string, env: Record<string, string>): Promise<Render
   return rendered;
 }
 
-const HARDENING = {
-  read_only: true,
-  cap_drop: ["ALL"],
-  security_opt: ["no-new-privileges:true"],
-  restart: "unless-stopped",
-};
-
 const render = (env: Record<string, string> = {}) =>
   config("agent.compose.yaml", { DOCKOLIN_SECRETS: secrets, ...env });
 
 describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
-  test("defines banki-previews as internal, on 172.31.255.0/24", async () => {
-    const { networks } = await render();
+  test("runs the agent alone: no Newt and no app's network, which the agent keeps up per app", async () => {
+    const { services, networks } = await render();
 
-    expect(networks["banki-previews"]).toMatchObject({ name: "banki-previews", internal: true });
+    expect(Object.keys(services)).toEqual(["agent"]);
+    expect(Object.keys(networks)).toEqual(["default"]);
+    expect(networks.default).not.toHaveProperty("internal");
   });
 
-  test("hands out banki-previews addresses from the upper half only, so Newt's .2 is never taken", async () => {
-    const { networks } = await render();
-
-    expect(networks["banki-previews"]?.ipam).toEqual({
-      config: [{ subnet: "172.31.255.0/24", ip_range: "172.31.255.128/25" }],
-    });
-  });
-
-  test("puts a hardened, pinned Newt at 172.31.255.2, with no socket and only its settings in its env", async () => {
-    const { services } = await render();
-    const newt = services.newt;
-
-    expect(newt).toMatchObject({ ...HARDENING, tmpfs: ["/tmp"] });
-    expect(newt?.image).toMatch(/^fosrl\/newt:1\.18\.1@sha256:[0-9a-f]{64}$/);
-    expect(newt?.networks?.["banki-previews"]?.ipv4_address).toBe("172.31.255.2");
-    expect(Object.keys(newt?.networks ?? {}).toSorted()).toEqual(["banki-previews", "tunnel"]);
-    expect(newt?.volumes ?? []).toEqual([]);
-    expect(newt?.environment).toEqual({
-      CONFIG_FILE: "/tmp/newt.json",
-      DISABLE_SSH: "true",
-      DISABLE_CLIENTS: "true",
-      PANGOLIN_ENDPOINT: "https://pangolin.example.com",
-      NEWT_ID: "id",
-      NEWT_SECRET,
-    });
-  });
-
-  test("gives the agent the socket, its clone and its secrets as files, and keeps it off banki-previews", async () => {
+  test("gives the agent the socket, its clone, its secrets as files, and each app's secrets and Newts' settings read-only", async () => {
     const { services } = await render();
     const agent = services.agent;
 
@@ -130,16 +86,25 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(agent?.volumes).toEqual([
       expect.objectContaining({ source: "/var/run/docker.sock", target: "/var/run/docker.sock" }),
       expect.objectContaining({ type: "volume", source: "banki-preview-src", target: "/src" }),
+      expect.objectContaining({
+        type: "bind",
+        source: join(secrets, "app-secrets"),
+        target: "/run/secrets/app-secrets",
+        read_only: true,
+        bind: expect.objectContaining({ create_host_path: false }),
+      }),
+      expect.objectContaining({
+        type: "bind",
+        source: join(secrets, "newts"),
+        target: "/run/secrets/newts",
+        read_only: true,
+        bind: expect.objectContaining({ create_host_path: false }),
+      }),
     ]);
-    // The agent's own at /run/secrets, banki's in a directory of its own,
-    // which holds none of the agent's.
+    // The agent's own at /run/secrets; each app's in a directory of its own
+    // under app-secrets, which holds none of the agent's.
     expect(agent?.secrets).toEqual(
-      SECRET_FILES.map((name) => ({
-        source: name,
-        target: ["github-app-key", "pangolin-api-key", "apps"].includes(name)
-          ? `/run/secrets/${name}`
-          : `/run/secrets/apps/banki/${name}`,
-      })),
+      SECRET_FILES.map((name) => ({ source: name, target: `/run/secrets/${name}` })),
     );
     expect(Object.keys(agent?.networks ?? {})).toEqual(["default"]);
     // The secrets never reach its environment.
@@ -150,7 +115,6 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
       "HOME",
       "PANGOLIN_API_URL",
       "PANGOLIN_ORG_ID",
-      "PANGOLIN_SITE",
     ]);
   });
 
