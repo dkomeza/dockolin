@@ -110,6 +110,8 @@ describe("what the agent sets in an installation's template", () => {
       DOCKOLIN_HOST: "banki.dkomeza.com",
       DOCKOLIN_SHA: SHA,
       DOCKOLIN_DEPLOYED_AT: AT,
+      // banki's long-lived Newt, at .2 of its long-lived subnet.
+      DOCKOLIN_PROXY: "172.31.254.2",
       RELEASE: "true",
     });
     expect(longLivedVariables(target("edge"))).toMatchObject({

@@ -5,13 +5,20 @@ import { type AppEntry, AppConfigError, parseAppList } from "./app-config";
 // What the agent reads from the server: compose secrets under /run/secrets
 // (the GitHub App's private key, the Pangolin key, the list of apps), so none
 // of them is in its environment in `docker inspect`, and the GitHub App's ID
-// and the Pangolin IDs, which aren't secret, from its environment. All of it
+// and the Pangolin org, which aren't secret, from its environment. All of it
 // is written by `bootstrap`, outside the clone. Each app's own secrets (its
-// seed's Email and Password, say) are files in the secrets directory its
-// line in the list of apps names. Everything else about an app comes from
-// its deploy config, on its `main` (app-config.ts).
+// seed's Email and Password, say) are files in its own directory,
+// `app-secrets/<name>`, and its Newts' settings are `newts/<name>-….env`,
+// which no app's seed can read (BAN-113). Everything else about an app comes
+// from its deploy config, on its `main` (app-config.ts).
 
-const SECRETS_DIR = process.env.SECRETS_DIR ?? "/run/secrets";
+const SECRETS_DIR = (process.env.SECRETS_DIR ?? "/run/secrets").replace(/\/+$/, "");
+
+/** Each app's secrets directory is a directory of its own under this one. */
+export const APP_SECRETS_DIR = join(SECRETS_DIR, "app-secrets");
+
+/** The env files of every app's Newts: see newts.ts. Never under an app's secrets directory. */
+export const NEWTS_DIR = join(SECRETS_DIR, "newts");
 
 export class ConfigError extends Error {
   override name = "ConfigError";
@@ -46,7 +53,7 @@ export function readAppSecret(app: Pick<AppEntry, "name" | "secretsDir">, name: 
   if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
     throw new ConfigError(`${app.name}: ${JSON.stringify(name)} isn't a secret's file name`);
   }
-  // readApps already refuses a directory that holds the agent's own: this is a second lock.
+  // An app's directory is never the agent's own, nor above it: this is a second lock.
   if (holdsAgentSecrets(app.secretsDir) || AGENT_SECRETS.has(name)) {
     throw new ConfigError(`${app.name}: ${name} is one of the agent's own secrets, never an app's`);
   }
@@ -70,9 +77,8 @@ const holdsAgentSecrets = (dir: string) => {
 
 /**
  * The server's list of apps, read on start. A list that doesn't parse stops
- * the agent, and so does an app whose secrets directory holds the agent's
- * own secrets: its seed commands could hand the GitHub App's key to its
- * containers.
+ * the agent. Each app's secrets directory is its own, under
+ * {@link APP_SECRETS_DIR}, which holds none of the agent's own secrets.
  */
 export const readApps = (): AppEntry[] =>
   appsFrom(readFileIn(SECRETS_DIR, SECRETS.apps, "the list of apps"));
@@ -80,14 +86,7 @@ export const readApps = (): AppEntry[] =>
 /** The list of apps in `text`, checked as {@link readApps} does. */
 export function appsFrom(text: string): AppEntry[] {
   try {
-    const apps = parseAppList(text);
-    const unsafe = apps.find((app) => holdsAgentSecrets(app.secretsDir));
-    if (unsafe !== undefined) {
-      throw new ConfigError(
-        `${unsafe.name}'s secrets directory ${unsafe.secretsDir} holds the agent's own secrets: give it a directory of its own, such as ${SECRETS_DIR}/apps/${unsafe.name}. Fix the list of apps, or run bootstrap.`,
-      );
-    }
-    return apps;
+    return parseAppList(text, APP_SECRETS_DIR);
   } catch (error) {
     if (error instanceof AppConfigError)
       throw new ConfigError(`${error.message}. Fix it, or run bootstrap.`);
@@ -117,10 +116,10 @@ export function gitHubAppId(env: Record<string, string | undefined> = process.en
   return value;
 }
 
+/** The Pangolin org. Each app's Previews site is its line in the list of apps. */
 export function pangolinSettings() {
   return {
     apiUrl: requiredEnv("PANGOLIN_API_URL"),
     orgId: requiredEnv("PANGOLIN_ORG_ID"),
-    siteNiceId: requiredEnv("PANGOLIN_SITE"),
   };
 }

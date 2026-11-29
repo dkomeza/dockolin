@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   AppConfigError,
+  assignableRange,
   checkDeployConfig,
   DEFAULT_TEMPLATES,
   domainsOverlap,
+  newtAddress,
   parseAppList,
   parseDeployConfig,
 } from "./app-config";
@@ -54,43 +56,100 @@ const refusal = (value: unknown) => {
   return "accepted";
 };
 
-describe("the server's list of apps", () => {
-  test("is one app per line: its name, its repo and its secrets directory, with comments", () => {
-    expect(
-      parseAppList(`# name repo secrets networks
-banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived
+/** A line of the server's list of apps. */
+const appLine = (...fields: [string, string, string, string, string]) => fields.join(" ");
 
-pop   dkomeza/Pop   /run/secrets/apps/pop/   # no external network
+describe("the server's list of apps", () => {
+  const BANKI = "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24";
+  const POP = "pop dkomeza/Pop pop-previews 10.20.1.0/24 10.20.2.0/24";
+
+  test("is one app per line: its name, repo, Previews site and two subnets, with comments", () => {
+    expect(
+      parseAppList(`# name repo site previews long-lived
+${BANKI}
+
+pop   dkomeza/Pop   pop-previews   10.20.1.0/24   10.20.2.0/24   # a second app
 `),
     ).toEqual([
       {
         name: "banki",
         repo: "dkomeza/banki",
-        secretsDir: "/run/secrets/apps/banki",
-        networks: ["banki-previews", "banki-long-lived"],
+        previewsSite: "banki-previews",
+        subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
+        secretsDir: "/run/secrets/app-secrets/banki",
       },
-      { name: "pop", repo: "dkomeza/Pop", secretsDir: "/run/secrets/apps/pop", networks: [] },
+      {
+        name: "pop",
+        repo: "dkomeza/Pop",
+        previewsSite: "pop-previews",
+        subnets: { previews: "10.20.1.0/24", longLived: "10.20.2.0/24" },
+        secretsDir: "/run/secrets/app-secrets/pop",
+      },
     ]);
+  });
+
+  test("gives each app a secrets directory of its own, named after it, so no two share one", () => {
+    expect(
+      parseAppList(`${BANKI}\n${POP}`, "/s/app-secrets/").map((app) => app.secretsDir),
+    ).toEqual(["/s/app-secrets/banki", "/s/app-secrets/pop"]);
+  });
+
+  test("says how to fix a line from before each app had its own secrets and networks", () => {
+    expect(() =>
+      parseAppList("banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived"),
+    ).toThrow("aren't listed any more, since each app has its own");
   });
 
   for (const [line, why] of [
     ["banki dkomeza/banki", "expected"],
-    ["Banki dkomeza/banki /s", "isn't lowercase"],
-    ["my-app dkomeza/banki /s", "isn't lowercase letters and digits"],
-    ["my.app dkomeza/banki /s", "isn't lowercase letters and digits"],
-    ["banki banki /s", "isn't an owner/name repo"],
-    ["banki dkomeza/banki secrets", "isn't absolute"],
-    ["banki dkomeza/banki /s a,,b", "isn't a network's name"],
-    ["banki dkomeza/banki /s a b", "expected"],
+    ["Banki dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase"],
+    ["my-app dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase letters and digits"],
+    ["my.app dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase letters and digits"],
+    ["banki banki s 10.0.1.0/24 10.0.2.0/24", "isn't an owner/name repo"],
+    ["banki dkomeza/banki -s 10.0.1.0/24 10.0.2.0/24", "isn't a Pangolin site's niceId"],
+    ["banki dkomeza/banki s 10.0.1.0/16 10.0.2.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 10.0.1.5/24 10.0.2.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 10.0.1.0/24 10.0.256.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 10.0.01.0/24 10.0.2.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 8.8.8.0/24 10.0.2.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 172.32.0.0/24 10.0.2.0/24", "isn't a private /24"],
+    ["banki dkomeza/banki s 10.0.1.0/24 10.0.1.0/24", "two networks can't share"],
+    ["banki dkomeza/banki s 10.0.1.0/24 10.0.2.0/24 extra", "expected"],
   ]) {
     test(`refuses ${JSON.stringify(line)}`, () => {
       expect(() => parseAppList(line ?? "")).toThrow(why);
     });
   }
 
-  test("refuses a name or a repo listed twice", () => {
-    expect(() => parseAppList("a o/a /s\na o/b /s")).toThrow("is taken");
-    expect(() => parseAppList("a o/a /s\nb O/A /s")).toThrow("listed twice");
+  test("takes a /24 from any private range", () => {
+    for (const subnet of ["10.0.0.0/24", "172.16.4.0/24", "172.31.255.0/24", "192.168.7.0/24"]) {
+      expect(parseAppList(`a o/a s ${subnet} 10.9.9.0/24`)[0]?.subnets.previews).toBe(subnet);
+    }
+  });
+
+  test("refuses a name, repo, Previews site or subnet listed twice", () => {
+    const first = appLine("a", "o/a", "a-site", "10.0.1.0/24", "10.0.2.0/24");
+    expect(() =>
+      parseAppList(`${first}\n${appLine("a", "o/b", "b-site", "10.0.3.0/24", "10.0.4.0/24")}`),
+    ).toThrow("is taken");
+    expect(() =>
+      parseAppList(`${first}\n${appLine("b", "O/A", "b-site", "10.0.3.0/24", "10.0.4.0/24")}`),
+    ).toThrow("listed twice");
+    expect(() =>
+      parseAppList(`${first}\n${appLine("b", "o/b", "a-site", "10.0.3.0/24", "10.0.4.0/24")}`),
+    ).toThrow("the Pangolin site a-site is a's");
+    expect(() =>
+      parseAppList(`${first}\n${appLine("b", "o/b", "b-site", "10.0.3.0/24", "10.0.1.0/24")}`),
+    ).toThrow("the subnet 10.0.1.0/24 is a's");
+    expect(() =>
+      parseAppList(`${first}\n${appLine("b", "o/b", "b-site", "10.0.2.0/24", "10.0.3.0/24")}`),
+    ).toThrow("the subnet 10.0.2.0/24 is a's");
+  });
+
+  test("puts each app's Newt at .2 of its subnet, outside the upper half Docker hands out", () => {
+    expect(newtAddress("172.31.255.0/24")).toBe("172.31.255.2");
+    expect(assignableRange("172.31.255.0/24")).toBe("172.31.255.128/25");
+    expect(newtAddress("10.0.0.0/24")).toBe("10.0.0.2");
   });
 });
 
@@ -286,6 +345,11 @@ describe("the deploy config", () => {
     for (const name of ["pr-5", "slug-blue", "Edge", "edge_1", "e"]) {
       expect(refusal(longLived({ name }))).toContain(".name");
     }
+  });
+
+  test("refuses newts, whose project <app>-newts is the app's Newts'", () => {
+    expect(refusal(longLived({ name: "newts" }))).toContain("the project of the app's Newts");
+    expect(refusal(longLived({ name: "newts-2" }))).toBe("accepted");
   });
 
   test("refuses a Reset with nothing to seed after it", () => {

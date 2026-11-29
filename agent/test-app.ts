@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { App } from "./app";
-import { DEPLOY_CONFIG_PATH, parseDeployConfig } from "./app-config";
+import { type AppEntry, DEPLOY_CONFIG_PATH, parseDeployConfig } from "./app-config";
 import { names } from "./naming";
 import { checkTemplateSource } from "./template";
 
@@ -18,8 +18,17 @@ export const exampleFile = (path: string) => readFileSync(join(EXAMPLE_REPO, pat
 
 export const EXAMPLE_COMMIT = "c".repeat(40);
 
-/** The external networks banki's line in the server's list of apps lets its templates join. */
-const NETWORKS = ["banki-previews", "banki-long-lived"];
+/**
+ * banki's line in the server's list of apps: the subnets its own agent's
+ * networks had, so its Newts keep their addresses.
+ */
+export const BANKI_ENTRY: AppEntry = {
+  name: "banki",
+  repo: "dkomeza/banki",
+  previewsSite: "banki-previews",
+  subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
+  secretsDir: "/run/secrets/app-secrets/banki",
+};
 
 /** banki's App, from the worked example, with `overrides` on top. */
 export function exampleApp(overrides: Partial<App> = {}): App {
@@ -28,10 +37,7 @@ export function exampleApp(overrides: Partial<App> = {}): App {
   const previews = config.previews;
   const longLived = config.longLived;
   return {
-    name: "banki",
-    repo: "dkomeza/banki",
-    secretsDir: "/run/secrets/apps/banki",
-    networks: NETWORKS,
+    ...BANKI_ENTRY,
     commit: EXAMPLE_COMMIT,
     config,
     names: names({
@@ -48,7 +54,7 @@ export function exampleApp(overrides: Partial<App> = {}): App {
             "preview",
             built,
             ["web", "api"],
-            NETWORKS,
+            ["banki-previews"],
           ),
     longLivedTemplate:
       longLived === undefined
@@ -59,7 +65,7 @@ export function exampleApp(overrides: Partial<App> = {}): App {
             "long-lived",
             built,
             ["web", "api"],
-            NETWORKS,
+            ["banki-long-lived"],
           ),
     ...overrides,
   };

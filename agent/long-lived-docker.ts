@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { type App, builtServices, imagesOf } from "./app";
-import type { SnapshotStrategy } from "./app-config";
+import { newtAddress, type SnapshotStrategy } from "./app-config";
 import {
   compose,
   digestsOf,
@@ -175,6 +175,8 @@ export function longLivedVariables(target: LongLivedTarget): Record<string, stri
     DOCKOLIN_HOST: environment.host,
     DOCKOLIN_SHA: target.sha,
     DOCKOLIN_DEPLOYED_AT: target.deployedAt.toISOString(),
+    // The app's long-lived Newt, the one proxy in front of its installations.
+    DOCKOLIN_PROXY: newtAddress(target.app.subnets.longLived),
   };
 }
 

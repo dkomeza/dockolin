@@ -11,6 +11,7 @@
 #   DOCKOLIN_HOST         edge.banki.dkomeza.com, or banki.dkomeza.com
 #   DOCKOLIN_SHA          the commit it runs
 #   DOCKOLIN_DEPLOYED_AT  when this deploy started (ISO 8601)
+#   DOCKOLIN_PROXY        banki's long-lived Newt's address on banki-long-lived
 #   RELEASE               from deploy.yaml: `true` for Production only
 #
 # No AUTH_SECRET and no ENCRYPTION_KEY: the api generates both in the data
@@ -41,8 +42,8 @@ services:
     environment:
       # The api's ORIGIN: an https one, so Caddy sends HSTS.
       BANKI_ORIGIN: https://${DOCKOLIN_HOST:?}
-      # The Long-lived Newt on `banki-long-lived`, the only proxy in front.
-      BANKI_TRUSTED_PROXIES: 172.31.254.2
+      # banki's long-lived Newt on `banki-long-lived`, the only proxy in front.
+      BANKI_TRUSTED_PROXIES: ${DOCKOLIN_PROXY:?}
     networks: [default, banki-long-lived]
     depends_on:
       api:
@@ -60,8 +61,8 @@ networks:
   # api <-> web, and out to the internet: Edge and Production run only code
   # that was merged.
   default: {}
-  # Edge's and Production's `web` and the Long-lived Newt. Never
-  # banki-previews.
+  # Edge's and Production's `web` and banki's long-lived Newt, which the
+  # agent keeps up (BAN-113). Never banki-previews, and no other app's.
   banki-long-lived:
     external: true
 

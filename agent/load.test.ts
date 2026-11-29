@@ -1,19 +1,14 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { DEPLOY_CONFIG_PATH } from "./app-config";
 import { appLoader, type AppSource, type CheckRender, loadAt } from "./load";
-import { exampleFile } from "./test-app";
+import { BANKI_ENTRY, exampleFile } from "./test-app";
 
 // The agent reads each app's config and templates from its main, at one
 // commit, and keeps the result until main moves. A refused config stops
 // only that app, and says why once per commit; a failed read is tried again
 // next loop.
 
-const ENTRY = {
-  name: "banki",
-  repo: "dkomeza/banki",
-  secretsDir: "/run/secrets/apps/banki",
-  networks: ["banki-previews", "banki-long-lived"],
-};
+const ENTRY = BANKI_ENTRY;
 const COMMIT_A = "a".repeat(40);
 const COMMIT_B = "b".repeat(40);
 const noRender: CheckRender = () => Promise.resolve();
@@ -115,6 +110,21 @@ describe("loading an app", () => {
     ]);
     expect(app.commit).toBe(COMMIT_A);
     expect(app.names.projectName(5)).toBe("banki-pr-5");
+  });
+
+  test("lets each template join only the app's own network of its kind", async () => {
+    const app = await loadAt(ENTRY, COMMIT_A, source().repo, noRender);
+    const pop = await loadAt(
+      { ...ENTRY, name: "pop", repo: "dkomeza/pop" },
+      COMMIT_A,
+      source().repo,
+      noRender,
+    );
+
+    expect(app.previewTemplate?.networks).toEqual(["banki-previews"]);
+    expect(app.longLivedTemplate?.networks).toEqual(["banki-long-lived"]);
+    expect(pop.previewTemplate?.networks).toEqual(["pop-previews"]);
+    expect(pop.longLivedTemplate?.networks).toEqual(["pop-long-lived"]);
   });
 
   test("reserves its long-lived hosts' names, so no Slug takes edge.<domain>", async () => {

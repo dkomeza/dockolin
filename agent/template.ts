@@ -32,9 +32,10 @@ export type Template = {
   /** Every service it defines, the built ones and any others, such as a database. */
   services: string[];
   /**
-   * The external networks it may join, from the app's line in the server's
-   * list of apps: an app's repo can't put its containers on another app's
-   * network, or the agent's.
+   * The external networks it may join: its app's own network of its kind,
+   * `<app>-previews` or `<app>-long-lived` (BAN-113). An app's repo can't put
+   * its containers on another app's network, on its other kind's, or on the
+   * agent's.
    */
   networks: string[];
 };
@@ -198,7 +199,7 @@ export function checkHardening(rendered: Rendered, path: string, networks: strin
     const name = typeof network.name === "string" ? network.name : key;
     if (!networks.includes(name)) {
       throw new AppConfigError(
-        `${path}: networks.${key} is refused: the external network ${name} isn't one the server's list of apps lets this app join${networks.length === 0 ? "" : ` (${networks.join(", ")})`}`,
+        `${path}: networks.${key} is refused: the external network ${name} isn't ${networks.length === 0 ? "one this template may join" : `${networks.join(" or ")}, the only one this template may join`}: never another app's network, nor the agent's`,
       );
     }
   }

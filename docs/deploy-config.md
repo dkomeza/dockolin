@@ -39,38 +39,86 @@ the agent logs that too, and tries again on the next loop.
 
 Which apps the agent deploys is the server's decision, not any app repo's. The
 list is the file `apps` in the agent's secrets directory. `bootstrap` writes it
-on its first run with banki's entry. To add an app, edit the file and restart
-the agent (`docker compose -f agent.compose.yaml up -d --force-recreate`).
+on its first run with banki's entry. To add an app, add its line, run
+`bootstrap` again for the app's Newts, and restart the agent
+(`docker compose -f agent.compose.yaml up -d --force-recreate`).
 
 ```text
-# <name> <owner/repo> <secrets directory in the agent's container> [<network>,...]
-banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived
+# <name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>
+banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24
 ```
 
 - **name**: lowercase letters and digits, starting with a letter. Every name
   of the app's objects starts with it: `banki-pr-5`, `banki-edge-data`,
-  `banki.preview.sha`. It has no hyphen, so one app's `<name>-` prefix is never
-  the start of another's. It sits in the server's list and not in the app's
-  config, so one app's repo can't name itself after another and take over its
-  containers.
+  `banki-previews`, `banki.preview.sha`. It has no hyphen, so one app's
+  `<name>-` prefix is never the start of another's. It sits in the server's
+  list and not in the app's config, so one app's repo can't name itself after
+  another and take over its containers.
 - **owner/repo**: the app's GitHub repo. The GitHub App must be installed on it.
-- **secrets directory**: where the app's own secret files are, inside the
-  agent's container. Seed commands read their secrets from there (see
-  [Seed commands](#seed-commands)). It must never hold the agent's own
-  secrets, so `/run/secrets` itself, or any directory above it, stops the
-  agent on start. If it did, a seed command could hand the GitHub App's key to
-  the app's containers. banki's files are compose secrets that
-  `agent.compose.yaml` mounts under `/run/secrets/apps/banki`. Until bootstrap
-  does it for every app (BAN-113), another app's directory is mounted the same
-  way, by hand.
-- **networks** (optional): the external networks the app's templates may
-  join, separated by commas, such as the network of the app's Previews' Newt.
-  A template that joins any other external network is refused, so one app's
-  repo can't put its containers on another app's network, or on the agent's.
+- **previews site**: the niceId of the app's Previews site in Pangolin. The
+  agent makes the app's Previews' resources on this site, and on no other.
+  Each app has its own: two apps can't share one.
+- **previews subnet** and **long-lived subnet**: a private `/24` for each of
+  the app's two networks, such as `172.31.255.0/24`. No two apps' subnets may
+  be the same, and each must be free on the server. banki's are the ones its
+  own agent's networks had.
+
+The agent stops on start, with the line and what is wrong, if any line is
+refused. A line from before each app had its own networks
+(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too:
+rewrite it in the format above.
 
 The agent also refuses an app whose domain is the same as an earlier app's, or
 is under it or above it. Two such apps would each own the other's Pangolin
 resources.
+
+## Each app's own networks, Newts and secrets
+
+Two apps on one server never reach each other's containers. As banki's
+Previews and long-lived installations were already kept apart, each app has
+its own of everything (BAN-113):
+
+| What                   | Its name                                                 | What it is                                                                                                                         |
+| ---------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Its Previews network   | `<app>-previews`                                         | Internal, on its previews subnet. Each Preview's routed container joins it, and the app's Previews Newt is on it at `.2`.          |
+| Its long-lived network | `<app>-long-lived`                                       | Internal, on its long-lived subnet. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`. |
+| Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin.  |
+| Its secrets directory  | `app-secrets/<app>`                                      | The files its seed commands read: see [Seed commands](#seed-commands).                                                             |
+| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by `bootstrap`. Never in the app's secrets directory.        |
+
+The agent keeps each app's `<app>-newts` project up itself, on every loop,
+before it looks at the app: it is rendered from the app's line in the list,
+never from the app's repo. If it can't be brought up, an env file missing
+say, the agent logs why once and that app's deploys wait. A Newt is recreated
+when its settings change, so a new secret from `bootstrap` takes effect on the
+next loop.
+
+Docker hands out addresses on each network from its upper half only
+(`.128/25`), so no container that starts before its Newt after a reboot can
+take the Newt's `.2` and become the proxy every routed container trusts. A
+template gets that address as `DOCKOLIN_PROXY` (see [Templates](#templates)).
+
+What keeps the apps apart:
+
+- A Preview template may join one external network, `<app>-previews`, and a
+  long-lived template only `<app>-long-lived`. Any other is refused: another
+  app's network, the app's own of the other kind, or the agent's.
+- Both networks are internal, and a Preview's own network is too, so a Preview
+  has no way out, to another app or anywhere else.
+- Pangolin routes to a container by name, through the Newt of the site the
+  resource is on. The agent makes an app's Previews' resources only on the
+  app's own Previews site, whose Newt is only on the app's Previews network.
+- The agent joins none of them: it runs `docker compose exec` instead.
+- An app's seed commands read only its own directory, `app-secrets/<app>`,
+  which holds none of the agent's secrets and no Newt's.
+
+`agent/isolation.test.ts` starts two apps' networks, Newts, Previews and
+installations, the way the agent does, and checks that a Preview of either
+can't reach any container of the other's, by address or by name. On a daemon
+that keeps containers off internal networks they aren't on, as Docker on
+Linux does, it also checks that an installation, which reaches the internet,
+can't reach the other app's Previews. OrbStack doesn't, so there that check is
+skipped.
 
 ## The config
 
@@ -127,7 +175,7 @@ Each environment:
 
 | Field        | Required | What it says                                                                                                                                                |
 | ------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`       | yes      | The GitHub Deployments environment, and the installation's name: project `<app>-<name>`, volume `<app>-<name>-data`.                                        |
+| `name`       | yes      | The GitHub Deployments environment, and the installation's name: project `<app>-<name>`, volume `<app>-<name>-data`. Not `newts`, nor `pr-…` or `slug-…`.   |
 | `host`       | yes      | The app's domain, or one name under it, such as `edge.<domain>`.                                                                                            |
 | `resettable` | no       | Whether a Deployment with `reset: true` in its payload clears the data and seeds it again. Needs a `seed`.                                                  |
 | `seed`       | no       | Commands run on its first boot, and after a Reset clears its data.                                                                                          |
@@ -168,6 +216,7 @@ environment never reaches it:
 | `DOCKOLIN_HOST`               | `pr-<N>.<domain>`, `<slug>.<domain>` | the environment's `host` |
 | `DOCKOLIN_SHA`                | the commit it runs                   | the commit it runs       |
 | `DOCKOLIN_DEPLOYED_AT`        | when this deploy started (ISO 8601)  | the same                 |
+| `DOCKOLIN_PROXY`              | its Previews Newt's address          | its long-lived Newt's    |
 | `DOCKOLIN_POOL`               | `pr` or `slug`                       |                          |
 | `DOCKOLIN_KEY`                | the PR number, or the Slug           |                          |
 | `DOCKOLIN_ENVIRONMENT`        |                                      | the environment's `name` |
@@ -202,8 +251,9 @@ as banki's containers:
 - `cap_drop: [ALL]`, and no `cap_add`;
 - no mount but the project's own volumes and tmpfs. Even a relative path
   renders as a bind mount of the agent's files, so it is refused;
-- no external network but those its line in the server's list of apps names,
-  such as banki's `banki-previews`.
+- no external network but its app's own of its kind: `<app>-previews` for a
+  Preview template, `<app>-long-lived` for a long-lived one. See
+  [Each app's own networks, Newts and secrets](#each-apps-own-networks-newts-and-secrets).
 
 ## Seed commands
 
@@ -218,8 +268,10 @@ seed:
     stdin: { secret: preview-password }
 ```
 
-`{ secret: <file> }` is replaced by that file of the app's secrets directory
-when the command runs. A secret in `stdin` goes nowhere else. Put real secrets
+`{ secret: <file> }` is replaced by that file of the app's secrets directory,
+`app-secrets/<app>` in the agent's, when the command runs. It can name only a
+file of the app's own directory: never another app's, the agent's own secrets,
+or a Newt's settings. A secret in `stdin` goes nowhere else. Put real secrets
 there, never in `command`, which shows in `docker inspect` and `ps`. A failed
 command fails the deploy with `<name> exited <code>`. Without a name, a command
 is `seed 1`, `seed 2` and so on.
@@ -335,7 +387,8 @@ docker run --rm -v <app>-<environment>-data:/data alpine rm /data/snapshots/rest
 
 ## Not yet
 
-- Each app's own Previews and long-lived networks, Newts, Pangolin sites and
-  secrets directory: BAN-113. Until then every app's Previews share one
-  Pangolin site, and its templates join the networks that `agent.compose.yaml`
-  defines.
+- Moving banki onto the shared agent: BAN-115. banki's own agent made
+  `banki-previews` and `banki-long-lived` itself, with its own Newts on them,
+  and Compose won't take over a network another project made. So the move has
+  to hand those networks over to `banki-newts`, along with the Previews and
+  installations on them.
