@@ -21,8 +21,11 @@ banki's [deploy config](deploy-config.md).
 | The daily schedule, or a dispatch     | Deletes all but the ten newest `main` builds (see [The sweep](#the-sweep)).                |
 | A fork's or Dependabot's pull request | Nothing. Its code would otherwise run on the home server, and its token can't push anyway. |
 
-It only builds. The agent creates the Deployments, and waits for
-`pr-<N>-<sha>` before it deploys a pull request's Preview. It never handles
+It only builds, and creates no Deployments. The agent creates a PR Preview's
+Deployment itself, and waits for `pr-<N>-<sha>` before it deploys it. A Slug
+Preview's and a long-lived installation's Deployments come from the app's own
+workflows (see [the deploy config](deploy-config.md#previews)): for an
+installation, a job after this one reads the images from its `digests` output. It never handles
 `pull_request_target`, so a fork's code never runs with the app's token.
 
 A re-run of a commit whose images are already pushed builds nothing. A rebuild

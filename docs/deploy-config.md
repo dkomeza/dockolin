@@ -144,7 +144,7 @@ must be in the template it runs in.
 | `template` | no       | The Preview template's path in the repo. Default `.dockolin/preview.compose.yaml`.          |
 | `seed`     | no       | Commands run on every fresh Preview, before it starts: see [Seed commands](#seed-commands). |
 | `pr`       | one of   | PR Previews: `environment`, `cap`, `idleDays`, `resources`.                                 |
-| `slug`     | the two  | Slug Previews (ADR-0011): `environment`, `cap`, `reserved`, `resources`.                    |
+| `slug`     | the two  | Slug Previews ([ADR-0011](decisions.md)): `environment`, `cap`, `reserved`, `resources`.    |
 
 - `environment`: the GitHub Deployments environment, such as `preview` or
   `slug-preview`. The agent creates a PR Preview's Deployments itself. An app's
@@ -288,7 +288,7 @@ that was deployed, so a stale container can't pass for a new one.
 
 Before each deploy of an installation that already has data, the agent stops
 its services and takes a Snapshot. If the migration or the health check fails,
-it restores the Snapshot and the previous images (ADR-0017). The last five
+it restores the Snapshot and the previous images ([ADR-0017](decisions.md)). The last five
 Snapshots are kept, whatever the strategy, in `snapshots/` in the data volume.
 
 | Strategy   | Fields                                                                                                                                                                                        | What it does                                                                                                                                                                                                                        |

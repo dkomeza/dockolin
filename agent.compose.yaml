@@ -9,7 +9,7 @@
 #
 # Its settings and secrets come from `./bootstrap`, which writes them to
 # $DOCKOLIN_SECRETS (default ~/.config/banki-preview), outside the clone.
-# See docs/infra/previews.md. No service publishes a host port.
+# See docs/adding-an-app.md. No service publishes a host port.
 #
 # Each app's networks and Newts aren't here: the agent keeps them up itself,
 # as the project `<app>-newts`, for every app in the list (BAN-113).

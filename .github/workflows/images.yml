@@ -15,7 +15,7 @@ name: Images
 #   runner, and joins them into one manifest tagged sha-<sha>.
 # - The schedule and a dispatch sweep all but the ten newest main builds.
 #
-# It only builds: the agent creates the Deployments. No `${{ }}` ever goes
+# It only builds, and creates no Deployments. No `${{ }}` ever goes
 # into a script: everything reaches one through an environment variable.
 
 on:

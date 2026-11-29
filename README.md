@@ -2,21 +2,79 @@
 
 # dockolin
 
-The pull agent that deploys apps' Previews and long-lived environments onto the
-home server. It was moved out of [dkomeza/banki](https://github.com/dkomeza/banki),
-where it lived in `deploy/preview/`, with its git history, so that one agent can
-deploy more than one app.
+The pull agent that deploys apps' Previews and long-lived installations onto
+the home server. GitHub-hosted CI builds each app's images and pushes them to
+GHCR. The agent, on the server, polls GitHub, runs the images from the app's
+hardened Compose templates, routes them through Pangolin, and reports back
+through GitHub Deployments. GitHub never reaches the server, and the server
+never builds an app's code.
 
-It deploys nothing yet: banki still runs its own copy until the cut-over.
+It was moved out of [dkomeza/banki](https://github.com/dkomeza/banki), where it
+lived in `deploy/preview/`, with its git history. It deploys nothing yet: banki
+still runs its own copy until the cut-over (BAN-115).
 
-It deploys the apps in the server's list of apps, each by the deploy config on
-that app's `main`: see [docs/deploy-config.md](docs/deploy-config.md), with
-banki's config as the worked example. It calls GitHub as a GitHub App: see
-[docs/github-app.md](docs/github-app.md) for registering it and giving its key
-to the server, and for how it updates itself from this repo's `main`. Every
-app's images are built by one reusable workflow here: see
-[docs/images-workflow.md](docs/images-workflow.md) for calling it. The rest of
-its docs come later (BAN-114).
+## Why a repo of its own
+
+- **The Docker socket stays out of app repos that others can write to.** The
+  agent runs as root against the host's Docker, and it updates itself from its
+  repo's `main`, so whoever can merge to that `main` decides what runs as root
+  on the server. Here, only dkomeza can. An app repo, such as Pop, where four
+  developers and a supervisor have Write, holds only its deploy config. The
+  agent reads that from the app's `main`, never from a pull request's branch,
+  and refuses anything in it that would reach outside the app's own containers.
+- **One copy of the deploy code.** The planners, the deploys and health checks,
+  the Snapshots and rollbacks, the Pangolin and GitHub code and the self-update
+  exist once, for every app. A fix reaches every app at once, and no app
+  carries a copy that drifts.
+- **A GitHub App instead of a PAT.** The agent gets a token for each repo from
+  a private GitHub App. The token covers that one repo, carries only the App's
+  few permissions, and expires after an hour. The App's key lives only on the
+  server. See [docs/github-app.md](docs/github-app.md).
+
+## What an app repo fills in
+
+| In the app's repo                   | What it is                                                                                          | See                                                                                                           |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `.dockolin/deploy.yaml`             | The deploy config: the app's domain, services, route, health check, Preview pools and installations | [The config](docs/deploy-config.md#the-config)                                                                |
+| `.dockolin/preview.compose.yaml`    | The Preview template: one Preview, as plain Compose, hardened                                       | [Templates](docs/deploy-config.md#templates), [their rules](docs/deploy-config.md#the-rules-a-template-keeps) |
+| `.dockolin/long-lived.compose.yaml` | The long-lived template: one installation, such as Edge or Production, with its data volume         | [Templates](docs/deploy-config.md#templates)                                                                  |
+| A workflow that calls `images.yml`  | Builds the app's images on GitHub's runners, pushes them to GHCR and cleans them up                 | [docs/images-workflow.md](docs/images-workflow.md)                                                            |
+| Workflows for its other Deployments | A Slug Preview's and a long-lived installation's Deployments. The agent makes PR Previews' itself   | [`previews`](docs/deploy-config.md#previews), [`longLived`](docs/deploy-config.md#longlived)                  |
+
+Within the deploy config:
+
+- **The health check** runs a command inside one of the app's services after
+  each deploy, and can check that the app reports the deployed commit:
+  [The health check](docs/deploy-config.md#the-health-check).
+- **Seed commands** set up a fresh Preview, or an installation's first boot,
+  with secrets from the server on stdin only:
+  [Seed commands](docs/deploy-config.md#seed-commands).
+- **The snapshot strategy**, `sqlite` or `postgres`, saves an installation's
+  data before each deploy, and restores it if the deploy fails:
+  [Snapshots](docs/deploy-config.md#snapshots).
+
+banki's config is the worked example, in [docs/examples/banki](docs/examples/banki).
+
+## On the server
+
+Which apps the agent deploys is the server's decision, not any app repo's. To
+add one, install the GitHub App on its repo, make its Pangolin sites and Newts,
+write its secrets, and add it to the list of apps: see
+[docs/adding-an-app.md](docs/adding-an-app.md).
+
+## Docs
+
+- [docs/adding-an-app.md](docs/adding-an-app.md): setting up the server, and
+  adding an app to it.
+- [docs/deploy-config.md](docs/deploy-config.md): the deploy config, the
+  templates and their rules, seeds, the health check, Snapshots, and how apps
+  are kept apart.
+- [docs/images-workflow.md](docs/images-workflow.md): the shared images
+  workflow, its inputs, and pinning a Release.
+- [docs/github-app.md](docs/github-app.md): the GitHub App, its key, and how
+  the agent updates itself.
+- [docs/decisions.md](docs/decisions.md): the ADRs behind the agent, which
+  stay in banki, and what changed since.
 
 ## Releases
 
