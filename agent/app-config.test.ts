@@ -41,6 +41,9 @@ const longLived = (
   },
 });
 
+const postgres = (snapshot: Record<string, unknown> = {}) =>
+  longLived({}, { strategy: "postgres", service: "db", database: "app", ...snapshot });
+
 const refusal = (value: unknown) => {
   try {
     checkDeployConfig(value);
@@ -309,11 +312,34 @@ describe("the deploy config", () => {
   });
 
   test("takes only the snapshot strategies the agent has", () => {
-    expect(refusal(longLived({}, { strategy: "postgres" }))).toContain(
-      "isn't a strategy the agent has",
+    expect(refusal(longLived({}, { strategy: "mysql" }))).toContain(
+      "isn't a strategy the agent has: sqlite, postgres",
     );
     expect(refusal(longLived({}, { database: "../app.db" }))).toContain("database");
     expect(refusal(longLived({}, { user: "root" }))).toContain("uid:gid");
+    expect(refusal(longLived({}, { service: "db" }))).toContain("unknown key service");
+  });
+
+  test("takes postgres, with its service and database, connecting as postgres by default", () => {
+    expect(checkDeployConfig(postgres()).longLived?.snapshot).toEqual({
+      strategy: "postgres",
+      service: "db",
+      database: "app",
+      role: "postgres",
+      user: "999:999",
+    });
+    expect(
+      checkDeployConfig(postgres({ role: "app", user: "70:70" })).longLived?.snapshot,
+    ).toMatchObject({ role: "app", user: "70:70" });
+  });
+
+  test("refuses a postgres strategy whose database is a built service, or whose names need quoting", () => {
+    expect(refusal(postgres({ service: "web" }))).toContain("web is a built service");
+    expect(refusal(postgres({ service: undefined }))).toContain("service: expected a service name");
+    expect(refusal(postgres({ database: "app.db" }))).toContain("a Postgres database name");
+    expect(refusal(postgres({ database: "App" }))).toContain("a Postgres database name");
+    expect(refusal(postgres({ role: "app; drop" }))).toContain("a Postgres role name");
+    expect(refusal(postgres({ path: "/var/lib" }))).toContain("unknown key path");
   });
 
   test("that isn't YAML is refused", () => {

@@ -14,15 +14,20 @@ import type * as longLivedDocker from "./long-lived-docker";
 import type { LongLivedTarget } from "./long-lived-docker";
 import type { LongLivedAction } from "./long-lived-planner";
 import { shortSha } from "./naming";
+import { RESTORE_UNFINISHED_EXIT } from "./snapshot";
 
 // One deploy of a long-lived installation (ADR-0017), such as an app's Edge
 // or Production, start to finish. Unlike a Preview's, it keeps the
 // installation's data: its services are stopped, a Snapshot taken, and the
 // new images migrate the data on their start. A failure restores the
 // Snapshot and the previous images, or, when even that fails, leaves every
-// service stopped. A Reset of a resettable one clears the data after its
-// Snapshot, and seeds it again, as a first boot does. It
-// blocks the loop like a Preview's, with a timeout on each step, and its
+// service stopped. The Snapshot is the strategy's the deploy config picks
+// (BAN-112): with `postgres`, the database keeps running while the rest of
+// the app is stopped, as its Snapshot is taken from it. A restore that
+// didn't finish blocks every deploy after it, leaving the installation
+// stopped. A Reset of a resettable one clears the data after its Snapshot,
+// and seeds it again, as a first boot does. It blocks the loop like a
+// Preview's, with a timeout on each step, and its
 // Deployment's description is one of a few fixed, short reasons, the detail
 // going to the agent's log.
 
@@ -62,6 +67,17 @@ type Progress = {
   snapshot: boolean;
   /** It resets the installation: asked to, or finishing a Reset a restart cut short. */
   reset: boolean;
+  /** An earlier restore didn't finish, so the data may be half put back: nothing may start on it. */
+  restoreUnfinished: boolean;
+};
+
+/** Why a deploy found the installation's data blocked by a restore that didn't finish. */
+const RESTORE_UNFINISHED = "an earlier restore didn't finish";
+
+/** The services a deploy keeps running while the rest is stopped: a `postgres` strategy's database. */
+const keepRunning = (app: App): string[] => {
+  const snapshot = app.config.longLived?.snapshot;
+  return snapshot?.strategy === "postgres" ? [snapshot.service] : [];
 };
 
 export async function deployLongLived(
@@ -94,6 +110,7 @@ export async function deployLongLived(
     ownsVolume: action.volume === "own",
     snapshot: false,
     reset: action.reset,
+    restoreUnfinished: false,
   };
   let reason: string | undefined;
   try {
@@ -113,7 +130,7 @@ export async function deployLongLived(
     const done = progress.reset ? "reset to" : "deployed";
     console.log(`${name}: ${done} ${shortSha(sha)} at ${url}`);
     await services.github.setStatus(deploymentId, "success", `${done} ${shortSha(sha)}`, url);
-    await tidy(action, services, progress);
+    await tidy(action, prepared, services, progress);
     return;
   }
 
@@ -125,13 +142,19 @@ export async function deployLongLived(
     await services.github.setStatus(deploymentId, "failure", reason);
     return;
   }
-  const rolledBackTo = await rollBack(action, target, prepared, services, progress);
+  if (progress.restoreUnfinished) {
+    // The Maintainer's to look at: every Snapshot stays, and nothing starts.
+    await stopAll(prepared, services);
+    await services.github.setStatus(deploymentId, "failure", `${reason}, stopped`);
+    return;
+  }
+  const rolledBack = await rollBack(action, target, prepared, services, progress);
   await services.github.setStatus(
     deploymentId,
     "failure",
-    rolledBackTo === undefined
-      ? `${reason}, rollback failed, stopped`
-      : `${reason}, rolled back to ${shortSha(rolledBackTo)}`,
+    rolledBack.sha === undefined
+      ? `${reason}, ${rolledBack.restoreFailed ? "restore" : "rollback"} failed, stopped`
+      : `${reason}, rolled back to ${shortSha(rolledBack.sha)}`,
   );
 }
 
@@ -205,20 +228,28 @@ async function upgradeSteps(
 ) {
   const run = services.docker;
   check(await run.pull(prepared), "pull", "couldn't pull the images");
-  check(await run.stop(prepared), "stop", "couldn't stop the running version");
-  const taken = await run.snapshot(target, ["take", action.deploymentId]);
+  check(
+    await run.stop(prepared, keepRunning(services.app)),
+    "stop",
+    "couldn't stop the running version",
+  );
+  const taken = await run.snapshot(target, prepared, ["take", action.deploymentId]);
+  if (taken.exitCode === RESTORE_UNFINISHED_EXIT && !taken.timedOut) {
+    progress.restoreUnfinished = true;
+    throw new DeployFailure(RESTORE_UNFINISHED);
+  }
   check(taken, "snapshot", "couldn't take the Snapshot");
   progress.snapshot = true;
   // A Reset a restart cut short, under this Deployment or an older one.
   if (/^resetting /m.test(taken.stdout)) progress.reset = true;
   if (progress.reset) {
     check(
-      await run.snapshot(target, ["clear", action.deploymentId]),
+      await run.snapshot(target, prepared, ["clear", action.deploymentId]),
       "clear",
       "couldn't clear the database",
     );
     await seed(target, prepared, services);
-    check(await run.snapshot(target, ["seeded"]), "seeded", "couldn't end the Reset");
+    check(await run.snapshot(target, prepared, ["seeded"]), "seeded", "couldn't end the Reset");
   }
   await start(prepared, target.sha, services);
 }
@@ -248,7 +279,9 @@ async function start(prepared: Prepared, sha: string, services: LongLivedService
 /**
  * Puts the data and the previous images back: the commit it rolled back to,
  * or undefined when that failed, leaving every service stopped so nothing
- * writes to the data until the Maintainer steps in. The Snapshot stays.
+ * writes to the data until the Maintainer steps in, and whether it was the
+ * restore that failed. The Snapshot stays. A `postgres` restore runs in the
+ * previous version's database, which the previous images start against.
  */
 async function rollBack(
   action: LongLivedDeployAction,
@@ -256,30 +289,51 @@ async function rollBack(
   prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
-): Promise<string | undefined> {
+): Promise<{ sha: string | undefined; restoreFailed: boolean }> {
   const name = prepared.project;
   const run = services.docker;
   const previous = action.rollbackTo;
+  let restoreFailed = false;
   try {
-    check(await run.stop(prepared), "stop");
+    check(await run.stop(prepared, keepRunning(services.app)), "stop");
+    const back =
+      previous === undefined
+        ? undefined
+        : await run.prepare({ ...target, sha: previous.sha, digests: previous.digests });
     // Without a Snapshot, the new images never started on the data.
     if (progress.snapshot) {
-      check(await run.snapshot(target, ["restore", action.deploymentId]), "restore");
+      const restored = await run
+        .snapshot(target, back ?? prepared, ["restore", action.deploymentId])
+        .catch((error: unknown) => {
+          restoreFailed = true;
+          throw error;
+        });
+      restoreFailed = restored.exitCode !== 0;
+      check(restored, "restore");
     }
-    if (previous === undefined) throw new DeployFailure("no success Deployment to roll back to");
-    const back = await run.prepare({ ...target, sha: previous.sha, digests: previous.digests });
+    if (previous === undefined || back === undefined) {
+      throw new DeployFailure("no success Deployment to roll back to");
+    }
     await start(back, previous.sha, services);
     console.log(`${name}: rolled back to ${shortSha(previous.sha)}`);
-    return previous.sha;
+    return { sha: previous.sha, restoreFailed };
   } catch (error) {
-    console.error(`${name}: rollback failed, stopping it: ${errorText(error)}`);
-    const stopped = await run.stop(prepared).catch((stopError: unknown) => {
-      console.error(`${name}: couldn't stop it: ${errorText(stopError)}`);
-    });
-    if (stopped !== undefined && stopped.exitCode !== 0) {
-      console.error(`${name}: couldn't stop it: exited ${stopped.exitCode}`);
-    }
-    return undefined;
+    console.error(
+      `${name}: ${restoreFailed ? "restore" : "rollback"} failed, stopping it: ${errorText(error)}`,
+    );
+    await stopAll(prepared, services);
+    return { sha: undefined, restoreFailed };
+  }
+}
+
+/** Stops every service, the database included. Failures are logged. */
+async function stopAll(prepared: Prepared, services: LongLivedServices) {
+  const name = prepared.project;
+  const stopped = await services.docker.stop(prepared).catch((stopError: unknown) => {
+    console.error(`${name}: couldn't stop it: ${errorText(stopError)}`);
+  });
+  if (stopped !== undefined && stopped.exitCode !== 0) {
+    console.error(`${name}: couldn't stop it: exited ${stopped.exitCode}`);
   }
 }
 
@@ -311,6 +365,7 @@ async function removeFirstBoot(
  */
 async function tidy(
   action: LongLivedDeployAction,
+  prepared: Prepared,
   services: LongLivedServices,
   progress: Progress,
 ) {
@@ -318,7 +373,7 @@ async function tidy(
   const name = services.app.names.longLivedProject(action.environment);
   if (progress.snapshot) {
     const pruned = await services.docker
-      .snapshot(installation, ["prune"])
+      .snapshot(installation, prepared, ["prune"])
       .catch((error: unknown) => {
         console.error(`${name}: snapshot prune: ${errorText(error)}`);
       });

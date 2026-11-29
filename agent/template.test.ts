@@ -4,6 +4,7 @@ import {
   checkHardening,
   checkTemplateSource,
   inject,
+  postgresServiceMount,
   render,
   type Template,
   writeRendered,
@@ -376,6 +377,36 @@ describe.skipIf(!hasDocker)("rendering a template", () => {
 });
 
 const rendered = (digest: string) => ({ services: { api: { image: `x@${digest}` } } });
+
+/** A rendered long-lived template with a Postgres service `db`. */
+const withDb = (db: Record<string, unknown>) => ({ services: { api: {}, db } });
+
+describe("a postgres strategy's service, as rendered", () => {
+  const HEALTHY = { healthcheck: { test: ["CMD", "pg_isready"] } };
+  const MOUNTED = {
+    volumes: [
+      { type: "tmpfs", target: "/var/run/postgresql" },
+      { type: "volume", source: "data", target: "/var/lib/postgresql/" },
+    ],
+  };
+
+  test("gives where it mounts the data volume", () => {
+    expect(postgresServiceMount(withDb({ ...HEALTHY, ...MOUNTED }), "db")).toBe(
+      "/var/lib/postgresql",
+    );
+  });
+
+  test("is refused without the data volume, or without a healthcheck", () => {
+    expect(() => postgresServiceMount(withDb(HEALTHY), "db")).toThrow(
+      "doesn't mount the volume data",
+    );
+    expect(() => postgresServiceMount(withDb(MOUNTED), "db")).toThrow("needs a healthcheck");
+    expect(() =>
+      postgresServiceMount(withDb({ ...MOUNTED, healthcheck: { disable: true } }), "db"),
+    ).toThrow("needs a healthcheck");
+    expect(() => postgresServiceMount(withDb(MOUNTED), "postgres")).toThrow("no service postgres");
+  });
+});
 
 describe("a rendered file", () => {
   test("is the project's and its content's, so a deploy's previous project never overwrites the new one's", () => {

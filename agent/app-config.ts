@@ -143,13 +143,31 @@ export type PreviewsConfig = {
 };
 
 /** How a long-lived installation's data is saved before each deploy and put back on a failure. */
-export type SnapshotStrategy = {
-  strategy: "sqlite";
-  /** The database file, at the data volume's root. */
-  database: string;
-  /** The `uid:gid` that owns the data volume's files. */
-  user: string;
-};
+export type SnapshotStrategy =
+  | {
+      strategy: "sqlite";
+      /** The database file, at the data volume's root. */
+      database: string;
+      /** The `uid:gid` that owns the data volume's files. */
+      user: string;
+    }
+  | {
+      strategy: "postgres";
+      /** The template's Postgres service, which mounts the data volume. It isn't a built service. */
+      service: string;
+      /** The app's database, which a Snapshot dumps and a restore or a Reset recreates. */
+      database: string;
+      /** The role the agent connects as, over the service's local socket: the database's owner. */
+      role: string;
+      /** The `uid:gid` the Postgres service runs as, which owns the data volume's files. */
+      user: string;
+    };
+
+/** The strategies the agent has, by the name a deploy config picks one by. */
+export const SNAPSHOT_STRATEGIES = ["sqlite", "postgres"] as const;
+
+/** Each strategy's default `user`: the app images' usual uid, and the official Postgres image's. */
+const DEFAULT_SNAPSHOT_USER = { sqlite: "1000:1000", postgres: "999:999" } as const;
 
 export type LongLivedEnvironment = {
   /** The GitHub Deployments environment, and the installation's name: `<app>-<name>`. */
@@ -201,6 +219,8 @@ const RESERVED_VARIABLE =
   /^(?:DOCKOLIN_|COMPOSE_|DOCKER_|BUILDKIT_|BUILDX_|XDG_)|^(?:PATH|HOME|TMPDIR|USER|SHELL|PWD)$/;
 const DATABASE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const USER = /^[0-9]+:[0-9]+$/;
+/** A Postgres database or role name that needs no quoting: lowercase, from a letter or `_`. */
+const PG_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
 /** Docker's smallest memory limit. */
 const MIN_MEMORY_MB = 6;
 
@@ -420,17 +440,7 @@ function checkLongLived(value: unknown, domain: string, services: string[]): Lon
     "resources",
     "environments",
   ]);
-  const snapshot = Fields.of(fields.value.snapshot, "longLived.snapshot", [
-    "strategy",
-    "database",
-    "user",
-  ]);
-  const strategy = snapshot.string("strategy");
-  if (strategy !== "sqlite") {
-    throw new AppConfigError(
-      `longLived.snapshot.strategy: ${JSON.stringify(strategy)} isn't a strategy the agent has: sqlite`,
-    );
-  }
+  const snapshot = checkSnapshot(fields.value.snapshot, services);
   const environments = fields
     .list("environments")
     .map((environment, index) =>
@@ -446,15 +456,49 @@ function checkLongLived(value: unknown, domain: string, services: string[]): Lon
   }
   return {
     template: templatePath(fields, DEFAULT_TEMPLATES.longLived),
-    snapshot: {
-      strategy,
-      database: snapshot.string("database", DATABASE, "a file name, such as app.db"),
-      user: snapshot.has("user")
-        ? snapshot.string("user", USER, "a uid:gid, such as 1000:1000")
-        : "1000:1000",
-    },
+    snapshot,
     resources: resources(fields, services),
     environments,
+  };
+}
+
+function checkSnapshot(value: unknown, services: string[]): SnapshotStrategy {
+  const at = "longLived.snapshot";
+  if (!isRecord(value)) throw new AppConfigError(`${at}: expected a mapping`);
+  const strategy = value.strategy;
+  if (strategy !== "sqlite" && strategy !== "postgres") {
+    throw new AppConfigError(
+      `${at}.strategy: ${JSON.stringify(strategy)} isn't a strategy the agent has: ${SNAPSHOT_STRATEGIES.join(", ")}`,
+    );
+  }
+  const user = (fields: Fields) =>
+    fields.has("user")
+      ? fields.string("user", USER, "a uid:gid, such as 1000:1000")
+      : DEFAULT_SNAPSHOT_USER[strategy];
+  if (strategy === "sqlite") {
+    const fields = Fields.of(value, at, ["strategy", "database", "user"]);
+    return {
+      strategy,
+      database: fields.string("database", DATABASE, "a file name, such as app.db"),
+      user: user(fields),
+    };
+  }
+  const fields = Fields.of(value, at, ["strategy", "service", "database", "role", "user"]);
+  const service = fields.string("service", SERVICE, "a service name");
+  // A restore must work whatever the new images do, so it never runs in one.
+  if (services.includes(service)) {
+    throw new AppConfigError(
+      `${at}.service: ${service} is a built service: the database runs an image of its own, such as postgres:17`,
+    );
+  }
+  return {
+    strategy,
+    service,
+    database: fields.string("database", PG_NAME, "a Postgres database name, such as app"),
+    role: fields.has("role")
+      ? fields.string("role", PG_NAME, "a Postgres role name, such as app")
+      : "postgres",
+    user: user(fields),
   };
 }
 

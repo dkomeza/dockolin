@@ -279,6 +279,45 @@ function labelsOf(labels: unknown): Record<string, string> {
   );
 }
 
+/**
+ * Where a `postgres` Snapshot strategy's service mounts the data volume, in
+ * the long-lived template as Compose renders it: the dumps go in
+ * `snapshots/` there, beside the database's own directory. It must mount
+ * `data`, and have a healthcheck, so `up --wait` waits until it takes
+ * connections. Refused otherwise.
+ */
+export function postgresServiceMount(
+  rendered: unknown,
+  service: string,
+  path = "the template",
+): string {
+  const services = isRecord(rendered) && isRecord(rendered.services) ? rendered.services : {};
+  const found = services[service];
+  if (!isRecord(found)) {
+    throw new AppConfigError(`${path}: no service ${service}, which the Snapshot strategy names`);
+  }
+  const healthcheck = isRecord(found.healthcheck) ? found.healthcheck : undefined;
+  if (
+    healthcheck === undefined ||
+    healthcheck.disable === true ||
+    listOf(healthcheck.test).length === 0
+  ) {
+    throw new AppConfigError(
+      `${path}: services.${service} needs a healthcheck, such as pg_isready, so the agent knows when its database takes connections`,
+    );
+  }
+  const mount = listOf(found.volumes).find(
+    (volume) => isRecord(volume) && volume.type === "volume" && volume.source === DATA_VOLUME,
+  );
+  const target = isRecord(mount) ? mount.target : undefined;
+  if (typeof target !== "string" || !target.startsWith("/")) {
+    throw new AppConfigError(
+      `${path}: services.${service} doesn't mount the volume ${DATA_VOLUME}, where its database and its Snapshots live`,
+    );
+  }
+  return target.replace(/\/+$/, "");
+}
+
 /** Every service has a memory and a CPU limit, from its template or the deploy config. */
 export function checkLimits(rendered: Rendered, path: string): void {
   for (const [name, service] of Object.entries(rendered.services)) {
