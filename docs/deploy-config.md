@@ -119,7 +119,7 @@ must be in the template it runs in.
 | Field          | Required | What it says                                                                                    |
 | -------------- | -------- | ----------------------------------------------------------------------------------------------- |
 | `template`     | no       | The long-lived template's path in the repo. Default `.dockolin/long-lived.compose.yaml`.        |
-| `snapshot`     | yes      | `{ strategy: sqlite, database, user? }`: see [Snapshots](#snapshots).                           |
+| `snapshot`     | yes      | `sqlite` or `postgres`, with their fields: see [Snapshots](#snapshots).                         |
 | `resources`    | no       | Each built service's limits, as for a Preview pool. The same for every installation.            |
 | `environments` | yes      | The installations, in deploy order. When two have a deploy waiting, the first one's goes first. |
 
@@ -237,15 +237,101 @@ that was deployed, so a stale container can't pass for a new one.
 Before each deploy of an installation that already has data, the agent stops
 its services and takes a Snapshot. If the migration or the health check fails,
 it restores the Snapshot and the previous images (ADR-0017). The last five
-Snapshots are kept.
+Snapshots are kept, whatever the strategy, in `snapshots/` in the data volume.
 
-| Strategy | Fields                                                                                                   | What it does                                                                                                            |
-| -------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `sqlite` | `database`: the file at the data volume's root; `user`: the `uid:gid` that owns it (default `1000:1000`) | `VACUUM INTO` a file under `snapshots/` in the volume; a restore copies it back. Uploads and other files stay in place. |
+| Strategy   | Fields                                                                                                                                                                                        | What it does                                                                                                                                                                                                                        |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sqlite`   | `database`: the file at the data volume's root; `user`: the `uid:gid` that owns it (default `1000:1000`)                                                                                      | `VACUUM INTO` `snapshots/<deployment>.db`; a restore copies it back. Uploads and other files stay in place.                                                                                                                         |
+| `postgres` | `service`: the template's Postgres service; `database`: the app's database; `role`: the role that owns it (default `postgres`); `user`: the `uid:gid` the service runs as (default `999:999`) | `pg_dump` in custom format to `snapshots/<deployment>.dump`; a restore drops the database, closing its connections, and recreates it from the dump with `pg_restore --create`. The service keeps running while the rest is stopped. |
 
-The Snapshot runs in a one-off container of the agent's own image, with only
-the installation's volume mounted, no network and a read-only root, as `user`.
-More strategies come with BAN-112.
+The Snapshot's files and marks are kept by a one-off container of the agent's
+own image, with only the installation's volume mounted, no network and a
+read-only root, as `user`. So a restore works whatever the app's new images
+do, the ones that just failed included.
+
+### Postgres
+
+The database's own work runs in the template's Postgres service, with
+`docker compose exec`, over its local socket. So `pg_dump` and `pg_restore`
+are always the database's own version, and the agent never joins the
+installation's network. A Snapshot is taken from the database the running
+version left, as it is, never recreated from the new template; a restore
+runs in the database of the version it rolls back to. The service:
+
+- runs its own image, such as `postgres:17` (13 or later), never a built one;
+- mounts the volume `data`, with its database in a directory of it, so the
+  dumps sit beside it: with Postgres 18's image, mount `data` at
+  `/var/lib/postgresql`; before 18, mount it at `/var/lib/postgresql/data` and
+  set `PGDATA: /var/lib/postgresql/data/pgdata`;
+- runs as `user`, which owns the volume's files: the official image's
+  `postgres` is `999:999` (`70:70` in its Alpine variant). Its entrypoint
+  can't switch users with every capability dropped, so set the service's own
+  `user` to the same;
+- lets `role` connect over the local socket without a password, as the
+  official image does;
+- has a healthcheck, such as `pg_isready`, so the agent knows when it takes
+  connections. A template whose Postgres service has no healthcheck, or
+  doesn't mount `data`, is refused.
+
+A Reset drops the database and creates it empty, owned by `role`, before the
+seed runs. A Postgres major upgrade isn't something a deploy does: the new
+major can't start on the old one's data.
+
+```yaml
+longLived:
+  snapshot:
+    strategy: postgres
+    service: db
+    database: app
+    role: app
+```
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    user: "999:999"
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: only-on-the-installation-network
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, --username, app, --dbname, app]
+      interval: 2s
+      retries: 30
+    read_only: true
+    tmpfs: [/var/run/postgresql, /tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Only built services get their limits from the deploy config.
+    mem_limit: 256m
+    cpus: 0.5
+```
+
+### When a restore fails
+
+A failed rollback leaves every service stopped, the database included, so
+nothing writes to the data until the Maintainer steps in. Its Deployment says
+which part failed: `…, restore failed, stopped` when the Snapshot couldn't be
+put back, and `…, rollback failed, stopped` when it was, but the previous
+images didn't start on it.
+
+A restore marks itself in the volume, as `snapshots/restoring`, until it
+finishes. While that mark is there, the data may be half put back, so every
+deploy after it stops at its Snapshot: nothing starts, no Snapshot is pruned,
+and its Deployment fails with `an earlier restore didn't finish, stopped`. A
+restore also ends any Reset under way, so removing the mark never resumes a
+Reset on the data you put back. The
+agent never tries the restore again by itself. Once you have checked the data,
+or restored a Snapshot by hand, remove the mark, and the next Deployment goes
+ahead:
+
+```sh
+docker run --rm -v <app>-<environment>-data:/data alpine rm /data/snapshots/restoring
+```
 
 ## Not yet
 
@@ -253,5 +339,3 @@ More strategies come with BAN-112.
   secrets directory: BAN-113. Until then every app's Previews share one
   Pangolin site, and its templates join the networks that `agent.compose.yaml`
   defines.
-- A `postgres` snapshot strategy: BAN-112.
-- The agent updating itself from this repo's `main` instead of banki's: BAN-111.

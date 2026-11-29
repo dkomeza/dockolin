@@ -3,8 +3,12 @@ import {
   longLivedFrom as longLivedOf,
   longLivedInjection,
   longLivedVariables,
+  postgresSnapshot,
+  type PostgresStrategy,
+  type ScriptCommand,
   snapshotInvocation,
 } from "./long-lived-docker";
+import type { RunResult } from "./run";
 import { exampleApp } from "./test-app";
 
 const APP = exampleApp();
@@ -187,5 +191,140 @@ describe("snapshotInvocation", () => {
 
     expect(argv).toEqual([...snapshotInvocation(edge, ["prune"]).slice(0, -1), "clear", "41"]);
     expect(snapshotInvocation(edge, ["seeded"]).at(-1)).toBe("seeded");
+  });
+});
+
+describe("snapshotInvocation with the postgres strategy", () => {
+  test("runs the same one-off container, as the Postgres service's user, keeping only files and marks", () => {
+    const longLived = APP.config.longLived;
+    if (longLived === undefined) throw new Error("banki's example has no longLived");
+    const app = exampleApp({
+      config: {
+        ...APP.config,
+        longLived: {
+          ...longLived,
+          snapshot: {
+            strategy: "postgres",
+            service: "db",
+            database: "banki",
+            role: "banki",
+            user: "999:999",
+          },
+        },
+      },
+    });
+
+    const argv = snapshotInvocation({ app, environment: "edge" }, ["commit", 41]);
+
+    expect(argv).toEqual(
+      snapshotInvocation(edge, ["take", 41])
+        .slice(0, -5)
+        .map((arg) => (arg === "1000:1000" ? "999:999" : arg))
+        .concat(["agent/snapshot.ts", "--postgres", "commit", "41"]),
+    );
+  });
+});
+
+const ok = (stdout = ""): RunResult => ({ exitCode: 0, stdout, stderr: "", timedOut: false });
+const failed: RunResult = { exitCode: 1, stdout: "", stderr: "boom", timedOut: false };
+
+/** Steps that log every command; the script says `take`'s `took`, and `fail` fails. */
+function postgresSteps(took = "dump snapshots/9.dump.partial", fail?: string) {
+  const log: string[] = [];
+  const result = (line: string) => {
+    log.push(line);
+    return Promise.resolve(fail !== undefined && line.includes(fail) ? failed : ok(took));
+  };
+  return {
+    log,
+    steps: {
+      script: (command: ScriptCommand) => result(`script ${command.join(" ")}`),
+      compose: (args: string[]) => result(`compose ${args.join(" ")}`),
+    },
+  };
+}
+
+describe("postgresSnapshot", () => {
+  const STRATEGY: PostgresStrategy = {
+    strategy: "postgres",
+    service: "db",
+    database: "banki",
+    role: "banki",
+    user: "999:999",
+  };
+  const MOUNT = "/var/lib/postgresql";
+
+  const START = "compose start --wait --wait-timeout 60 db";
+  const UP = "compose up --detach --wait --wait-timeout 60 --no-deps db";
+  const AS = "--username banki --no-password";
+
+  test("a take dumps the running database as it is, in custom format, into the partial file, then commits it", async () => {
+    const { log, steps: run } = postgresSteps();
+
+    expect((await postgresSnapshot(STRATEGY, MOUNT, ["take", 9], run)).exitCode).toBe(0);
+
+    expect(log).toEqual([
+      "script take 9",
+      START,
+      `compose exec -T db pg_dump ${AS} --format custom --file ${MOUNT}/snapshots/9.dump.partial --dbname banki`,
+      "script commit 9",
+    ]);
+  });
+
+  test("a take that is kept, the Reset's copy, or refused dumps nothing, and says what the script said", async () => {
+    for (const took of ["kept snapshots/9.dump", "resetting snapshots/9.dump"]) {
+      const { log, steps: run } = postgresSteps(took);
+
+      expect((await postgresSnapshot(STRATEGY, MOUNT, ["take", 9], run)).stdout).toBe(took);
+      expect(log).toEqual(["script take 9"]);
+    }
+    const { log, steps: run } = postgresSteps(undefined, "take");
+    expect((await postgresSnapshot(STRATEGY, MOUNT, ["take", 9], run)).exitCode).toBe(1);
+    expect(log).toEqual(["script take 9"]);
+  });
+
+  test("a restore marks itself, drops the database with its connections, restores the dump, and ends", async () => {
+    const { log, steps: run } = postgresSteps();
+
+    expect((await postgresSnapshot(STRATEGY, MOUNT, ["restore", 9], run)).exitCode).toBe(0);
+
+    expect(log).toEqual([
+      "script restore 9",
+      UP,
+      `compose exec -T db dropdb ${AS} --if-exists --force banki`,
+      `compose exec -T db pg_restore ${AS} --create --exit-on-error --dbname postgres ${MOUNT}/snapshots/9.dump`,
+      "script restored",
+    ]);
+  });
+
+  test("a failed pg_restore ends there, leaving the restore mark", async () => {
+    const { log, steps: run } = postgresSteps(undefined, "pg_restore");
+
+    expect((await postgresSnapshot(STRATEGY, MOUNT, ["restore", 9], run)).exitCode).toBe(1);
+
+    expect(log.at(-1)).toContain("pg_restore");
+    expect(log).not.toContain("script restored");
+  });
+
+  test("a clear marks the Reset, then drops the database and creates it empty", async () => {
+    const { log, steps: run } = postgresSteps();
+
+    await postgresSnapshot(STRATEGY, MOUNT, ["clear", 9], run);
+
+    expect(log).toEqual([
+      "script clear 9",
+      START,
+      `compose exec -T db dropdb ${AS} --if-exists --force banki`,
+      `compose exec -T db createdb ${AS} banki`,
+    ]);
+  });
+
+  test("prune and the Reset's end are the script's alone", async () => {
+    const { log, steps: run } = postgresSteps();
+
+    await postgresSnapshot(STRATEGY, MOUNT, ["prune"], run);
+    await postgresSnapshot(STRATEGY, MOUNT, ["seeded"], run);
+
+    expect(log).toEqual(["script prune", "script seeded"]);
   });
 });

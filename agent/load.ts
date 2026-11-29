@@ -12,6 +12,7 @@ import { names, shortSha } from "./naming";
 import {
   checkTemplateSource,
   type Injection,
+  postgresServiceMount,
   render,
   type Template,
   type TemplateKind,
@@ -87,8 +88,10 @@ export async function loadAt(
     ]);
   }
   if (config.longLived !== undefined) {
+    const { snapshot } = config.longLived;
     app.longLivedTemplate = await template(config.longLived.template, "long-lived", [
       config.health.service,
+      ...(snapshot.strategy === "postgres" ? [snapshot.service] : []),
       ...config.longLived.environments.flatMap((environment) =>
         environment.seed.map((command) => command.service),
       ),
@@ -113,12 +116,16 @@ export async function loadAt(
   for (const { name: environment } of config.longLived?.environments ?? []) {
     const target = { app, environment, sha: SAMPLE_SHA, deployedAt: SAMPLE_DATE, digests };
     if (app.longLivedTemplate !== undefined) {
-      await checkRender(
+      const rendered = await checkRender(
         app.longLivedTemplate,
         app.names.longLivedProject(environment),
         longLivedVariables(target),
         longLivedInjection(target),
       );
+      const snapshot = config.longLived?.snapshot;
+      if (snapshot?.strategy === "postgres") {
+        postgresServiceMount(rendered, snapshot.service, app.longLivedTemplate.path);
+      }
     }
   }
   return app;

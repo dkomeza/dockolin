@@ -1,13 +1,36 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import type { App } from "./app";
 import { ConfigError } from "./config";
 import { HEALTH_ATTEMPTS } from "./deploy";
 import type { Prepared } from "./docker";
 import { deployLongLived, type LongLivedDeployAction } from "./long-lived-deploy";
 import type { Installation, LongLivedTarget, SnapshotCommand } from "./long-lived-docker";
 import type { RunResult } from "./run";
+import { RESTORE_UNFINISHED_EXIT } from "./snapshot";
 import { exampleApp } from "./test-app";
 
 const APP = exampleApp();
+
+/** banki as if it kept its data in a Postgres service `db`, with the `postgres` strategy. */
+function postgresApp(): App {
+  const longLived = APP.config.longLived;
+  if (longLived === undefined) throw new Error("banki's example has no longLived");
+  return exampleApp({
+    config: {
+      ...APP.config,
+      longLived: {
+        ...longLived,
+        snapshot: {
+          strategy: "postgres",
+          service: "db",
+          database: "banki",
+          role: "banki",
+          user: "999:999",
+        },
+      },
+    },
+  });
+}
 
 // A deploy of banki's Edge or Production against fakes of Docker and GitHub that record
 // every call in one log, in order, so a test reads exactly what the agent did
@@ -56,8 +79,10 @@ const short = (target: LongLivedTarget) => `${target.environment} ${target.sha.s
  * repeats); every call lands in `log`. A health check reports the commit it
  * was asked about, unless a test says otherwise.
  */
-function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
+function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
   const log: string[] = [];
+  // Each Snapshot command, with the commit of the rendered file it ran in.
+  const snapshotsIn: string[] = [];
   const setups: { email: string; password: string }[] = [];
   const invocations: { args: string[]; stdin?: string }[] = [];
   const queues = new Map<Step, RunResult[]>();
@@ -78,7 +103,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
   };
   let secretError: Error | undefined;
   const services = {
-    app: APP,
+    app,
     github: {
       setStatus: (id: number, state: string, description: string, url?: string) => {
         log.push(`status ${id} ${state} ${description}${url === undefined ? "" : ` ${url}`}`);
@@ -120,12 +145,17 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
           { service: "api", state: "running", health: "unhealthy" },
           { service: "web", state: "created", health: "" },
         ]),
-      stop: (file: Prepared) => result("stop", targetOf(file).environment),
+      stop: (file: Prepared, keepRunning: string[] = []) =>
+        result(
+          "stop",
+          `${targetOf(file).environment}${keepRunning.length === 0 ? "" : ` but ${keepRunning.join(", ")}`}`,
+        ),
       createVolume: (installation: Installation, deploymentId: number) =>
         result("volume create", `${installation.environment} ${deploymentId}`),
       removeVolume: (installation: Installation) => result("volume rm", installation.environment),
-      snapshot: (installation: Installation, command: SnapshotCommand) => {
+      snapshot: (installation: Installation, file: Prepared, command: SnapshotCommand) => {
         const [name, id] = command;
+        snapshotsIn.push(`${name} ${short(targetOf(file))}`);
         return result(
           `snapshot ${name}`,
           `${installation.environment}${id === undefined ? "" : ` ${id}`}`,
@@ -141,6 +171,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}) {
   };
   return {
     log,
+    snapshotsIn,
     setups,
     invocations,
     services,
@@ -304,7 +335,7 @@ describe("a failed deploy", () => {
     expect(log.at(-1)).toBe("status 9 failure couldn't take the Snapshot, rolled back to bbbbbbb");
   });
 
-  test("a failed restore stops both services and says so", async () => {
+  test("a failed restore stops both services, and says it was the restore", async () => {
     const { log, services } = fakes({ up: [exited(1)], "snapshot restore": [exited(1)] });
 
     await deployLongLived(deployAction(), services);
@@ -314,7 +345,7 @@ describe("a failed deploy", () => {
       "docker stop edge",
       "docker snapshot restore edge 9",
       "docker stop edge",
-      "status 9 failure api not healthy after 60 s, rollback failed, stopped",
+      "status 9 failure api not healthy after 60 s, restore failed, stopped",
     ]);
   });
 
@@ -356,6 +387,139 @@ describe("a failed deploy", () => {
     expect(log.at(-1)).toBe(
       "status 9 failure agent error, see the agent's log, rolled back to bbbbbbb",
     );
+  });
+});
+
+describe("a restore that didn't finish", () => {
+  test("blocks the next deploy: nothing starts on the data, every Snapshot stays, and it says so", async () => {
+    const { log, services } = fakes({
+      "snapshot take": [
+        { ...exited(RESTORE_UNFINISHED_EXIT), stderr: "restore of 8 didn't finish" },
+      ],
+    });
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log).toEqual([
+      "status 9 in_progress starting aaaaaaa",
+      "docker pull edge aaaaaaa",
+      "docker stop edge",
+      "docker snapshot take edge 9",
+      "docker stop edge",
+      "status 9 failure an earlier restore didn't finish, stopped",
+    ]);
+  });
+
+  test("a take that times out isn't taken for one", async () => {
+    const { log, services } = fakes({
+      "snapshot take": [{ ...exited(RESTORE_UNFINISHED_EXIT), timedOut: true }],
+    });
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.at(-1)).toBe("status 9 failure snapshot timed out, rolled back to bbbbbbb");
+  });
+});
+
+// The same deploy with the `postgres` strategy: the database keeps running
+// while the rest of the app stops, and a restore runs in the database of
+// the version it rolls back to.
+describe("with the postgres strategy", () => {
+  const app = postgresApp();
+
+  test("keeps the database running for its Snapshot, then starts the new images", async () => {
+    const { log, snapshotsIn, services } = fakes({}, app);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log).toEqual([
+      "status 9 in_progress starting aaaaaaa",
+      "docker pull edge aaaaaaa",
+      "docker stop edge but db",
+      "docker snapshot take edge 9",
+      "docker up edge aaaaaaa",
+      "docker health edge aaaaaaa",
+      `status 9 success deployed aaaaaaa ${EDGE_URL}`,
+      "docker snapshot prune edge",
+      `docker image rm ${STALE}`,
+    ]);
+    expect(snapshotsIn).toEqual(["take edge aaaaaaa", "prune edge aaaaaaa"]);
+  });
+
+  test("a failed migration restores the dump into the previous version's database, and starts the previous images", async () => {
+    const { log, snapshotsIn, services } = fakes({ up: [exited(1), ok()] }, app);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(4)).toEqual([
+      "docker up edge aaaaaaa",
+      "docker stop edge but db",
+      "docker snapshot restore edge 9",
+      "docker up edge bbbbbbb",
+      "docker health edge bbbbbbb",
+      "status 9 failure api not healthy after 60 s, rolled back to bbbbbbb",
+    ]);
+    expect(snapshotsIn).toEqual(["take edge aaaaaaa", "restore edge bbbbbbb"]);
+  });
+
+  test("a failed health check is rolled back the same way", async () => {
+    const { log, snapshotsIn, services } = fakes(
+      { health: [...Array.from({ length: HEALTH_ATTEMPTS }, () => exited(1)), healthy(OLD_SHA)] },
+      app,
+    );
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(-5)).toEqual([
+      "docker stop edge but db",
+      "docker snapshot restore edge 9",
+      "docker up edge bbbbbbb",
+      "docker health edge bbbbbbb",
+      "status 9 failure health check failed (exited 1), rolled back to bbbbbbb",
+    ]);
+    expect(snapshotsIn.at(-1)).toBe("restore edge bbbbbbb");
+  });
+
+  test("a failed restore stops every service, the database included, and says so", async () => {
+    const { log, services } = fakes({ up: [exited(1)], "snapshot restore": [exited(1)] }, app);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(-3)).toEqual([
+      "docker snapshot restore edge 9",
+      "docker stop edge",
+      "status 9 failure api not healthy after 60 s, restore failed, stopped",
+    ]);
+    expect(log.filter((line) => /prune|image rm/.test(line))).toEqual([]);
+  });
+
+  test("with no success Deployment to roll back to, restores into its own database and stops", async () => {
+    const { log, snapshotsIn, services } = fakes({ up: [exited(1)] }, app);
+
+    await deployLongLived(deployAction({ rollbackTo: undefined }), services);
+
+    expect(log.slice(-3)).toEqual([
+      "docker snapshot restore edge 9",
+      "docker stop edge",
+      "status 9 failure api not healthy after 60 s, rollback failed, stopped",
+    ]);
+    expect(snapshotsIn.at(-1)).toBe("restore edge aaaaaaa");
+  });
+
+  test("a Reset clears the database with it running, then seeds", async () => {
+    const { log, services } = fakes({}, app);
+
+    await deployLongLived(deployAction({ reset: true }), services);
+
+    expect(log.slice(1, 8)).toEqual([
+      "docker pull edge aaaaaaa",
+      "docker stop edge but db",
+      "docker snapshot take edge 9",
+      "docker snapshot clear edge 9",
+      "docker setup edge aaaaaaa",
+      "docker seed edge aaaaaaa",
+      "docker snapshot seeded edge",
+    ]);
   });
 });
 
@@ -593,7 +757,7 @@ describe("a Reset of Edge", () => {
     );
   });
 
-  test("one whose rollback fails too is stopped, and says so", async () => {
+  test("one whose restore fails too is stopped, and says so", async () => {
     const { log, services } = fakes({ up: [exited(1)], "snapshot restore": [exited(1)] });
 
     await deployLongLived(reset(), services);
@@ -602,7 +766,7 @@ describe("a Reset of Edge", () => {
       "docker stop edge",
       "docker snapshot restore edge 9",
       "docker stop edge",
-      "status 9 failure api not healthy after 60 s, rollback failed, stopped",
+      "status 9 failure api not healthy after 60 s, restore failed, stopped",
     ]);
   });
 

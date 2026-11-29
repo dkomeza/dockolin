@@ -56,6 +56,52 @@ afterEach(() => {
   logs.mockRestore();
 });
 
+/** banki's deploy config with the `postgres` strategy, on a service `db`. */
+const postgresConfig = exampleFile(DEPLOY_CONFIG_PATH).replace(
+  /  snapshot:\n(?: {4}.*\n)+/,
+  "  snapshot:\n    strategy: postgres\n    service: db\n    database: banki\n",
+);
+
+/** A render that gives the long-lived template's service `db` as `db`. */
+const renderedWith =
+  (db: Record<string, unknown>): CheckRender =>
+  (checked) =>
+    Promise.resolve(checked.kind === "long-lived" ? { services: { db } } : {});
+
+describe("loading an app with the postgres strategy", () => {
+  test("needs its service in the long-lived template", async () => {
+    const { repo } = source({ [DEPLOY_CONFIG_PATH]: postgresConfig });
+
+    expect(await failure(loadAt(ENTRY, COMMIT_A, repo, noRender))).toContain(
+      "no service db, which the deploy config names",
+    );
+  });
+
+  test("needs that service, as rendered, to mount the data volume and have a healthcheck", async () => {
+    const template = exampleFile(".dockolin/long-lived.compose.yaml").replace(
+      "\nnetworks:",
+      "\n  db:\n    image: postgres:17\n\nnetworks:",
+    );
+    const { repo } = source({
+      [DEPLOY_CONFIG_PATH]: postgresConfig,
+      ".dockolin/long-lived.compose.yaml": template,
+    });
+    expect(await failure(loadAt(ENTRY, COMMIT_A, repo, renderedWith({})))).toContain(
+      "services.db needs a healthcheck",
+    );
+    const app = await loadAt(
+      ENTRY,
+      COMMIT_A,
+      repo,
+      renderedWith({
+        healthcheck: { test: ["CMD", "pg_isready"] },
+        volumes: [{ type: "volume", source: "data", target: "/var/lib/postgresql" }],
+      }),
+    );
+    expect(app.config.longLived?.snapshot.strategy).toBe("postgres");
+  });
+});
+
 describe("loading an app", () => {
   test("reads the config and both templates at main's one commit", async () => {
     const { repo, reads } = source();
