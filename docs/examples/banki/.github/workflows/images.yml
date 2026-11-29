@@ -2,7 +2,8 @@ name: Images
 
 # banki's images, built by dockolin's shared workflow: see
 # docs/images-workflow.md. It replaces banki's preview-images.yml and the
-# builds and sweep of main-images.yml. The agent creates Edge's Deployments.
+# builds and sweep of main-images.yml. It creates no Deployments: banki's own
+# workflows create Edge's and Production's.
 
 on:
   pull_request:

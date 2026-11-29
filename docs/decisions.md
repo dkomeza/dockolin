@@ -1,0 +1,51 @@
+# Decisions
+
+The agent's design was decided in banki, before the agent left it, and those
+decisions stay recorded there, in banki's ADRs. They aren't copied here: they
+also decide things that are only banki's own (its Slug workflow, its Releases,
+its sign-in cookie), and banki is public while this repo is private, so a
+pointer from banki to here would be a dead link for most of its readers.
+
+An `ADR-00xx` in this repo, in the code or the docs, is one of banki's:
+
+| ADR                                                                                                                                     | What it decided                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| [ADR-0008](https://github.com/dkomeza/banki/blob/main/docs/adr/0008-previews-pulled-by-an-agent-on-the-home-server.md)                  | Previews are pulled from prebuilt images by an agent on the home server: GitHub never reaches the server.                  |
+| [ADR-0009](https://github.com/dkomeza/banki/blob/main/docs/adr/0009-the-pull-agent-updates-itself-through-a-helper-container.md)        | The agent updates itself from its own clone of `main`, through a helper container.                                         |
+| [ADR-0011](https://github.com/dkomeza/banki/blob/main/docs/adr/0011-slug-previews-dispatched-from-main-in-a-pool-of-their-own.md)       | Slug Previews are dispatched from `main` and run in a pool of their own.                                                   |
+| [ADR-0017](https://github.com/dkomeza/banki/blob/main/docs/adr/0017-edge-follows-main-and-releases-promote-its-images-to-production.md) | Edge follows `main`, a Release promotes Edge's images to Production, and both are deployed with a Snapshot and a rollback. |
+
+## What changed since
+
+Each still holds, with these changes from the Shared pull agent project. Where
+an ADR and this repo's docs disagree, the docs say how the agent works now.
+
+- **One agent for many apps.** What the ADRs say of banki, the agent now does
+  for each app in the server's list. Each app has its own names, networks,
+  Newts, Pangolin sites and secrets, so no app reaches another's containers
+  ([deploy-config.md](deploy-config.md#each-apps-own-networks-newts-and-secrets)).
+  Where ADR-0008 has one shared `banki-previews` network, each app has
+  `<app>-previews`.
+- **The templates come from each app's `main`.** ADR-0008 baked banki's
+  Preview template into the agent's image. The agent now reads each app's
+  deploy config and templates from that app's `main`, never from a pull
+  request's branch, and refuses a template that breaks the hardening rules
+  ([deploy-config.md](deploy-config.md#the-rules-a-template-keeps)).
+- **A GitHub App instead of a PAT.** ADR-0008's agent called GitHub with a
+  fine-grained PAT. It now gets a token per repo from a GitHub App, which
+  expires after an hour ([github-app.md](github-app.md)).
+- **The agent updates itself from this repo.** ADR-0009's agent fetched banki's
+  `main` anonymously and rebuilt when `deploy/preview/` changed. It now fetches
+  `dkomeza/dockolin`'s `main` with an installation token, since this repo is
+  private, and rebuilds whenever `main` moves. It knows its commit from
+  `DOCKOLIN_COMMIT`, not `BANKI_PREVIEW_COMMIT`
+  ([github-app.md](github-app.md#self-update)).
+- **Images are built by one shared workflow.** ADR-0017's multi-arch `main`
+  builds and sweep, and the PR builds and cleanup, are this repo's
+  [images workflow](images-workflow.md), which each app calls.
+- **Snapshots have strategies.** ADR-0017's Snapshot is SQLite's
+  `VACUUM INTO`. An app's deploy config now picks `sqlite` or `postgres`
+  ([deploy-config.md](deploy-config.md#snapshots)).
+- **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
+  are optional parts of each app's deploy config, with the limits that banki's
+  `agent.env` used to set.
