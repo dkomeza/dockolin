@@ -51,6 +51,15 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   `afterHealthy` (once healthy, and its failure only logs), run in the app's
   own containers. The Snapshot and its restore stay the agent's own
   ([deploy-config.md](deploy-config.md#lifecycle-phases)).
+- **The agent picks each app's subnets.** ADR-0008's `banki-previews` was on
+  a `/24` chosen by hand, and so, for a while, were each app's two networks,
+  in its line of the server's list of apps. The agent now picks them itself,
+  from `172.31.0.0/16`, from the top down: a `/26` for an app's Previews
+  network and a `/28` for its long-lived network, clear of every Docker
+  network on the server. The networks are the record: once one exists, the
+  agent reads its subnet back from Docker, and there is no state file. A
+  deploy config whose Previews or environments don't fit is refused
+  ([deploy-config.md](deploy-config.md#each-apps-subnets)).
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

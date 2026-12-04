@@ -44,8 +44,8 @@ on its first run with banki's entry. To add an app, add its line, run
 (`docker compose -f agent.compose.yaml up -d --force-recreate`).
 
 ```text
-# <name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>
-banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24
+# <name> <owner/repo> <previews site>
+banki dkomeza/banki banki-previews
 ```
 
 - **name**: lowercase letters and digits, starting with a letter. Every name
@@ -58,14 +58,15 @@ banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24
 - **previews site**: the niceId of the app's Previews site in Pangolin. The
   agent makes the app's Previews' resources on this site, and on no other.
   Each app has its own: two apps can't share one.
-- **previews subnet** and **long-lived subnet**: a private `/24` for each of
-  the app's two networks, such as `172.31.255.0/24`. No two apps' subnets may
-  be the same, and each must be free on the server. banki's are the ones its
-  own agent's networks had.
+
+An app's networks' subnets aren't in the list: the agent picks them (see
+[Each app's subnets](#each-apps-subnets)).
 
 The agent stops on start, with the line and what is wrong, if any line is
 refused. A line from before each app had its own networks
-(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too:
+(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too,
+and so is one from before the agent picked the subnets
+(`<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>`):
 rewrite it in the format above.
 
 The agent also refuses an app whose domain is the same as an earlier app's, or
@@ -78,25 +79,73 @@ Two apps on one server never reach each other's containers. As banki's
 Previews and long-lived installations were already kept apart, each app has
 its own of everything (BAN-113):
 
-| What                   | Its name                                                 | What it is                                                                                                                         |
-| ---------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Its Previews network   | `<app>-previews`                                         | Internal, on its previews subnet. Each Preview's routed container joins it, and the app's Previews Newt is on it at `.2`.          |
-| Its long-lived network | `<app>-long-lived`                                       | Internal, on its long-lived subnet. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`. |
-| Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin.  |
-| Its secrets directory  | `app-secrets/<app>`                                      | The files its lifecycle phases' commands read: see [Lifecycle phases](#lifecycle-phases).                                          |
-| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by `bootstrap`. Never in the app's secrets directory.        |
+| What                   | Its name                                                 | What it is                                                                                                                        |
+| ---------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Its Previews network   | `<app>-previews`                                         | Internal, on a `/26` of its own. Each Preview's routed container joins it, and the app's Previews Newt is on it at `.2`.          |
+| Its long-lived network | `<app>-long-lived`                                       | Internal, on a `/28` of its own. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`.   |
+| Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin. |
+| Its secrets directory  | `app-secrets/<app>`                                      | The files its lifecycle phases' commands read: see [Lifecycle phases](#lifecycle-phases).                                         |
+| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by `bootstrap`. Never in the app's secrets directory.       |
 
 The agent keeps each app's `<app>-newts` project up itself, on every loop,
-before it looks at the app: it is rendered from the app's line in the list,
-never from the app's repo. If it can't be brought up, an env file missing
-say, the agent logs why once and that app's deploys wait. A Newt is recreated
-when its settings change, so a new secret from `bootstrap` takes effect on the
-next loop.
+before it looks at the app: it is rendered from the app's line in the list and
+the subnets the agent picked for it, never from the app's repo. If it can't be
+brought up, an env file missing say, the agent logs why once and that app's
+deploys wait. A Newt is recreated when its settings change, so a new secret
+from `bootstrap` takes effect on the next loop.
 
-Docker hands out addresses on each network from its upper half only
-(`.128/25`), so no container that starts before its Newt after a reboot can
-take the Newt's `.2` and become the proxy every routed container trusts. A
-template gets that address as `DOCKOLIN_PROXY` (see [Templates](#templates)).
+Docker hands out addresses on each network from its upper half only (on a
+`/26` such as `172.31.255.192/26`, from `172.31.255.224/27`), so no container
+that starts before its Newt after a reboot can take the Newt's `.2` and become
+the proxy every routed container trusts. A template gets that address as
+`DOCKOLIN_PROXY` (see [Templates](#templates)).
+
+### Each app's subnets
+
+The agent picks each app's two subnets itself (BAN-120). The range
+`172.31.0.0/16` is kept for apps' networks: use it for nothing else on the
+server.
+
+- **The sizes.** Each app gets a `/26` (64 addresses) for `<app>-previews` and
+  a `/28` (16 addresses) for `<app>-long-lived`, banki included. Its Newt sits
+  at the block's `.2`, and Docker hands out only the upper half, taking its
+  first address for the gateway and leaving out its last, the broadcast. That
+  leaves room for 30 routed containers of its Previews and 6 of its
+  installations.
+- **Picking a block.** For a network that doesn't exist yet, the agent takes
+  the highest free block of that size in the range: the first app on a server
+  gets `172.31.255.192/26` and `172.31.255.176/28`. A block that overlaps the
+  subnet of any Docker network on the server is skipped, and so is one already
+  picked for another app in the same loop. Host routes aren't checked. When no
+  block is left, that app's deploys wait, and the agent logs why.
+- **The networks are the record.** There is no state file. `<app>-newts`
+  creates the two networks, and from then on the agent reads each one's subnet
+  back from Docker and renders it unchanged, so an app keeps its subnets
+  across restarts. A network that already has another size, such as a `/24`,
+  keeps it. Only a missing network gets a new block: remove one, and the next
+  loop makes it again, maybe on another block.
+- **A config must fit.** The agent refuses a deploy config whose Previews or
+  installations don't fit the app's networks. `previews.pr.cap` plus
+  `previews.slug.cap`, times the Preview template's services that join
+  `<app>-previews`, must fit the Previews network. The number of
+  `longLived.environments`, times the long-lived template's services that join
+  `<app>-long-lived`, must fit the long-lived one. The refusal names the limit:
+
+```text
+pop: the deploy config at main 1a2b3c4 is refused, so nothing of dkomeza/pop is deployed until main fixes it: pop-previews, on 172.31.255.64/26, has room for 30 containers, but its Previews (pr.cap 10 + slug.cap 10, 2 services on it each) need 40
+```
+
+To see an app's subnets, inspect its networks:
+
+```sh
+docker network inspect pop-previews pop-long-lived --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{.IPRange}}{{end}}'
+```
+
+The agent also logs a line when it makes a network on a new block:
+
+```text
+pop: made pop-previews on 172.31.255.64/26, a block of its own
+```
 
 What keeps the apps apart:
 
