@@ -50,7 +50,7 @@ You do this once, on github.com, signed in as dkomeza.
    select repositories** and choose `dkomeza/dockolin` and the app repos the
    agent deploys, such as `dkomeza/banki`. The agent fetches its own code
    from `dkomeza/dockolin`'s `main` to update itself (see
-   [Self-update](#self-update)), and that repo is private.
+   [Self-update](#self-update)).
 9. Back under **General**, in **Display information**, upload
    [`docs/logo.png`](logo.png) as the logo, and set **Badge background
    color** to `#0b1a2c`. GitHub shows the logo as the avatar of the App's
