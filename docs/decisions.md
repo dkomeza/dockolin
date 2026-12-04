@@ -3,8 +3,7 @@
 The agent's design was decided in banki, before the agent left it, and those
 decisions stay recorded there, in banki's ADRs. They aren't copied here: they
 also decide things that are only banki's own (its Slug workflow, its Releases,
-its sign-in cookie), and banki is public while this repo is private, so a
-pointer from banki to here would be a dead link for most of its readers.
+its sign-in cookie).
 
 An `ADR-00xx` in this repo, in the code or the docs, is one of banki's:
 
@@ -36,8 +35,7 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   expires after an hour ([github-app.md](github-app.md)).
 - **The agent updates itself from this repo.** ADR-0009's agent fetched banki's
   `main` anonymously and rebuilt when `deploy/preview/` changed. It now fetches
-  `dkomeza/dockolin`'s `main` with an installation token, since this repo is
-  private, and rebuilds whenever `main` moves. It knows its commit from
+  `dkomeza/dockolin`'s `main` with an installation token, and rebuilds whenever `main` moves. It knows its commit from
   `DOCKOLIN_COMMIT`, not `BANKI_PREVIEW_COMMIT`
   ([github-app.md](github-app.md#self-update)).
 - **Images are built by one shared workflow.** ADR-0017's multi-arch `main`

@@ -166,13 +166,7 @@ dkomeza's are: the workflow calls the `users/<owner>/packages` endpoints.
 
 ## Access from app repos
 
-This repo is private, so an app repo can call its workflow only once this
-repo allows it: **Settings → Actions → General → Access → Accessible from
-repositories owned by the user 'dkomeza'**. The same setting through the API:
-
-```sh
-gh api --method PUT repos/dkomeza/dockolin/actions/permissions/access -f access_level=user
-```
-
-Only dkomeza's own repos can then call it. They run it with their own token,
-so it can push only to their own packages.
+This repo is public, so any repo can call its workflow, public or private.
+GitHub lets a private repo's reusable workflows be called only from other
+private repos, and banki is public. A caller runs the workflow with its own
+token, so it can push only to its own packages.
