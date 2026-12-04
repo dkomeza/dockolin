@@ -205,14 +205,15 @@ const subnetsKey = ({ subnets }: EntryWithSubnets) => `${subnets.previews} ${sub
 
 /**
  * Loads apps, each read again only when its `main` moves or its subnets
- * change, and logs a config's error once per commit, not every loop.
+ * change, and logs a config's error once per commit and subnets, not every
+ * loop.
  */
 export function appLoader(checkRender: CheckRender = render) {
   const loaded = new Map<string, Loaded>();
   return {
     /**
      * The app as `main` has it now, or undefined when it can't be deployed
-     * this loop: its config is refused (logged once per commit), or GitHub
+     * this loop: its config is refused (logged once per commit and subnets), or GitHub
      * couldn't be read (logged every time, and tried again next loop).
      */
     async load(entry: EntryWithSubnets, source: AppSource): Promise<App | undefined> {
