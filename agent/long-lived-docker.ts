@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { type App, builtServices, imagesOf } from "./app";
-import { newtAddress, type SnapshotStrategy } from "./app-config";
+import type { SnapshotStrategy } from "./app-config";
 import {
   compose,
   digestsOf,
@@ -20,6 +20,7 @@ import type {
 import type { ImageDigests, ServiceState } from "./planner";
 import { isRecord, parseJson } from "./parse";
 import { run, type RunResult } from "./run";
+import { newtAddress } from "./subnets";
 import { type Injection, postgresServiceMount, render, writeRendered } from "./template";
 
 // The Docker adapter of an app's long-lived installations (ADR-0017): finds

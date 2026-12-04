@@ -139,7 +139,7 @@ generate_password() {
 }
 
 # The list's line format, which the agent parses (agent/app-config.ts).
-list_format="<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>"
+list_format="<name> <owner/repo> <previews site>"
 
 printf 'Writing the agent settings to %s\n\n' "$dir" >&2
 
@@ -159,9 +159,8 @@ done
 old_site="$(current_env agent.env PANGOLIN_SITE)"
 
 # The apps the agent deploys, one per line: its name, which every Docker
-# object of it carries, its repo, its Previews site in Pangolin, and the /24
-# of each of its two networks. banki's are the subnets its own agent's
-# networks had, so its Newts keep their addresses.
+# object of it carries, its repo, and its Previews site in Pangolin. The
+# agent picks each app's networks' subnets itself (BAN-120).
 apps_text=""
 if [ -s "$dir/apps" ]; then apps_text="$(<"$dir/apps")"; fi
 new_apps=""
@@ -169,7 +168,7 @@ if [ -z "$apps_text" ]; then
   new_apps=1
   banki_site="$(ask "banki's Previews site niceId in Pangolin" "$old_site" env)"
   apps_text="# $list_format
-banki dkomeza/banki $banki_site 172.31.255.0/24 172.31.254.0/24"
+banki dkomeza/banki $banki_site"
 fi
 
 # Each app's name, checked as far as this script needs: a directory and
@@ -181,7 +180,10 @@ while IFS= read -r line || [ -n "$line" ]; do
   fields=()
   read -r -a fields <<<"${line%%#*}" || true
   if [ "${#fields[@]}" -eq 0 ]; then continue; fi
-  if [ "${#fields[@]}" -ne 5 ]; then
+  if [ "${#fields[@]}" -eq 5 ]; then
+    die "$dir/apps line $line_number lists two subnets, which the agent picks now: drop them, to \"$list_format\", then run this again"
+  fi
+  if [ "${#fields[@]}" -ne 3 ]; then
     die "$dir/apps line $line_number isn't \"$list_format\": fix it (see docs/deploy-config.md), then run this again"
   fi
   if ! [[ "${fields[0]}" =~ ^[a-z][a-z0-9]{0,29}$ ]]; then

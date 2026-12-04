@@ -188,6 +188,71 @@ describe("loading an app", () => {
   });
 });
 
+/** A render that gives `previews` services on the Preview template's network, and `longLived` on the long-lived one's. */
+const joining =
+  (previews: number, longLived: number): CheckRender =>
+  (checked) => {
+    const count = checked.kind === "preview" ? previews : longLived;
+    const network = checked.networks[0] ?? "";
+    const services = Array.from({ length: count }, (_, index) => [
+      `s${index}`,
+      { networks: { default: null, [network]: null } },
+    ]);
+    return Promise.resolve({ services: Object.fromEntries(services) });
+  };
+
+const withSubnets = (previews: string, longLived: string) => ({
+  ...ENTRY,
+  subnets: { previews, longLived },
+});
+
+describe("an app's room on its networks", () => {
+  test("is enough for banki's every Preview and installation on a /26 and a /28", async () => {
+    const app = await loadAt(ENTRY, COMMIT_A, source().repo, joining(1, 1));
+
+    expect(app.subnets).toEqual(ENTRY.subnets);
+  });
+
+  test("refuses a config whose Previews don't fit its Previews network, naming the limit", async () => {
+    // pr.cap 5 + slug.cap 9 = 14 Previews, with 3 services each: 42 > 30.
+    expect(await failure(loadAt(ENTRY, COMMIT_A, source().repo, joining(3, 1)))).toContain(
+      "banki-previews, on 172.31.255.192/26, has room for 30 containers, but its Previews (pr.cap 5 + slug.cap 9, 3 services on it each) need 42",
+    );
+    // A /28 holds 6, short of banki's 14.
+    const small = withSubnets("172.31.255.240/28", "172.31.255.176/28");
+    expect(await failure(loadAt(small, COMMIT_A, source().repo, joining(1, 1)))).toContain(
+      "has room for 6 containers, but its Previews (pr.cap 5 + slug.cap 9, 1 service on it each) need 14",
+    );
+  });
+
+  test("refuses a config whose environments don't fit its long-lived network, naming the limit", async () => {
+    // Edge and Production, with 4 services each: 8 > 6.
+    expect(await failure(loadAt(ENTRY, COMMIT_A, source().repo, joining(1, 4)))).toContain(
+      "banki-long-lived, on 172.31.255.176/28, has room for 6 containers, but its installations (2 environments, 4 services on it each) need 8",
+    );
+  });
+
+  test("counts only the pools a config has", async () => {
+    const prOnly = exampleFile(DEPLOY_CONFIG_PATH).replace(/  slug:\n(?: {4}.*\n)+/, "");
+    const small = withSubnets("172.31.255.240/28", "172.31.255.176/28");
+
+    expect(
+      await failure(
+        loadAt(small, COMMIT_A, source({ [DEPLOY_CONFIG_PATH]: prOnly }).repo, joining(2, 1)),
+      ),
+    ).toContain("its Previews (pr.cap 5, 2 services on it each) need 10");
+  });
+
+  test("on a /24 an app's network already has is half of it, less Docker's two", async () => {
+    const old = withSubnets("172.31.255.0/24", "172.31.254.0/24");
+
+    expect(await failure(loadAt(old, COMMIT_A, source().repo, joining(9, 63)))).toBe("resolved");
+    expect(await failure(loadAt(old, COMMIT_A, source().repo, joining(10, 63)))).toContain(
+      "has room for 126 containers, but its Previews (pr.cap 5 + slug.cap 9, 10 services on it each) need 140",
+    );
+  });
+});
+
 describe("the loader", () => {
   test("reads an app again only when its main moves", async () => {
     const loader = appLoader(noRender);
@@ -199,6 +264,16 @@ describe("the loader", () => {
 
     move(COMMIT_B);
     expect((await loader.load(ENTRY, repo))?.commit).toBe(COMMIT_B);
+    expect(reads).toHaveLength(6);
+  });
+
+  test("reads an app again when its subnets change, as when its network was made again", async () => {
+    const loader = appLoader(noRender);
+    const { repo, reads } = source();
+
+    expect(await loader.load(ENTRY, repo)).toBeDefined();
+    const moved = withSubnets("172.31.255.128/26", "172.31.255.176/28");
+    expect((await loader.load(moved, repo))?.subnets).toEqual(moved.subnets);
     expect(reads).toHaveLength(6);
   });
 

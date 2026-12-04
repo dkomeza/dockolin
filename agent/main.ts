@@ -32,8 +32,8 @@ import { appLoader } from "./load";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts } from "./long-lived-planner";
-import { keyOf, shortSha } from "./naming";
-import { ensureNewts } from "./newts";
+import { keyOf, newtsNames, shortSha } from "./naming";
+import { ensureNewts, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
@@ -53,6 +53,7 @@ import {
   type SlugProject,
   slugImagesToCheck,
 } from "./slug-planner";
+import { type DockerNetwork, type Subnets, subnetsFor } from "./subnets";
 
 // The pull agent (ADR-0008, ADR-0011, ADR-0017, BAN-109): every 30 s it first
 // moves itself onto the agent repo's `main` when that moved (ADR-0009,
@@ -185,20 +186,24 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   const loaded: Context[] = [];
   const refused = new Set<string>();
   const now = new Date();
+  // Every app's subnets come from the networks on the server (BAN-120): its
+  // own, read back, or a new block clear of all of them and of the blocks
+  // picked for the apps before it this loop.
+  const networks = await networksOnServer().catch((error: unknown) => errorText(error));
+  const claimed: string[] = [];
   for (const { entry, github, siteId } of settings.apps) {
     // The app's networks and Newts first: its Previews and installations
     // join those networks, and Pangolin routes to them through those Newts.
-    const newts = await ensureNewts(entry, NEWTS_DIR).then(
-      () => undefined,
-      (error: unknown) => errorText(error),
-    );
-    if (newts !== undefined) {
-      const message = `${entry.name}: couldn't bring up its networks and Newts, so its deploys wait: ${newts}`;
+    let subnets: Subnets;
+    try {
+      subnets = await ensureNetworks(entry, networks, claimed);
+    } catch (error) {
+      const message = `${entry.name}: couldn't bring up its networks and Newts, so its deploys wait: ${errorText(error)}`;
       refused.add(message);
       if (!refusedBefore.has(message)) console.error(message);
       continue;
     }
-    const app = await loader.load(entry, github);
+    const app = await loader.load({ ...entry, subnets }, github);
     if (app === undefined) continue;
     // Two apps whose domains overlap would each own the other's Pangolin
     // resources: the one later in the list waits until one of them moves.
@@ -258,6 +263,29 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
           : execute(action, context);
     },
   );
+}
+
+/**
+ * Brings up the app's `<app>-newts` on its subnets, picking a block for each
+ * of its networks that doesn't exist yet, and gives the subnets. Every block
+ * it picks goes in `claimed`, so no later app this loop gets it, even when
+ * `up` fails.
+ */
+async function ensureNetworks(
+  entry: AppEntry,
+  networks: DockerNetwork[] | string,
+  claimed: string[],
+): Promise<Subnets> {
+  if (typeof networks === "string") throw new Error(`couldn't list Docker's networks: ${networks}`);
+  const { subnets, picked } = subnetsFor(entry.name, networks, claimed);
+  claimed.push(subnets.previews, subnets.longLived);
+  await ensureNewts({ name: entry.name, subnets }, NEWTS_DIR);
+  const names = newtsNames(entry.name);
+  const nameOf = { previews: names.previewsNetwork, longLived: names.longLivedNetwork };
+  for (const kind of picked) {
+    console.log(`${entry.name}: made ${nameOf[kind]} on ${subnets[kind]}, a block of its own`);
+  }
+  return subnets;
 }
 
 /** One app's observations, and its pools' plans, ordered. */

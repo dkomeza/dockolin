@@ -258,7 +258,7 @@ describe("what the agent sets in a Preview's template", () => {
       DOCKOLIN_SHA: SHA,
       DOCKOLIN_DEPLOYED_AT: AT,
       // banki's Previews Newt, at .2 of its Previews subnet.
-      DOCKOLIN_PROXY: "172.31.255.2",
+      DOCKOLIN_PROXY: "172.31.255.194",
     });
     expect(previewInjection(target)).toEqual({
       images: { api: `ghcr.io/dkomeza/banki-api@${API}`, web: `ghcr.io/dkomeza/banki-web@${WEB}` },

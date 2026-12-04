@@ -319,6 +319,27 @@ export function postgresServiceMount(
   return target.replace(/\/+$/, "");
 }
 
+/**
+ * How many of a rendered template's services join the network named
+ * `network`: each one is a container on it, per project. A service names the
+ * network by its key in the template's `networks`, whose `name` is the
+ * network's, or by the name itself when it has no entry there. Nothing that
+ * isn't a rendered template has any.
+ */
+export function servicesJoining(rendered: unknown, network: string): number {
+  if (!isRecord(rendered) || !isRecord(rendered.services)) return 0;
+  const declared = isRecord(rendered.networks) ? rendered.networks : {};
+  const nameOf = (key: string) => {
+    const found = declared[key];
+    return isRecord(found) && typeof found.name === "string" ? found.name : key;
+  };
+  return Object.values(rendered.services).filter((service) => {
+    const joined = isRecord(service) ? service.networks : undefined;
+    const keys = isRecord(joined) ? Object.keys(joined) : listOf(joined).map(String);
+    return keys.some((key) => nameOf(key) === network);
+  }).length;
+}
+
 /** Every service has a memory and a CPU limit, from its template or the deploy config. */
 export function checkLimits(rendered: Rendered, path: string): void {
   for (const [name, service] of Object.entries(rendered.services)) {

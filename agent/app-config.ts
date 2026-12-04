@@ -3,10 +3,10 @@ import { isRecord } from "./parse";
 // What the agent knows of an app (BAN-109). Two halves, from two places:
 //
 // - The server's list of apps (`apps`, written by `bootstrap`): each app's
-//   name, its repo, its Previews' Pangolin site and its networks' subnets.
-//   Only whoever runs the server writes it, so the name every Docker object
-//   and label of the app carries, its site and its networks can't be claimed
-//   by another app's repo (BAN-113).
+//   name, its repo and its Previews' Pangolin site. Only whoever runs the
+//   server writes it, so the name every Docker object and label of the app
+//   carries, and its site, can't be claimed by another app's repo (BAN-113).
+//   Its networks' subnets aren't listed: the agent picks them (subnets.ts).
 // - The app's deploy config, `.dockolin/deploy.yaml` on its `main`, with its
 //   Compose templates beside it: everything else, read on every loop. A PR
 //   branch's copy is never read, so a PR can't change how it is deployed.
@@ -41,12 +41,6 @@ export type AppEntry = {
   /** The niceId of the app's Previews site in Pangolin: its Previews' resources are made there, and on no other site. */
   previewsSite: string;
   /**
-   * The /24 of each of the app's two networks, `<app>-previews` and
-   * `<app>-long-lived`. Its Newt on each is at `.2`, outside the upper half
-   * that Docker hands out to the app's containers.
-   */
-  subnets: { previews: string; longLived: string };
-  /**
    * The directory, inside the agent's container, of the app's own secret
    * files: `<app secrets root>/<name>`, so no two apps share one.
    */
@@ -62,37 +56,17 @@ export type AppEntry = {
 const APP_NAME = /^[a-z][a-z0-9]{0,29}$/;
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 const SITE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
-const SUBNET = /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.0\/24$/;
 
 /** Where the agent finds each app's secrets directory, by default: see agent.compose.yaml. */
 export const APP_SECRETS_ROOT = "/run/secrets/app-secrets";
 
-const LIST_FORMAT = "<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>";
-
-/** Whether `subnet` is a /24 in one of the private ranges: 10/8, 172.16/12 or 192.168/16. */
-function isPrivateSlash24(subnet: string): boolean {
-  const match = SUBNET.exec(subnet);
-  if (match === null) return false;
-  const [a = 0, b = 0, c = 0] = match.slice(1, 4).map(Number);
-  if (a > 255 || b > 255 || c > 255) return false;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-/** The first three octets of a /24, with their dot: `172.31.255.`. */
-const prefixOf = (subnet: string) => subnet.slice(0, subnet.lastIndexOf(".") + 1);
-
-/** The app's Newt's fixed address on a network of its: `.2` of the /24. */
-export const newtAddress = (subnet: string) => `${prefixOf(subnet)}2`;
-
-/** The addresses Docker hands out on a network of the app's: the upper half, so none is ever its Newt's. */
-export const assignableRange = (subnet: string) => `${prefixOf(subnet)}128/25`;
+const LIST_FORMAT = "<name> <owner/repo> <previews site>";
 
 /**
  * The server's list of apps: one app per line, `<name> <owner/repo>
- * <previews site> <previews subnet> <long-lived subnet>`, separated by
- * spaces. Blank lines and `#` comments are skipped. Names, repos, sites and
- * subnets must each be unique: two apps never share a Pangolin site or a
- * network. Each app's secrets directory is `<secretsRoot>/<name>`.
+ * <previews site>`, separated by spaces. Blank lines and `#` comments are
+ * skipped. Names, repos and sites must each be unique: two apps never share
+ * a Pangolin site. Each app's secrets directory is `<secretsRoot>/<name>`.
  */
 export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppEntry[] {
   const apps: AppEntry[] = [];
@@ -102,16 +76,22 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
     if (line === "") continue;
     const where = `apps line ${index + 1}`;
     const fields = line.split(/\s+/);
-    if (fields.length !== 5) {
-      // The list before BAN-113 named each app's secrets directory and networks.
-      const old = (fields.length === 3 || fields.length === 4) && fields[2]?.startsWith("/");
+    // The list before BAN-113 named each app's secrets directory and networks.
+    if ((fields.length === 3 || fields.length === 4) && fields[2]?.startsWith("/")) {
       throw new AppConfigError(
-        old
-          ? `${where}: an app's secrets directory and networks aren't listed any more, since each app has its own: expected "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`
-          : `${where}: expected "${LIST_FORMAT}", got ${JSON.stringify(line)}`,
+        `${where}: an app's secrets directory and networks aren't listed any more, since each app has its own: expected "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
       );
     }
-    const [name = "", repo = "", previewsSite = "", previews = "", longLived = ""] = fields;
+    // The list before BAN-120 named each app's two subnets.
+    if (fields.length === 5) {
+      throw new AppConfigError(
+        `${where}: an app's subnets aren't listed any more, since the agent picks them: drop the last two fields, to "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
+      );
+    }
+    if (fields.length !== 3) {
+      throw new AppConfigError(`${where}: expected "${LIST_FORMAT}", got ${JSON.stringify(line)}`);
+    }
+    const [name = "", repo = "", previewsSite = ""] = fields;
     if (!APP_NAME.test(name)) {
       throw new AppConfigError(
         `${where}: the name ${JSON.stringify(name)} isn't lowercase letters and digits from a letter`,
@@ -125,16 +105,6 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
         `${where}: ${JSON.stringify(previewsSite)} isn't a Pangolin site's niceId`,
       );
     }
-    for (const subnet of [previews, longLived]) {
-      if (!isPrivateSlash24(subnet)) {
-        throw new AppConfigError(
-          `${where}: ${JSON.stringify(subnet)} isn't a private /24, such as 172.31.255.0/24`,
-        );
-      }
-    }
-    if (previews === longLived) {
-      throw new AppConfigError(`${where}: ${name}'s two networks can't share ${previews}`);
-    }
     if (apps.some((app) => app.name === name)) {
       throw new AppConfigError(`${where}: the name ${name} is taken by an earlier line`);
     }
@@ -147,23 +117,7 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
         `${where}: the Pangolin site ${previewsSite} is ${siteOwner.name}'s: each app's Previews have a site of their own`,
       );
     }
-    for (const subnet of [previews, longLived]) {
-      const owner = apps.find(
-        (app) => app.subnets.previews === subnet || app.subnets.longLived === subnet,
-      );
-      if (owner !== undefined) {
-        throw new AppConfigError(
-          `${where}: the subnet ${subnet} is ${owner.name}'s: each app's networks have subnets of their own`,
-        );
-      }
-    }
-    apps.push({
-      name,
-      repo,
-      previewsSite,
-      subnets: { previews, longLived },
-      secretsDir: `${root}/${name}`,
-    });
+    apps.push({ name, repo, previewsSite, secretsDir: `${root}/${name}` });
   }
   return apps;
 }

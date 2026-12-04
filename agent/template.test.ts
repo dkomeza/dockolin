@@ -6,6 +6,7 @@ import {
   inject,
   postgresServiceMount,
   render,
+  servicesJoining,
   type Template,
   writeRendered,
 } from "./template";
@@ -353,6 +354,24 @@ describe.skipIf(!hasDocker)("rendering a template", () => {
     expect(allowed).toBe("rendered");
   });
 
+  test("counts the services that join the app's network, in either of Compose's forms", async () => {
+    const text = template(
+      `${api("\n    networks: [default, edge]")}\n  web:${HARDENED}\n    image: nginx\n    networks:\n      edge: { aliases: [site] }\n  db:${HARDENED}\n    image: postgres:17`,
+      "networks:\n  edge: { external: true, name: app-previews }\n",
+    );
+    const resources = { ...injection.resources, web: { memory: "64m", cpus: "0.5" } };
+    const all = { ...resources, db: { memory: "64m", cpus: "0.5" } };
+    const result = await render(
+      { ...of(text, ["app-previews"]), services: ["api", "web", "db"] },
+      "app-pr-5",
+      {},
+      { ...injection, resources: all },
+    );
+
+    expect(servicesJoining(result, "app-previews")).toBe(2);
+    expect(servicesJoining(result, "app-long-lived")).toBe(0);
+  });
+
   test("refuses a host path mount", async () => {
     expect(
       await outcome(template(api("\n    volumes: ['/var/run/docker.sock:/var/run/docker.sock']"))),
@@ -390,6 +409,32 @@ const rendered = (digest: string) => ({ services: { api: { image: `x@${digest}` 
 
 /** A rendered long-lived template with a Postgres service `db`. */
 const withDb = (db: Record<string, unknown>) => ({ services: { api: {}, db } });
+
+describe("the services that join a network, as rendered", () => {
+  test("are those that list the key it goes by in the template", () => {
+    const project = {
+      services: {
+        api: { networks: { default: null } },
+        web: { networks: { default: null, edge: { aliases: ["site"] } } },
+        worker: { networks: { edge: null } },
+        cron: {},
+      },
+      networks: {
+        default: { name: "app-pr-5_default" },
+        edge: { name: "app-previews", external: true },
+      },
+    };
+
+    expect(servicesJoining(project, "app-previews")).toBe(2);
+    expect(servicesJoining(project, "app-pr-5_default")).toBe(2);
+    expect(servicesJoining(project, "app-long-lived")).toBe(0);
+  });
+
+  test("are none in anything that isn't a rendered template", () => {
+    expect(servicesJoining(undefined, "app-previews")).toBe(0);
+    expect(servicesJoining({ networks: { x: {} } }, "x")).toBe(0);
+  });
+});
 
 describe("a postgres strategy's service, as rendered", () => {
   const HEALTHY = { healthcheck: { test: ["CMD", "pg_isready"] } };

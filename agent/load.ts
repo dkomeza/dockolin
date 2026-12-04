@@ -1,7 +1,6 @@
-import type { App } from "./app";
+import type { App, EntryWithSubnets } from "./app";
 import {
   AppConfigError,
-  type AppEntry,
   DEPLOY_CONFIG_PATH,
   type DeployConfig,
   parseDeployConfig,
@@ -11,11 +10,13 @@ import {
 import { noDigests, previewInjection, previewVariables } from "./docker";
 import { longLivedInjection, longLivedVariables } from "./long-lived-docker";
 import { names, shortSha } from "./naming";
+import { tooSmall } from "./subnets";
 import {
   checkTemplateSource,
   type Injection,
   postgresServiceMount,
   render,
+  servicesJoining,
   type Template,
   type TemplateKind,
 } from "./template";
@@ -23,8 +24,8 @@ import {
 // Reads one app's deploy config and templates from its `main` (BAN-109).
 // Every loop asks GitHub where `main` is, then reads the config and both
 // templates at that one commit, so a loop never mixes two versions. They are
-// read again only when `main` moves: an app's result, good or not, is kept
-// for its commit.
+// read again only when `main` moves, or the app's subnets change: an app's
+// result, good or not, is kept for its commit and subnets.
 
 /** Where an app's files come from: its GitHub adapter in the agent, a fake in tests. */
 export type AppSource = {
@@ -44,12 +45,13 @@ const SAMPLE_SHA = "0".repeat(40);
 const SAMPLE_DATE = new Date(0);
 
 /**
- * The app at `commit`: its config and templates, read and checked. Throws an
+ * The app at `commit`: its config and templates, read and checked, and its
+ * Previews and installations checked to fit its networks' subnets. Throws an
  * {@link AppConfigError} saying what is wrong when any of them is missing or
  * refused.
  */
 export async function loadAt(
-  entry: AppEntry,
+  entry: EntryWithSubnets,
   commit: string,
   source: AppSource,
   checkRender: CheckRender = render,
@@ -103,17 +105,21 @@ export async function loadAt(
 
   // Rendered once for each pool and installation, with sample values, so a
   // template Compose refuses, or one that breaks the hardening, stops the
-  // app now rather than failing its first deploy.
+  // app now rather than failing its first deploy. Each render also says how
+  // many of its services join the app's network, for the check of its room.
   const digests = noDigests(app);
+  const joining = { previews: 0, longLived: 0 };
   for (const key of previewKeys(config)) {
     const target = { app, key, sha: SAMPLE_SHA, deployedAt: SAMPLE_DATE, digests };
     if (app.previewTemplate !== undefined) {
-      await checkRender(
+      const rendered = await checkRender(
         app.previewTemplate,
         app.names.projectName(key),
         previewVariables(target),
         previewInjection(target),
       );
+      const found = servicesJoining(rendered, app.names.previewsNetwork);
+      joining.previews = Math.max(joining.previews, found);
     }
   }
   for (const { name: environment } of config.longLived?.environments ?? []) {
@@ -129,9 +135,53 @@ export async function loadAt(
       if (snapshot?.strategy === "postgres") {
         postgresServiceMount(rendered, snapshot.service, app.longLivedTemplate.path);
       }
+      const found = servicesJoining(rendered, app.names.longLivedNetwork);
+      joining.longLived = Math.max(joining.longLived, found);
     }
   }
+  checkRoom(app, joining);
   return app;
+}
+
+/**
+ * Refuses a config whose Previews or installations don't fit the app's
+ * networks: every Preview the pools' caps allow, or every environment, times
+ * the services of its template that join the network, each need an address
+ * Docker hands out on it.
+ */
+function checkRoom(app: App, joining: { previews: number; longLived: number }): void {
+  const { config, subnets } = app;
+  const { previewsNetwork, longLivedNetwork } = app.names;
+  const problems: (string | undefined)[] = [];
+  if (config.previews !== undefined) {
+    const { pr, slug } = config.previews;
+    const caps = [
+      ...(pr === undefined ? [] : [`pr.cap ${pr.cap}`]),
+      ...(slug === undefined ? [] : [`slug.cap ${slug.cap}`]),
+    ];
+    const previews = (pr?.cap ?? 0) + (slug?.cap ?? 0);
+    problems.push(
+      tooSmall(
+        previewsNetwork,
+        subnets.previews,
+        previews * joining.previews,
+        `its Previews (${caps.join(" + ")}, ${each(joining.previews)})`,
+      ),
+    );
+  }
+  if (config.longLived !== undefined) {
+    const environments = config.longLived.environments.length;
+    problems.push(
+      tooSmall(
+        longLivedNetwork,
+        subnets.longLived,
+        environments * joining.longLived,
+        `its installations (${environments} ${environments === 1 ? "environment" : "environments"}, ${each(joining.longLived)})`,
+      ),
+    );
+  }
+  const problem = problems.find((found) => found !== undefined);
+  if (problem !== undefined) throw new AppConfigError(problem);
 }
 
 /** The services every lifecycle phase's commands run in, which the template must have. */
@@ -144,12 +194,18 @@ const previewKeys = (config: DeployConfig) => [
   ...(config.previews?.slug === undefined ? [] : ["sample"]),
 ];
 
-/** An app's latest load: the commit it was read at, and the app, or why it can't be deployed. */
-type Loaded = { commit: string; result: App | AppConfigError };
+/** How many services of a template join its network, in a refusal. */
+const each = (services: number) =>
+  `${services} ${services === 1 ? "service" : "services"} on it each`;
+
+/** An app's latest load: the commit it was read at, its subnets then, and the app, or why it can't be deployed. */
+type Loaded = { commit: string; subnets: string; result: App | AppConfigError };
+
+const subnetsKey = ({ subnets }: EntryWithSubnets) => `${subnets.previews} ${subnets.longLived}`;
 
 /**
- * Loads apps, each read again only when its `main` moves, and logs a
- * config's error once per commit, not every loop.
+ * Loads apps, each read again only when its `main` moves or its subnets
+ * change, and logs a config's error once per commit, not every loop.
  */
 export function appLoader(checkRender: CheckRender = render) {
   const loaded = new Map<string, Loaded>();
@@ -159,7 +215,7 @@ export function appLoader(checkRender: CheckRender = render) {
      * this loop: its config is refused (logged once per commit), or GitHub
      * couldn't be read (logged every time, and tried again next loop).
      */
-    async load(entry: AppEntry, source: AppSource): Promise<App | undefined> {
+    async load(entry: EntryWithSubnets, source: AppSource): Promise<App | undefined> {
       let commit: string;
       try {
         commit = await source.mainCommit();
@@ -170,7 +226,7 @@ export function appLoader(checkRender: CheckRender = render) {
         return undefined;
       }
       const previous = loaded.get(entry.name);
-      if (previous?.commit === commit) {
+      if (previous?.commit === commit && previous.subnets === subnetsKey(entry)) {
         return previous.result instanceof AppConfigError ? undefined : previous.result;
       }
       let result: App | AppConfigError;
@@ -186,7 +242,7 @@ export function appLoader(checkRender: CheckRender = render) {
         }
         result = error;
       }
-      loaded.set(entry.name, { commit, result });
+      loaded.set(entry.name, { commit, subnets: subnetsKey(entry), result });
       if (result instanceof AppConfigError) {
         console.error(
           `${entry.name}: the deploy config at main ${shortSha(commit)} is refused, so nothing of ${entry.repo} is deployed until main fixes it: ${result.message}`,
