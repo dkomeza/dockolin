@@ -11,11 +11,30 @@ import { type ComposeTarget, type Prepared, previewInjection } from "./docker";
 import type { PreviewKey } from "./naming";
 import { PangolinError } from "./pangolin";
 import type { Action, DeploymentStatus, DockerProject } from "./planner";
+import type { App } from "./app";
+import type { Phases } from "./app-config";
 import type { RunResult } from "./run";
 import type { SlugProject } from "./slug-planner";
 import { exampleApp } from "./test-app";
 
 const APP = exampleApp();
+
+/** banki's App with its Previews' lifecycle phases changed. */
+function withPhases(phases: Partial<Phases>): App {
+  const app = exampleApp();
+  const previews = app.config.previews;
+  if (previews === undefined) throw new Error("banki's example has no previews");
+  app.config.previews = { ...previews, ...phases };
+  return app;
+}
+
+/** An afterHealthy of two commands, `warm` then `notify`. */
+const AFTER_HEALTHY: Partial<Phases> = {
+  afterHealthy: [
+    { name: "warm", service: "api", command: ["bun", "run", "warm"], stdin: undefined },
+    { name: "notify", service: "api", command: ["bun", "run", "notify"], stdin: undefined },
+  ],
+};
 
 // The deploy and confirm sequences against fakes of Docker, GitHub and
 // Pangolin that record every call in one log, in order, so a test reads
@@ -41,7 +60,8 @@ const exited = (exitCode: number, stderr = "boom"): RunResult => ({
 });
 const healthy = (commit: string) => ok(JSON.stringify({ status: "ok", database: "ok", commit }));
 
-type Step = "down" | "pull" | "setup" | "seed" | "up" | "health";
+/** A Docker step, or a lifecycle phase's command by its name, such as `migrate` or `setup`. */
+type Step = string;
 
 /** Fakes whose results each test picks; every call lands in `log`. */
 function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
@@ -107,7 +127,7 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
           passwords.push(invocation.stdin?.trim() ?? "");
           log.push(`email ${invocation.args[invocation.args.indexOf("--email") + 1]}`);
         }
-        return result(name === "setup" ? "setup" : "seed", file);
+        return result(name, file);
       },
       up: (file: Prepared) => result("up", file),
       health: (file: Prepared) => result("health", file),
@@ -203,6 +223,7 @@ describe("deploy", () => {
       // The previous project, with its images, so --rmi all removes them.
       `docker down ${OLD_API}`,
       "docker pull aaaaaaa",
+      "docker migrate aaaaaaa",
       `email ${EMAIL}`,
       "docker setup aaaaaaa",
       "docker seed aaaaaaa",
@@ -264,6 +285,69 @@ describe("deploy", () => {
       "status 3 inactive superseded by a newer deploy",
     ]);
     expect(fake.log).not.toContain("docker up aaaaaaa");
+  });
+
+  test("runs beforeStart before firstBoot, and afterHealthy once it is routed", async () => {
+    const fake = fakes();
+
+    await deploy(deployAction(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
+
+    expect(fake.log).toEqual([
+      "status 7 in_progress starting aaaaaaa",
+      `docker down ${OLD_API}`,
+      "docker pull aaaaaaa",
+      "docker migrate aaaaaaa",
+      `email ${EMAIL}`,
+      "docker setup aaaaaaa",
+      "docker seed aaaaaaa",
+      "docker up aaaaaaa",
+      "docker health aaaaaaa",
+      "pangolin createOrKeep 5",
+      "docker warm aaaaaaa",
+      "docker notify aaaaaaa",
+      `status 7 success deployed aaaaaaa ${URL}`,
+      "status 3 inactive superseded by a newer deploy",
+    ]);
+  });
+
+  test("a failed beforeStart command stops the Preview with its own reason, before firstBoot or up", async () => {
+    const fake = fakes({ migrate: exited(1) });
+
+    await deploy(deployAction(), fake.services);
+
+    expect(fake.log.slice(-4)).toEqual([
+      "docker migrate aaaaaaa",
+      "docker stop aaaaaaa",
+      "status 7 failure migrate exited 1",
+      "status 3 inactive superseded by a newer deploy",
+    ]);
+    expect(fake.log).not.toContain("docker setup aaaaaaa");
+    expect(fake.log).not.toContain("docker up aaaaaaa");
+  });
+
+  test("a failed afterHealthy command only notes it in the success, skips the phase's later commands, and logs it", async () => {
+    const fake = fakes({ warm: exited(1) });
+
+    await deploy(deployAction(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
+
+    expect(fake.log.slice(-4)).toEqual([
+      "pangolin createOrKeep 5",
+      "docker warm aaaaaaa",
+      `status 7 success deployed aaaaaaa, warm exited 1 ${URL}`,
+      "status 3 inactive superseded by a newer deploy",
+    ]);
+    expect(fake.log).not.toContain("docker notify aaaaaaa");
+    expect(fake.log).not.toContain("docker stop aaaaaaa");
+    expect(quiet[1]).toHaveBeenCalledWith(expect.stringContaining("afterHealthy: warm exited 1"));
+  });
+
+  test("an afterHealthy command that times out says so in the success", async () => {
+    const fake = fakes({ notify: { ...exited(137), timedOut: true } });
+
+    await deploy(deployAction(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
+
+    expect(fake.log).toContain(`status 7 success deployed aaaaaaa, notify timed out ${URL}`);
+    expect(fake.log).not.toContain("docker stop aaaaaaa");
   });
 
   test("a step that times out says so", async () => {
@@ -372,7 +456,7 @@ describe("deploy", () => {
     }
   });
 
-  test("a missing secret fails the seed command that needs it, its path only in the agent's log", async () => {
+  test("a missing secret fails the command that needs it, its path only in the agent's log", async () => {
     const fake = fakes();
     fake.services.readSecret = () => {
       throw new ConfigError("Can't read banki's secret preview-password in /run/secrets");
@@ -413,6 +497,19 @@ describe("confirm", () => {
     const fake = fakes();
 
     await confirm(confirmAction(), fake.services);
+
+    expect(fake.log).toEqual([
+      "docker health aaaaaaa",
+      "pangolin createOrKeep 5",
+      `status 7 success deployed aaaaaaa ${URL}`,
+      "status 3 inactive superseded by a newer deploy",
+    ]);
+  });
+
+  test("runs no lifecycle phase: the head already runs", async () => {
+    const fake = fakes();
+
+    await confirm(confirmAction(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
 
     expect(fake.log).toEqual([
       "docker health aaaaaaa",
@@ -469,6 +566,7 @@ describe("a Slug Preview's deploy", () => {
       "status 7 in_progress starting aaaaaaa",
       `docker down ${OLD_API}`,
       "docker pull aaaaaaa",
+      "docker migrate aaaaaaa",
       `email ${EMAIL}`,
       "docker setup aaaaaaa",
       "docker seed aaaaaaa",

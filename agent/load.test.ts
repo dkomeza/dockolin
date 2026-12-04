@@ -174,6 +174,18 @@ describe("loading an app", () => {
       ),
     ).toContain("no service proxy");
   });
+
+  test("is refused when a template lacks a service a lifecycle phase's command runs in", async () => {
+    const config = exampleFile(DEPLOY_CONFIG_PATH).replace(
+      "      service: api\n      command: [bun, run, banki, migrate]",
+      "      service: worker\n      command: [bun, run, banki, migrate]",
+    );
+    expect(
+      await failure(
+        loadAt(ENTRY, COMMIT_A, source({ [DEPLOY_CONFIG_PATH]: config }).repo, noRender),
+      ),
+    ).toContain("no service worker");
+  });
 });
 
 describe("the loader", () => {

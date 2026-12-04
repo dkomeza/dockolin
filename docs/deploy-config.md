@@ -83,7 +83,7 @@ its own of everything (BAN-113):
 | Its Previews network   | `<app>-previews`                                         | Internal, on its previews subnet. Each Preview's routed container joins it, and the app's Previews Newt is on it at `.2`.          |
 | Its long-lived network | `<app>-long-lived`                                       | Internal, on its long-lived subnet. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`. |
 | Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin.  |
-| Its secrets directory  | `app-secrets/<app>`                                      | The files its seed commands read: see [Seed commands](#seed-commands).                                                             |
+| Its secrets directory  | `app-secrets/<app>`                                      | The files its lifecycle phases' commands read: see [Lifecycle phases](#lifecycle-phases).                                          |
 | Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by `bootstrap`. Never in the app's secrets directory.        |
 
 The agent keeps each app's `<app>-newts` project up itself, on every loop,
@@ -109,7 +109,7 @@ What keeps the apps apart:
   resource is on. The agent makes an app's Previews' resources only on the
   app's own Previews site, whose Newt is only on the app's Previews network.
 - The agent joins none of them: it runs `docker compose exec` instead.
-- An app's seed commands read only its own directory, `app-secrets/<app>`,
+- An app's lifecycle phases read only its own directory, `app-secrets/<app>`,
   which holds none of the agent's secrets and no Newt's.
 
 `agent/isolation.test.ts` starts two apps' networks, Newts, Previews and
@@ -134,17 +134,19 @@ agent never ignores it.
 | `previews`  | one of these two | The Preview pools: see below.                                                                    |
 | `longLived` | one of these two | The long-lived installations: see below.                                                         |
 
-Every service that the config names (in `route`, `health` or a seed command)
-must be in the template it runs in.
+Every service that the config names (in `route`, `health` or a lifecycle
+phase's command) must be in the template it runs in.
 
 ### `previews`
 
-| Field      | Required | What it says                                                                                |
-| ---------- | -------- | ------------------------------------------------------------------------------------------- |
-| `template` | no       | The Preview template's path in the repo. Default `.dockolin/preview.compose.yaml`.          |
-| `seed`     | no       | Commands run on every fresh Preview, before it starts: see [Seed commands](#seed-commands). |
-| `pr`       | one of   | PR Previews: `environment`, `cap`, `idleDays`, `resources`.                                 |
-| `slug`     | the two  | Slug Previews ([ADR-0011](decisions.md)): `environment`, `cap`, `reserved`, `resources`.    |
+| Field          | Required | What it says                                                                                            |
+| -------------- | -------- | ------------------------------------------------------------------------------------------------------- |
+| `template`     | no       | The Preview template's path in the repo. Default `.dockolin/preview.compose.yaml`.                      |
+| `firstBoot`    | no       | Commands run on every fresh Preview, after `beforeStart`: see [Lifecycle phases](#lifecycle-phases).    |
+| `beforeStart`  | no       | Commands run on every deploy of a Preview, before it starts: see [Lifecycle phases](#lifecycle-phases). |
+| `afterHealthy` | no       | Commands run once a Preview is healthy and routed: see [Lifecycle phases](#lifecycle-phases).           |
+| `pr`           | one of   | PR Previews: `environment`, `cap`, `idleDays`, `resources`.                                             |
+| `slug`         | the two  | Slug Previews ([ADR-0011](decisions.md)): `environment`, `cap`, `reserved`, `resources`.                |
 
 - `environment`: the GitHub Deployments environment, such as `preview` or
   `slug-preview`. The agent creates a PR Preview's Deployments itself. An app's
@@ -173,13 +175,15 @@ must be in the template it runs in.
 
 Each environment:
 
-| Field        | Required | What it says                                                                                                                                                |
-| ------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`       | yes      | The GitHub Deployments environment, and the installation's name: project `<app>-<name>`, volume `<app>-<name>-data`. Not `newts`, nor `pr-…` or `slug-…`.   |
-| `host`       | yes      | The app's domain, or one name under it, such as `edge.<domain>`.                                                                                            |
-| `resettable` | no       | Whether a Deployment with `reset: true` in its payload clears the data and seeds it again. Needs a `seed`.                                                  |
-| `seed`       | no       | Commands run on its first boot, and after a Reset clears its data.                                                                                          |
-| `variables`  | no       | Interpolation variables for its template, such as `RELEASE: "true"`. Uppercase; none of `DOCKOLIN_…`, `COMPOSE_…`, `DOCKER_…`, `PATH`, `HOME` and the like. |
+| Field          | Required | What it says                                                                                                                                                 |
+| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`         | yes      | The GitHub Deployments environment, and the installation's name: project `<app>-<name>`, volume `<app>-<name>-data`. Not `newts`, nor `pr-…` or `slug-…`.    |
+| `host`         | yes      | The app's domain, or one name under it, such as `edge.<domain>`.                                                                                             |
+| `resettable`   | no       | Whether a Deployment with `reset: true` in its payload clears the data and runs `firstBoot` again. Needs a `firstBoot`: a `beforeStart` alone doesn't count. |
+| `firstBoot`    | no       | Commands run on its first boot, and after a Reset clears its data: see [Lifecycle phases](#lifecycle-phases).                                                |
+| `beforeStart`  | no       | Commands run on every deploy, before it starts, such as migrations.                                                                                          |
+| `afterHealthy` | no       | Commands run once its health check passes, such as warming a cache.                                                                                          |
+| `variables`    | no       | Interpolation variables for its template, such as `RELEASE: "true"`. Uppercase; none of `DOCKOLIN_…`, `COMPOSE_…`, `DOCKER_…`, `PATH`, `HOME` and the like.  |
 
 An installation's Deployment carries the images in its payload, as
 `{ sha, <service>: <digest>, … }`, with one digest for each built service. A
@@ -255,26 +259,76 @@ as banki's containers:
   Preview template, `<app>-long-lived` for a long-lived one. See
   [Each app's own networks, Newts and secrets](#each-apps-own-networks-newts-and-secrets).
 
-## Seed commands
+## Lifecycle phases
 
-A seed is a list of commands, each run in a one-off container of its service
-(`docker compose run --rm -T <service> …`), in order:
+An app runs its own commands at three points of a deploy, its lifecycle
+phases. Each sits under `previews`, and under each long-lived environment.
+Each is a list of commands, each run in a one-off container of its service
+(`docker compose run --rm -T <service> …`), in order, with a 120 s timeout. A
+phase stops at its first failing command.
+
+| Phase          | When it runs                                                                      | What its failure does                                                                                                                            |
+| -------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `beforeStart`  | On every deploy, before `up`: migrations, say.                                    | Fails the deploy, with `<name> exited <code>`: a Preview is stopped, a first boot is removed, an upgrade rolls back to its Snapshot.             |
+| `firstBoot`    | On a fresh database, after `beforeStart`: a Preview's, a first boot's, a Reset's. | Fails the deploy, the same way.                                                                                                                  |
+| `afterHealthy` | Once the health check passes: warming a cache or notifying, say.                  | Only logs. The Deployment stays `success`, its description noting it: `deployed 1a2b3c4, warm exited 1`. The phase's later commands are skipped. |
 
 ```yaml
-seed:
-  - name: setup
-    service: api
-    command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
-    stdin: { secret: preview-password }
+previews:
+  beforeStart: &migrate
+    - name: migrate
+      service: api
+      command: [bun, run, banki, migrate]
+  firstBoot:
+    - name: setup
+      service: api
+      command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
+      stdin: { secret: preview-password }
+longLived:
+  environments:
+    - name: edge
+      beforeStart: *migrate
 ```
+
+Commands shared between environments repeat, or use a YAML anchor, as
+`&migrate` and `*migrate` above.
+
+`beforeStart` always runs before `firstBoot`, so the schema exists before
+`firstBoot` writes to it. The order of each deploy:
+
+- **A Preview**: down, pull, `beforeStart`, `firstBoot`, up, health, route,
+  `afterHealthy`.
+- **An installation's first boot**: volume, pull, `beforeStart`, `firstBoot`,
+  up, health, `afterHealthy`.
+- **An installation's upgrade**: pull, stop, Snapshot, then `beforeStart`; or,
+  on a Reset, clear, `beforeStart`, `firstBoot`, and the Reset's end marked.
+  Then up, health, `afterHealthy`.
+- **A Preview's confirm**, of one already running at its head, and **a
+  rollback** run no phase. A rollback puts back the Snapshot and the previous
+  images only.
+
+A failed `afterHealthy` never stops or rolls back anything: the new version
+already serves and writes data, and a rollback to the Snapshot would drop
+those writes. Its note is `<name> exited <code>` or `<name> timed out`, after
+`deployed 1a2b3c4` or, on a Reset, `reset to 1a2b3c4`. The detail goes to the
+agent's log.
+
+The Snapshot is never a phase: it stays the agent's own. A restore must work
+even when the app's new image is the one that failed, so it never runs in an
+app's container.
 
 `{ secret: <file> }` is replaced by that file of the app's secrets directory,
 `app-secrets/<app>` in the agent's, when the command runs. It can name only a
 file of the app's own directory: never another app's, the agent's own secrets,
 or a Newt's settings. A secret in `stdin` goes nowhere else. Put real secrets
-there, never in `command`, which shows in `docker inspect` and `ps`. A failed
-command fails the deploy with `<name> exited <code>`. Without a name, a command
-is `seed 1`, `seed 2` and so on.
+there, never in `command`, which shows in `docker inspect` and `ps`. Without a
+name, a command is named by its phase and place: `firstBoot 1`,
+`beforeStart 2`, `afterHealthy 1` and so on.
+
+`seed` is what `firstBoot` was called before. A config that still has it is
+refused, with `previews.seed: seed is now firstBoot` or
+`longLived.environments[0].seed: seed is now firstBoot`, and the app is
+skipped until `main` fixes it.
 
 ## The health check
 
@@ -287,8 +341,8 @@ that was deployed, so a stale container can't pass for a new one.
 ## Snapshots
 
 Before each deploy of an installation that already has data, the agent stops
-its services and takes a Snapshot. If the migration or the health check fails,
-it restores the Snapshot and the previous images ([ADR-0017](decisions.md)). The last five
+its services and takes a Snapshot. If `beforeStart`, `up` or the health check
+fails, it restores the Snapshot and the previous images ([ADR-0017](decisions.md)). The last five
 Snapshots are kept, whatever the strategy, in `snapshots/` in the data volume.
 
 | Strategy   | Fields                                                                                                                                                                                        | What it does                                                                                                                                                                                                                        |
@@ -325,8 +379,8 @@ runs in the database of the version it rolls back to. The service:
   connections. A template whose Postgres service has no healthcheck, or
   doesn't mount `data`, is refused.
 
-A Reset drops the database and creates it empty, owned by `role`, before the
-seed runs. A Postgres major upgrade isn't something a deploy does: the new
+A Reset drops the database and creates it empty, owned by `role`, before
+`beforeStart` and `firstBoot` run. A Postgres major upgrade isn't something a deploy does: the new
 major can't start on the old one's data.
 
 ```yaml

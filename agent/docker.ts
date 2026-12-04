@@ -274,7 +274,7 @@ export const pull = (prepared: Prepared) =>
   });
 
 /**
- * The `docker compose` arguments and stdin of one seed command, its secrets
+ * The `docker compose` arguments and stdin of one lifecycle phase's command, its secrets
  * read now from the app's secrets directory. A secret in stdin goes nowhere
  * else, never into argv or an environment. Pure but for `readSecret`, so it
  * is unit-tested.
@@ -292,7 +292,7 @@ export function commandInvocation(command: Command, readSecret: ReadSecret) {
   };
 }
 
-/** One seed command, in a one-off container of its service. */
+/** One lifecycle phase's command, in a one-off container of its service. */
 export function runCommand(
   prepared: Prepared,
   invocation: { args: string[]; stdin?: string },

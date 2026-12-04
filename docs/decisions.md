@@ -44,6 +44,13 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
 - **Snapshots have strategies.** ADR-0017's Snapshot is SQLite's
   `VACUUM INTO`. An app's deploy config now picks `sqlite` or `postgres`
   ([deploy-config.md](deploy-config.md#snapshots)).
+- **Apps hook into a deploy through lifecycle phases.** ADR-0017's new images
+  migrate on their start, and banki's own agent seeded a fresh Preview or
+  Edge. Each app's deploy config now has `beforeStart` (before every `up`,
+  such as migrations), `firstBoot` (on a fresh database, what `seed` was) and
+  `afterHealthy` (once healthy, and its failure only logs), run in the app's
+  own containers. The Snapshot and its restore stay the agent's own
+  ([deploy-config.md](deploy-config.md#lifecycle-phases)).
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

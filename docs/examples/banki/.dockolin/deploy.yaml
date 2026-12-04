@@ -1,6 +1,10 @@
 # banki's deploy config: .dockolin/deploy.yaml on dkomeza/banki's main. The
 # agent reads it, and the two templates beside it, from main only, on every
 # loop. See docs/deploy-config.md for every field.
+#
+# Its lifecycle phases are ahead of banki's real config: banki has no
+# `banki migrate` yet, and its api migrates on start. Its own issue adds the
+# command and moves banki's config to these phases.
 
 domain: banki.dkomeza.com
 
@@ -26,9 +30,15 @@ health:
 
 previews:
   template: .dockolin/preview.compose.yaml
+  # On every deploy, before up: the schema, before firstBoot writes to it.
+  # Edge and Production run the same.
+  beforeStart: &migrate
+    - name: migrate
+      service: api
+      command: [bun, run, banki, migrate]
   # On every fresh Preview: the Preview's User, then the sample data. The
   # Password reaches `banki setup` on stdin only.
-  seed:
+  firstBoot:
     - name: setup
       service: api
       command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
@@ -71,9 +81,11 @@ longLived:
   environments:
     - name: edge
       host: edge.banki.dkomeza.com
-      # reset-edge.yml's Deployments clear Edge and seed it again (ADR-0007).
+      # reset-edge.yml's Deployments clear Edge and run its firstBoot again
+      # (ADR-0007).
       resettable: true
-      seed:
+      beforeStart: *migrate
+      firstBoot:
         - name: setup
           service: api
           command: [bun, run, banki, setup, --email, { secret: edge-email }, --password-stdin]
@@ -85,8 +97,9 @@ longLived:
         # Edge runs the very images Production gets, so /api/health and
         # Settings tell them apart by this, not by the build.
         RELEASE: "false"
-    # No seed: Production starts empty, for the Maintainer's Setup by hand.
+    # No firstBoot: Production starts empty, for the Maintainer's Setup by hand.
     - name: production
       host: banki.dkomeza.com
+      beforeStart: *migrate
       variables:
         RELEASE: "true"

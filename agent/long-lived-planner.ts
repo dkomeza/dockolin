@@ -88,8 +88,9 @@ export type LongLivedAction = InLongLivedPool<
        */
       volume: "missing" | "own" | "kept";
       /**
-       * A Reset (see {@link isReset}): the data volume is cleared, then
-       * seeded, after its Snapshot. Only on a `resettable` environment.
+       * A Reset (see {@link isReset}): the data volume is cleared after its
+       * Snapshot, then beforeStart and firstBoot run. Only on a `resettable`
+       * environment.
        */
       reset: boolean;
       /** The newest `success` Deployment's images, to roll back to, if there is one. */

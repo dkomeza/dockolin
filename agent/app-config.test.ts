@@ -46,6 +46,11 @@ const longLived = (
 const postgres = (snapshot: Record<string, unknown> = {}) =>
   longLived({}, { strategy: "postgres", service: "db", database: "app", ...snapshot });
 
+/** A lifecycle phase of one command, named `name`, with a secret in its argv and its stdin. */
+const phaseCommand = (name: string) => [
+  { name, service: "web", command: ["x", { secret: "token" }], stdin: { secret: "password" } },
+];
+
 const refusal = (value: unknown) => {
   try {
     checkDeployConfig(value);
@@ -175,8 +180,11 @@ describe("the deploy config", () => {
       cap: 9,
       reserved: ["runner"],
     });
-    expect(config.previews?.seed.map((command) => command.name)).toEqual(["setup", "seed"]);
-    expect(config.previews?.seed[0]?.stdin).toEqual({ secret: "preview-password" });
+    expect(config.previews?.firstBoot.map((command) => command.name)).toEqual(["setup", "seed"]);
+    expect(config.previews?.firstBoot[0]?.stdin).toEqual({ secret: "preview-password" });
+    expect(config.previews?.beforeStart.map((command) => command.command)).toEqual([
+      ["bun", "run", "banki", "migrate"],
+    ]);
     expect(config.longLived?.snapshot).toEqual({
       strategy: "sqlite",
       database: "banki.db",
@@ -186,11 +194,12 @@ describe("the deploy config", () => {
       config.longLived?.environments.map((environment) => [
         environment.name,
         environment.resettable,
-        environment.seed.length,
+        environment.beforeStart.map((command) => command.name),
+        environment.firstBoot.length,
       ]),
     ).toEqual([
-      ["edge", true, 2],
-      ["production", false, 0],
+      ["edge", true, ["migrate"], 2],
+      ["production", false, ["migrate"], 0],
     ]);
     expect(config.longLived?.environments[1]?.variables).toEqual({ RELEASE: "true" });
   });
@@ -200,7 +209,9 @@ describe("the deploy config", () => {
 
     expect(config.previews).toEqual({
       template: DEFAULT_TEMPLATES.preview,
-      seed: [],
+      firstBoot: [],
+      beforeStart: [],
+      afterHealthy: [],
       pr: { environment: "preview", cap: 3, idleDays: 2, resources: {} },
       slug: undefined,
     });
@@ -301,19 +312,99 @@ describe("the deploy config", () => {
     );
   });
 
-  test("refuses a seed whose secret is a path, so it names only its app's own files", () => {
-    const seed = [{ service: "web", command: ["x"], stdin: { secret: "../github-app-key" } }];
-    expect(refusal({ ...minimal(), previews: { ...minimal().previews, seed } })).toContain(
-      "previews.seed[0].stdin.secret",
+  test("refuses a command whose secret is a path, so it names only its app's own files", () => {
+    const firstBoot = [{ service: "web", command: ["x"], stdin: { secret: "../github-app-key" } }];
+    expect(refusal({ ...minimal(), previews: { ...minimal().previews, firstBoot } })).toContain(
+      "previews.firstBoot[0].stdin.secret",
     );
   });
 
-  test("names an unnamed seed command by its place, for its failure's description", () => {
+  test("takes each lifecycle phase under previews and under each long-lived environment", () => {
+    const phases = {
+      firstBoot: phaseCommand("seed"),
+      beforeStart: phaseCommand("migrate"),
+      afterHealthy: phaseCommand("warm"),
+    };
+    const config = checkDeployConfig({
+      ...longLived(phases),
+      previews: { ...minimal().previews, ...phases },
+    });
+    for (const found of [config.previews, config.longLived?.environments[0]]) {
+      expect(found?.firstBoot.map((each) => each.name)).toEqual(["seed"]);
+      expect(found?.beforeStart.map((each) => each.name)).toEqual(["migrate"]);
+      expect(found?.afterHealthy.map((each) => each.name)).toEqual(["warm"]);
+      expect(found?.afterHealthy[0]).toEqual({
+        name: "warm",
+        service: "web",
+        command: ["x", { secret: "token" }],
+        stdin: { secret: "password" },
+      });
+    }
+  });
+
+  test("names an unnamed command by its phase and place, for its failure's description", () => {
+    const unnamed = [
+      { service: "web", command: ["x"] },
+      { service: "web", command: ["y"] },
+    ];
+    const previews = checkDeployConfig({
+      ...minimal(),
+      previews: {
+        ...minimal().previews,
+        firstBoot: unnamed,
+        beforeStart: unnamed,
+        afterHealthy: unnamed,
+      },
+    }).previews;
+    expect(previews?.firstBoot.map((command) => command.name)).toEqual([
+      "firstBoot 1",
+      "firstBoot 2",
+    ]);
+    expect(previews?.beforeStart.map((command) => command.name)).toEqual([
+      "beforeStart 1",
+      "beforeStart 2",
+    ]);
+    expect(previews?.afterHealthy.map((command) => command.name)).toEqual([
+      "afterHealthy 1",
+      "afterHealthy 2",
+    ]);
+  });
+
+  test("refuses seed anywhere, naming the key that took its place", () => {
     const seed = [{ service: "web", command: ["x"] }];
-    expect(
-      checkDeployConfig({ ...minimal(), previews: { ...minimal().previews, seed } }).previews
-        ?.seed[0]?.name,
-    ).toBe("seed 1");
+    expect(refusal({ ...minimal(), previews: { ...minimal().previews, seed } })).toBe(
+      "previews.seed: seed is now firstBoot",
+    );
+    expect(refusal(longLived({ seed }))).toBe(
+      "longLived.environments[0].seed: seed is now firstBoot",
+    );
+  });
+
+  test("takes commands shared between environments through a YAML anchor", () => {
+    const config = parseDeployConfig(`
+domain: app.example.com
+services:
+  web: { image: ghcr.io/someone/app-web }
+route: { service: web, port: 3000 }
+health: { service: web, command: [wget, -qO-, http://localhost:3000/health] }
+previews:
+  beforeStart: &migrate
+    - name: migrate
+      service: web
+      command: [app, migrate]
+  pr: { environment: preview, cap: 3, idleDays: 2 }
+longLived:
+  snapshot: { strategy: sqlite, database: app.db }
+  environments:
+    - name: edge
+      host: edge.app.example.com
+      beforeStart: *migrate
+`);
+    const migrate = [
+      { name: "migrate", service: "web", command: ["app", "migrate"], stdin: undefined },
+    ];
+    expect(config.previews?.beforeStart).toEqual(migrate);
+    expect(config.longLived?.environments[0]?.beforeStart).toEqual(migrate);
   });
 
   test("refuses a template path that leaves the repo", () => {
@@ -352,8 +443,13 @@ describe("the deploy config", () => {
     expect(refusal(longLived({ name: "newts-2" }))).toBe("accepted");
   });
 
-  test("refuses a Reset with nothing to seed after it", () => {
-    expect(refusal(longLived({ resettable: true }))).toContain("needs a seed");
+  test("refuses a Reset with no firstBoot to run after it: a beforeStart alone doesn't count", () => {
+    const beforeStart = [{ service: "web", command: ["migrate"] }];
+    expect(refusal(longLived({ resettable: true }))).toContain("needs a firstBoot");
+    expect(refusal(longLived({ resettable: true, beforeStart }))).toContain("needs a firstBoot");
+    expect(
+      refusal(longLived({ resettable: true, firstBoot: [{ service: "web", command: ["seed"] }] })),
+    ).toBe("accepted");
   });
 
   test("refuses a variable that would stand in for one of the agent's", () => {

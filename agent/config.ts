@@ -7,9 +7,9 @@ import { type AppEntry, AppConfigError, parseAppList } from "./app-config";
 // of them is in its environment in `docker inspect`, and the GitHub App's ID
 // and the Pangolin org, which aren't secret, from its environment. All of it
 // is written by `bootstrap`, outside the clone. Each app's own secrets (its
-// seed's Email and Password, say) are files in its own directory,
+// firstBoot's Email and Password, say) are files in its own directory,
 // `app-secrets/<name>`, and its Newts' settings are `newts/<name>-….env`,
-// which no app's seed can read (BAN-113). Everything else about an app comes
+// which no app's lifecycle phase can read (BAN-113). Everything else about an app comes
 // from its deploy config, on its `main` (app-config.ts).
 
 const SECRETS_DIR = (process.env.SECRETS_DIR ?? "/run/secrets").replace(/\/+$/, "");

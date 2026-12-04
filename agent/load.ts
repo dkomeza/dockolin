@@ -5,6 +5,8 @@ import {
   DEPLOY_CONFIG_PATH,
   type DeployConfig,
   parseDeployConfig,
+  PHASES,
+  type Phases,
 } from "./app-config";
 import { noDigests, previewInjection, previewVariables } from "./docker";
 import { longLivedInjection, longLivedVariables } from "./long-lived-docker";
@@ -87,7 +89,7 @@ export async function loadAt(
     app.previewTemplate = await template(config.previews.template, "preview", [
       config.route.service,
       config.health.service,
-      ...config.previews.seed.map((command) => command.service),
+      ...phaseServices(config.previews),
     ]);
   }
   if (config.longLived !== undefined) {
@@ -95,9 +97,7 @@ export async function loadAt(
     app.longLivedTemplate = await template(config.longLived.template, "long-lived", [
       config.health.service,
       ...(snapshot.strategy === "postgres" ? [snapshot.service] : []),
-      ...config.longLived.environments.flatMap((environment) =>
-        environment.seed.map((command) => command.service),
-      ),
+      ...config.longLived.environments.flatMap(phaseServices),
     ]);
   }
 
@@ -133,6 +133,10 @@ export async function loadAt(
   }
   return app;
 }
+
+/** The services every lifecycle phase's commands run in, which the template must have. */
+const phaseServices = (phases: Phases) =>
+  PHASES.flatMap((phase) => phases[phase].map((command) => command.service));
 
 /** A sample key of each Preview pool the config has. */
 const previewKeys = (config: DeployConfig) => [

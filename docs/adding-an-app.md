@@ -135,11 +135,11 @@ Run `bootstrap` again:
 Press Enter for every value it already has. For the new app, it makes
 `app-secrets/pop` and asks for the Newt ID and secret of each of its two
 sites. It writes them to `newts/pop-previews.env` and
-`newts/pop-long-lived.env`, which none of the app's seed commands can read.
+`newts/pop-long-lived.env`, which none of the app's lifecycle phases can read.
 
 ## 6. Its secrets
 
-The files that the app's seed commands name as `{ secret: <file> }`, such as a
+The files that the app's lifecycle phases name as `{ secret: <file> }`, such as a
 Preview User's Email and Password, go in `app-secrets/pop`. `bootstrap` writes
 only banki's. Write the app's by hand, as the user who owns the secrets
 directory, without echoing the value:
@@ -151,10 +151,10 @@ read -r -s -p "preview-password: " value && echo
 unset value
 ```
 
-Keep the file `0600`. The agent reads an app's secret each time a seed command
-runs, so a changed file applies from the next deploy, without a restart. Put only
-files there that the app's containers may see: any of its seed commands can
-name any of them.
+Keep the file `0600`. The agent reads an app's secret each time a command
+that names it runs, so a changed file applies from the next deploy, without a restart. Put only
+files there that the app's containers may see: any of its lifecycle phases'
+commands can name any of them.
 
 ## 7. Restart the agent
 

@@ -57,7 +57,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # Its own clone of the agent repo's `main`, which only it writes to.
       - banki-preview-src:/src
-      # Each app's own secrets, in app-secrets/<app>: its seed commands read
+      # Each app's own secrets, in app-secrets/<app>: its lifecycle phases read
       # only their own app's. None of the agent's is in there, so no deploy
       # config can hand them to its containers. bootstrap makes the
       # directories, and a missing one stops the agent from starting.
@@ -69,7 +69,7 @@ services:
       # Each app's Newts' settings, newts/<app>-previews.env and
       # newts/<app>-long-lived.env, which Compose reads in here when the
       # agent brings the app's Newts up (agent/newts.ts). Never in an app's
-      # secrets directory, so no seed command can read them.
+      # secrets directory, so no lifecycle phase can read them.
       - type: bind
         source: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newts
         target: /run/secrets/newts

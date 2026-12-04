@@ -1,4 +1,5 @@
 import type { App, ReadSecret } from "./app";
+import type { Command, Phase } from "./app-config";
 import {
   AGENT_ERROR,
   check,
@@ -6,7 +7,9 @@ import {
   DeployFailure,
   errorText,
   notUpOf,
-  runSeed,
+  runAfterHealthy,
+  runPhase,
+  withNote,
 } from "./deploy";
 import type { Prepared } from "./docker";
 import type { GitHub } from "./github";
@@ -19,17 +22,20 @@ import { RESTORE_UNFINISHED_EXIT } from "./snapshot";
 // One deploy of a long-lived installation (ADR-0017), such as an app's Edge
 // or Production, start to finish. Unlike a Preview's, it keeps the
 // installation's data: its services are stopped, a Snapshot taken, and the
-// new images migrate the data on their start. A failure restores the
-// Snapshot and the previous images, or, when even that fails, leaves every
-// service stopped. The Snapshot is the strategy's the deploy config picks
+// new images started on it, after the app's beforeStart, such as migrations.
+// A failure restores the Snapshot and the previous images, or, when even
+// that fails, leaves every service stopped. The Snapshot is the strategy's the deploy config picks
 // (BAN-112): with `postgres`, the database keeps running while the rest of
 // the app is stopped, as its Snapshot is taken from it. A restore that
 // didn't finish blocks every deploy after it, leaving the installation
 // stopped. A Reset of a resettable one clears the data after its Snapshot,
-// and seeds it again, as a first boot does. It blocks the loop like a
-// Preview's, with a timeout on each step, and its
-// Deployment's description is one of a few fixed, short reasons, the detail
-// going to the agent's log.
+// and runs its firstBoot again, as a first boot does. The app's own
+// lifecycle phases run at fixed points: beforeStart before every `up`,
+// firstBoot after it on an empty database, and afterHealthy once the health
+// check passes. A rollback runs none: it puts back the Snapshot and the
+// previous images only. It blocks the loop like a Preview's, with a timeout
+// on each step, and its Deployment's description is one of a few fixed,
+// short reasons, the detail going to the agent's log.
 
 export type LongLivedDeployAction = Extract<LongLivedAction, { kind: "deploy" }>;
 
@@ -113,10 +119,19 @@ export async function deployLongLived(
     restoreUnfinished: false,
   };
   let reason: string | undefined;
+  let note: string | undefined;
   try {
     await (firstBoot
       ? bootSteps(action, target, prepared, services, progress)
       : upgradeSteps(action, target, prepared, services, progress));
+    // Not in start(), which a rollback runs too. The new version serves from
+    // here on, so a failure only notes it in the success.
+    note = await runAfterHealthy(
+      phaseOf(services.app, environment, "afterHealthy"),
+      prepared,
+      services,
+      name,
+    );
   } catch (error) {
     if (error instanceof DeployFailure) {
       reason = error.reason;
@@ -127,9 +142,9 @@ export async function deployLongLived(
   }
 
   if (reason === undefined) {
-    const done = progress.reset ? "reset to" : "deployed";
-    console.log(`${name}: ${done} ${shortSha(sha)} at ${url}`);
-    await services.github.setStatus(deploymentId, "success", `${done} ${shortSha(sha)}`, url);
+    const done = withNote(`${progress.reset ? "reset to" : "deployed"} ${shortSha(sha)}`, note);
+    console.log(`${name}: ${done} at ${url}`);
+    await services.github.setStatus(deploymentId, "success", done, url);
     await tidy(action, prepared, services, progress);
     return;
   }
@@ -168,9 +183,9 @@ function hostOf(app: App, environment: string): string {
 
 /**
  * A first boot: a fresh data volume, labelled with this Deployment, then the
- * environment's seed, if it has one, such as an Edge's first User and sample
- * data (ADR-0007). One without, such as a Production, starts empty, for its
- * owner's setup by hand.
+ * environment's beforeStart and its firstBoot, if it has one, such as an
+ * Edge's first User and sample data (ADR-0007). One without, such as a
+ * Production, starts empty, for its owner's setup by hand.
  */
 async function bootSteps(
   action: LongLivedDeployAction,
@@ -198,26 +213,39 @@ async function bootSteps(
   progress.ownsVolume = true;
   check(await run.pull(prepared), "pull", "couldn't pull the images");
 
-  await seed(target, prepared, services);
+  await freshDatabase(target, prepared, services);
   await start(prepared, target.sha, services);
 }
 
-/** The environment's seed commands, on an empty database: a first boot's, or a Reset's. */
-const seed = (target: LongLivedTarget, prepared: Prepared, services: LongLivedServices) =>
-  runSeed(
-    services.app.config.longLived?.environments.find((each) => each.name === target.environment)
-      ?.seed ?? [],
-    prepared,
-    services,
-  );
+/** The environment's commands of one lifecycle phase. */
+const phaseOf = (app: App, environment: string, phase: Phase): Command[] =>
+  app.config.longLived?.environments.find((each) => each.name === environment)?.[phase] ?? [];
+
+/** The environment's beforeStart, on the deploy's new images, before `up`. */
+const beforeStart = (target: LongLivedTarget, prepared: Prepared, services: LongLivedServices) =>
+  runPhase(phaseOf(services.app, target.environment, "beforeStart"), prepared, services);
+
+/**
+ * An empty database's phases, a first boot's or a Reset's: beforeStart, so
+ * the schema exists, then firstBoot, which writes to it.
+ */
+async function freshDatabase(
+  target: LongLivedTarget,
+  prepared: Prepared,
+  services: LongLivedServices,
+) {
+  await beforeStart(target, prepared, services);
+  await runPhase(phaseOf(services.app, target.environment, "firstBoot"), prepared, services);
+}
 
 /**
  * Any later deploy: the running api stopped, so the Snapshot holds every
- * write the old version made, then the new images, which migrate on start.
- * A Reset clears the database after the Snapshot, then sets it up and seeds
- * it on the new images. One a restart cut short is finished by the next
- * deploy, a retry or a newer push, which the Snapshot's take tells: it keeps
- * the Snapshot from before the Reset, and clears, sets up and seeds again.
+ * write the old version made, then the environment's beforeStart, such as
+ * its migrations, and the new images. A Reset clears the database after the
+ * Snapshot, then runs beforeStart and firstBoot on the new images. One a
+ * restart cut short is finished by the next deploy, a retry or a newer push,
+ * which the Snapshot's take tells: it keeps the Snapshot from before the
+ * Reset, and clears and runs both again.
  */
 async function upgradeSteps(
   action: LongLivedDeployAction,
@@ -248,13 +276,18 @@ async function upgradeSteps(
       "clear",
       "couldn't clear the database",
     );
-    await seed(target, prepared, services);
+    await freshDatabase(target, prepared, services);
     check(await run.snapshot(target, prepared, ["seeded"]), "seeded", "couldn't end the Reset");
+  } else {
+    await beforeStart(target, prepared, services);
   }
   await start(prepared, target.sha, services);
 }
 
-/** `up --wait`, then the health check of `sha`, the commit `prepared` runs. */
+/**
+ * `up --wait`, then the health check of `sha`, the commit `prepared` runs.
+ * A deploy's and a rollback's both, so it runs no lifecycle phase.
+ */
 async function start(prepared: Prepared, sha: string, services: LongLivedServices) {
   const { app } = services;
   const up = await services.docker.up(prepared);

@@ -58,7 +58,7 @@ const snapshotFile = (dataDir: string, strategy: Strategy, deploymentId: number)
   join(dataDir, snapshotPath(strategy, deploymentId));
 
 /**
- * The Reset mark: while a Reset's database is cleared and not yet seeded, it
+ * The Reset mark: while a Reset's database is cleared and its firstBoot not yet run, it
  * holds the ID of the Snapshot taken before the Reset. It lives in the volume,
  * not in GitHub, so whichever Deployment comes next, a retry or a newer push,
  * finishes the Reset from that Snapshot.
@@ -213,7 +213,7 @@ export function prune(dataDir: string, strategy: Strategy, keep = KEEP_SNAPSHOTS
 }
 
 /**
- * A Reset's start, with the app stopped, so the next seed starts on an empty
+ * A Reset's start, with the app stopped, so the next firstBoot starts on an empty
  * database. First it marks the Reset under way, from the Snapshot
  * `deploymentId` took, unless one already is: a Reset cut short keeps the
  * Snapshot it started from, and clears again. With `sqlite`, it deletes the
@@ -232,7 +232,7 @@ export function clear(dataDir: string, deploymentId: number, strategy: Strategy)
   for (const suffix of ["", "-wal", "-shm"]) rmSync(`${file}${suffix}`, { force: true });
 }
 
-/** Ends a Reset once its database is set up and seeded: the next take is of it again. */
+/** Ends a Reset once its beforeStart and firstBoot ran: the next take is of it again. */
 export function seeded(dataDir: string): void {
   rmSync(resetMark(dataDir), { force: true });
 }
