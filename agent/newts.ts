@@ -5,7 +5,14 @@ import { failure } from "./docker";
 import { newtsNames } from "./naming";
 import { parseJson } from "./parse";
 import { run } from "./run";
-import { assignableRange, type DockerNetwork, newtAddress, parseNetworks } from "./subnets";
+import {
+  assignableRange,
+  type DockerNetwork,
+  newtAddress,
+  parseNetworks,
+  type Subnets,
+  subnetsFor,
+} from "./subnets";
 import { writeRendered } from "./template";
 
 // Each app's two networks and two Newts (BAN-113), which the agent keeps up
@@ -133,4 +140,53 @@ export async function networksOnServer(): Promise<DockerNetwork[]> {
   });
   if (result.exitCode !== 0) throw new Error(`docker network inspect ${failure(result)}`);
   return parseNetworks(parseJson(result.stdout, "docker network inspect"));
+}
+
+/** What a loop brings apps' networks up with: Docker in the agent, fakes in tests. */
+export type NetworksDeps = {
+  /** Every Docker network on the server: {@link networksOnServer} in the agent. */
+  listNetworks: () => Promise<DockerNetwork[]>;
+  /** Brings up `<app>-newts` on its subnets: {@link ensureNewts} in the agent. */
+  ensureNewts: (entry: NewtsEntry) => Promise<void>;
+  log: (line: string) => void;
+};
+
+/** An app's subnets, with its networks and Newts up, or why its deploys wait this loop. */
+export type AppNetworks = { subnets: Subnets } | { waits: string };
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * One loop's networks (BAN-120). Lists Docker's networks once, then gives,
+ * app by app, the app's subnets (subnets.ts's subnetsFor) with its
+ * `<app>-newts` brought up on them. Every block picked goes in the loop's
+ * claimed blocks before `up`, so no later app this loop gets it, even when
+ * that `up` fails. A new network is logged only once `up` made it. When
+ * Docker's networks can't be listed, every app waits this loop.
+ */
+export async function loopNetworks(
+  deps: NetworksDeps,
+): Promise<(app: string) => Promise<AppNetworks>> {
+  const networks = await deps.listNetworks().catch((error: unknown) => errorText(error));
+  const claimed: string[] = [];
+  return async (app) => {
+    try {
+      if (typeof networks === "string") {
+        throw new Error(`couldn't list Docker's networks: ${networks}`);
+      }
+      const { subnets, picked } = subnetsFor(app, networks, claimed);
+      claimed.push(subnets.previews, subnets.longLived);
+      await deps.ensureNewts({ name: app, subnets });
+      const names = newtsNames(app);
+      const nameOf = { previews: names.previewsNetwork, longLived: names.longLivedNetwork };
+      for (const kind of picked) {
+        deps.log(`${app}: made ${nameOf[kind]} on ${subnets[kind]}, a block of its own`);
+      }
+      return { subnets };
+    } catch (error) {
+      return {
+        waits: `${app}: couldn't bring up its networks and Newts, so its deploys wait: ${errorText(error)}`,
+      };
+    }
+  };
 }
