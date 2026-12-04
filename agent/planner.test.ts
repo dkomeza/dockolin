@@ -72,7 +72,7 @@ const project = (
   ...overrides,
 });
 
-/** What a leftover from a failed seed looks like: a volume and a network, no containers. */
+/** What a leftover from a failed firstBoot looks like: a volume and a network, no containers. */
 const leftover = (prNumber: number): DockerProject =>
   project(prNumber, { api: "missing", web: "missing" });
 

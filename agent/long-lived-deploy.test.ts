@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { App } from "./app";
+import type { Phases } from "./app-config";
 import { ConfigError } from "./config";
 import { HEALTH_ATTEMPTS } from "./deploy";
-import type { Prepared } from "./docker";
+import type { Invocation, Prepared } from "./docker";
 import { deployLongLived, type LongLivedDeployAction } from "./long-lived-deploy";
 import type { Installation, LongLivedTarget, SnapshotCommand } from "./long-lived-docker";
 import type { RunResult } from "./run";
@@ -32,6 +33,28 @@ function postgresApp(): App {
   });
 }
 
+/** banki with Edge's lifecycle phases changed. */
+function withEdgePhases(phases: Partial<Phases>): App {
+  const app = exampleApp();
+  const longLived = app.config.longLived;
+  if (longLived === undefined) throw new Error("banki's example has no longLived");
+  app.config.longLived = {
+    ...longLived,
+    environments: longLived.environments.map((environment) =>
+      environment.name === "edge" ? { ...environment, ...phases } : environment,
+    ),
+  };
+  return app;
+}
+
+/** An afterHealthy of two commands, `warm` then `notify`. */
+const AFTER_HEALTHY = withEdgePhases({
+  afterHealthy: [
+    { name: "warm", service: "api", command: ["bun", "run", "warm"], stdin: undefined },
+    { name: "notify", service: "api", command: ["bun", "run", "notify"], stdin: undefined },
+  ],
+});
+
 // A deploy of banki's Edge or Production against fakes of Docker and GitHub that record
 // every call in one log, in order, so a test reads exactly what the agent did
 // to the installation and its data, and what the Deployment ended up saying.
@@ -55,22 +78,8 @@ const exited = (exitCode: number): RunResult => ({
 });
 const healthy = (commit: string) => ok(JSON.stringify({ status: "ok", database: "ok", commit }));
 
-type Step =
-  | "down"
-  | "pull"
-  | "setup"
-  | "seed"
-  | "up"
-  | "health"
-  | "stop"
-  | "volume create"
-  | "volume rm"
-  | "snapshot take"
-  | "snapshot restore"
-  | "snapshot prune"
-  | "snapshot clear"
-  | "snapshot seeded"
-  | "image rm";
+/** A Docker step, or a lifecycle phase's command by its name, such as `migrate` or `setup`. */
+type Step = string;
 
 const short = (target: LongLivedTarget) => `${target.environment} ${target.sha.slice(0, 7)}`;
 
@@ -84,7 +93,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
   // Each Snapshot command, with the commit of the rendered file it ran in.
   const snapshotsIn: string[] = [];
   const setups: { email: string; password: string }[] = [];
-  const invocations: { args: string[]; stdin?: string }[] = [];
+  const invocations: Invocation[] = [];
   const queues = new Map<Step, RunResult[]>();
   // Each rendered file, by the target it was prepared from.
   const prepared = new Map<Prepared, LongLivedTarget>();
@@ -121,11 +130,7 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
       },
       down: (file: Prepared) => result("down", short(targetOf(file))),
       pull: (file: Prepared) => result("pull", short(targetOf(file))),
-      runCommand: (
-        file: Prepared,
-        invocation: { args: string[]; stdin?: string },
-        name: string,
-      ) => {
+      runCommand: (file: Prepared, invocation: Invocation, name: string) => {
         invocations.push(invocation);
         if (name === "setup") {
           setups.push({
@@ -133,8 +138,10 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
             password: invocation.stdin?.trim() ?? "",
           });
         }
-        return result(name === "setup" ? "setup" : "seed", short(targetOf(file)));
+        return result(name, short(targetOf(file)));
       },
+      removeContainer: (container: string) => result("rm", container),
+      removeOneOffs: (file: Prepared) => result("one-offs rm", targetOf(file).environment),
       up: (file: Prepared) => result("up", short(targetOf(file))),
       health: (file: Prepared) => {
         const target = targetOf(file);
@@ -181,6 +188,10 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
   };
 }
 
+/** The `banki setup` invocation, which takes the Password on stdin. */
+const setupOf = (invocations: { args: string[]; stdin?: string }[]) =>
+  invocations.find((invocation) => invocation.args.includes("setup"));
+
 const deployAction = (overrides: Partial<LongLivedDeployAction> = {}): LongLivedDeployAction => ({
   pool: "long-lived",
   environment: "edge",
@@ -220,6 +231,7 @@ describe("a deploy that keeps the data", () => {
       "docker pull edge aaaaaaa",
       "docker stop edge",
       "docker snapshot take edge 9",
+      "docker migrate edge aaaaaaa",
       "docker up edge aaaaaaa",
       "docker health edge aaaaaaa",
       `status 9 success deployed aaaaaaa ${EDGE_URL}`,
@@ -236,7 +248,7 @@ describe("a deploy that keeps the data", () => {
     expect(log).toContain("status 9 success deployed aaaaaaa https://banki.dkomeza.com");
   });
 
-  test("never sets up or seeds an installation that keeps its data, and never removes its volume", async () => {
+  test("never runs firstBoot on an installation that keeps its data, and never removes its volume", async () => {
     const { log, services } = fakes({ up: [exited(1)] });
 
     await deployLongLived(deployAction(), services);
@@ -257,8 +269,10 @@ describe("a deploy that keeps the data", () => {
       "docker pull edge aaaaaaa",
       "docker stop edge",
       "docker snapshot take edge 9",
+      "docker migrate edge aaaaaaa",
       "docker up edge aaaaaaa",
       "docker health edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker snapshot restore edge 9",
       "docker up edge bbbbbbb",
@@ -269,13 +283,14 @@ describe("a deploy that keeps the data", () => {
 });
 
 describe("a failed deploy", () => {
-  test("a failed migration restores the Snapshot and the previous images, and says so", async () => {
+  test("a failed up restores the Snapshot and the previous images, and says so", async () => {
     const { log, services } = fakes({ up: [exited(1), ok()] });
 
     await deployLongLived(deployAction(), services);
 
-    expect(log.slice(4)).toEqual([
+    expect(log.slice(5)).toEqual([
       "docker up edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker snapshot restore edge 9",
       "docker up edge bbbbbbb",
@@ -318,6 +333,7 @@ describe("a failed deploy", () => {
     expect(log).toEqual([
       "status 9 in_progress starting aaaaaaa",
       "docker pull edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker up edge bbbbbbb",
       "docker health edge bbbbbbb",
@@ -340,10 +356,12 @@ describe("a failed deploy", () => {
 
     await deployLongLived(deployAction(), services);
 
-    expect(log.slice(4)).toEqual([
+    expect(log.slice(5)).toEqual([
       "docker up edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker snapshot restore edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, restore failed, stopped",
     ]);
@@ -354,9 +372,10 @@ describe("a failed deploy", () => {
 
     await deployLongLived(deployAction(), services);
 
-    expect(log.slice(-4)).toEqual([
+    expect(log.slice(-5)).toEqual([
       "docker up edge bbbbbbb",
       "docker health edge bbbbbbb",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, rollback failed, stopped",
     ]);
@@ -367,10 +386,12 @@ describe("a failed deploy", () => {
 
     await deployLongLived(deployAction({ rollbackTo: undefined }), services);
 
-    expect(log.slice(4)).toEqual([
+    expect(log.slice(5)).toEqual([
       "docker up edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker snapshot restore edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, rollback failed, stopped",
     ]);
@@ -405,6 +426,7 @@ describe("a restore that didn't finish", () => {
       "docker pull edge aaaaaaa",
       "docker stop edge",
       "docker snapshot take edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure an earlier restore didn't finish, stopped",
     ]);
@@ -437,6 +459,7 @@ describe("with the postgres strategy", () => {
       "docker pull edge aaaaaaa",
       "docker stop edge but db",
       "docker snapshot take edge 9",
+      "docker migrate edge aaaaaaa",
       "docker up edge aaaaaaa",
       "docker health edge aaaaaaa",
       `status 9 success deployed aaaaaaa ${EDGE_URL}`,
@@ -446,13 +469,14 @@ describe("with the postgres strategy", () => {
     expect(snapshotsIn).toEqual(["take edge aaaaaaa", "prune edge aaaaaaa"]);
   });
 
-  test("a failed migration restores the dump into the previous version's database, and starts the previous images", async () => {
+  test("a failed up restores the dump into the previous version's database, and starts the previous images", async () => {
     const { log, snapshotsIn, services } = fakes({ up: [exited(1), ok()] }, app);
 
     await deployLongLived(deployAction(), services);
 
-    expect(log.slice(4)).toEqual([
+    expect(log.slice(5)).toEqual([
       "docker up edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge but db",
       "docker snapshot restore edge 9",
       "docker up edge bbbbbbb",
@@ -485,8 +509,9 @@ describe("with the postgres strategy", () => {
 
     await deployLongLived(deployAction(), services);
 
-    expect(log.slice(-3)).toEqual([
+    expect(log.slice(-4)).toEqual([
       "docker snapshot restore edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, restore failed, stopped",
     ]);
@@ -498,24 +523,26 @@ describe("with the postgres strategy", () => {
 
     await deployLongLived(deployAction({ rollbackTo: undefined }), services);
 
-    expect(log.slice(-3)).toEqual([
+    expect(log.slice(-4)).toEqual([
       "docker snapshot restore edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, rollback failed, stopped",
     ]);
     expect(snapshotsIn.at(-1)).toBe("restore edge aaaaaaa");
   });
 
-  test("a Reset clears the database with it running, then seeds", async () => {
+  test("a Reset clears the database with it running, then runs beforeStart and firstBoot", async () => {
     const { log, services } = fakes({}, app);
 
     await deployLongLived(deployAction({ reset: true }), services);
 
-    expect(log.slice(1, 8)).toEqual([
+    expect(log.slice(1, 9)).toEqual([
       "docker pull edge aaaaaaa",
       "docker stop edge but db",
       "docker snapshot take edge 9",
       "docker snapshot clear edge 9",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker snapshot seeded edge",
@@ -524,7 +551,7 @@ describe("with the postgres strategy", () => {
 });
 
 describe("a first boot", () => {
-  test("on Edge, creates the volume, sets up with the Password on stdin only, seeds, and starts", async () => {
+  test("on Edge, creates the volume, migrates, sets up with the Password on stdin only, seeds, and starts", async () => {
     const { log, setups, invocations, services } = fakes();
 
     await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
@@ -533,6 +560,7 @@ describe("a first boot", () => {
       "status 9 in_progress starting aaaaaaa",
       "docker volume create edge 9",
       "docker pull edge aaaaaaa",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker up edge aaaaaaa",
@@ -541,14 +569,14 @@ describe("a first boot", () => {
       `docker image rm ${STALE}`,
     ]);
     expect(setups).toEqual([{ email: EMAIL, password: PASSWORD }]);
-    // The real invocation, from Edge's seed in the deploy config: the
+    // The real invocation, from Edge's firstBoot in the deploy config: the
     // Password goes in on stdin, never in argv.
     expect(invocations.every((invocation) => !invocation.args.includes(PASSWORD))).toBe(true);
-    expect(invocations[0]?.args).toContain("--password-stdin");
-    expect(invocations[0]?.stdin).toBe(`${PASSWORD}\n`);
+    expect(setupOf(invocations)?.args).toContain("--password-stdin");
+    expect(setupOf(invocations)?.stdin).toBe(`${PASSWORD}\n`);
   });
 
-  test("on Production, neither sets up nor seeds: it starts empty for the Maintainer's Setup", async () => {
+  test("on Production, migrates but has no firstBoot: it starts empty for the Maintainer's Setup", async () => {
     const { log, setups, services } = fakes();
 
     await deployLongLived(
@@ -560,6 +588,7 @@ describe("a first boot", () => {
       "status 9 in_progress starting aaaaaaa",
       "docker volume create production 9",
       "docker pull production aaaaaaa",
+      "docker migrate production aaaaaaa",
       "docker up production aaaaaaa",
       "docker health production aaaaaaa",
       "status 9 success deployed aaaaaaa https://banki.dkomeza.com",
@@ -632,7 +661,7 @@ const reset = (overrides: Partial<LongLivedDeployAction> = {}) =>
   deployAction({ reset: true, ...overrides });
 
 describe("a Reset of Edge", () => {
-  test("on a kept volume, stops, takes the Snapshot, clears, sets up with the Password on stdin only, seeds, and starts", async () => {
+  test("on a kept volume, stops, takes the Snapshot, clears, migrates, sets up with the Password on stdin only, seeds, and starts", async () => {
     const { log, setups, invocations, services } = fakes();
 
     await deployLongLived(reset(), services);
@@ -643,6 +672,7 @@ describe("a Reset of Edge", () => {
       "docker stop edge",
       "docker snapshot take edge 9",
       "docker snapshot clear edge 9",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker snapshot seeded edge",
@@ -655,7 +685,7 @@ describe("a Reset of Edge", () => {
     expect(setups).toEqual([{ email: EMAIL, password: PASSWORD }]);
     // The real invocation: the Password goes in on stdin, never in argv.
     expect(invocations.every((invocation) => !invocation.args.includes(PASSWORD))).toBe(true);
-    expect(invocations[0]?.stdin).toBe(`${PASSWORD}\n`);
+    expect(setupOf(invocations)?.stdin).toBe(`${PASSWORD}\n`);
   });
 
   test("an interrupted one is retried from its start, keeping its existing Snapshot", async () => {
@@ -663,12 +693,13 @@ describe("a Reset of Edge", () => {
 
     await deployLongLived(reset(), services);
 
-    expect(log.slice(0, 8)).toEqual([
+    expect(log.slice(0, 9)).toEqual([
       "status 9 in_progress resetting to aaaaaaa",
       "docker pull edge aaaaaaa",
       "docker stop edge",
       "docker snapshot take edge 9",
       "docker snapshot clear edge 9",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker snapshot seeded edge",
@@ -689,6 +720,7 @@ describe("a Reset of Edge", () => {
       "docker stop edge",
       "docker snapshot take edge 9",
       "docker snapshot clear edge 9",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker snapshot seeded edge",
@@ -724,8 +756,9 @@ describe("a Reset of Edge", () => {
 
     await deployLongLived(reset(), services);
 
-    expect(log.slice(6)).toEqual([
+    expect(log.slice(7)).toEqual([
       "docker seed edge aaaaaaa",
+      "docker one-offs rm edge",
       "docker stop edge",
       "docker snapshot restore edge 9",
       "docker up edge bbbbbbb",
@@ -762,9 +795,10 @@ describe("a Reset of Edge", () => {
 
     await deployLongLived(reset(), services);
 
-    expect(log.slice(-4)).toEqual([
+    expect(log.slice(-5)).toEqual([
       "docker stop edge",
       "docker snapshot restore edge 9",
+      "docker one-offs rm edge",
       "docker stop edge",
       "status 9 failure api not healthy after 60 s, restore failed, stopped",
     ]);
@@ -779,6 +813,7 @@ describe("a Reset of Edge", () => {
       "status 9 in_progress resetting to aaaaaaa",
       "docker volume create edge 9",
       "docker pull edge aaaaaaa",
+      "docker migrate edge aaaaaaa",
       "docker setup edge aaaaaaa",
       "docker seed edge aaaaaaa",
       "docker up edge aaaaaaa",
@@ -799,5 +834,226 @@ describe("a Reset of Edge", () => {
       "docker volume create edge 9",
     ]);
     expect(log.filter((line) => /clear|seeded/.test(line))).toEqual([]);
+  });
+});
+
+describe("the lifecycle phases", () => {
+  test("an upgrade runs beforeStart after the Snapshot, and afterHealthy once healthy, before its success", async () => {
+    const { log, services } = fakes({}, AFTER_HEALTHY);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log).toEqual([
+      "status 9 in_progress starting aaaaaaa",
+      "docker pull edge aaaaaaa",
+      "docker stop edge",
+      "docker snapshot take edge 9",
+      "docker migrate edge aaaaaaa",
+      "docker up edge aaaaaaa",
+      "docker health edge aaaaaaa",
+      "docker warm edge aaaaaaa",
+      "docker notify edge aaaaaaa",
+      `status 9 success deployed aaaaaaa ${EDGE_URL}`,
+      "docker snapshot prune edge",
+      `docker image rm ${STALE}`,
+    ]);
+  });
+
+  test("a first boot runs beforeStart, firstBoot, then afterHealthy once healthy", async () => {
+    const { log, services } = fakes({}, AFTER_HEALTHY);
+
+    await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
+
+    expect(log).toEqual([
+      "status 9 in_progress starting aaaaaaa",
+      "docker volume create edge 9",
+      "docker pull edge aaaaaaa",
+      "docker migrate edge aaaaaaa",
+      "docker setup edge aaaaaaa",
+      "docker seed edge aaaaaaa",
+      "docker up edge aaaaaaa",
+      "docker health edge aaaaaaa",
+      "docker warm edge aaaaaaa",
+      "docker notify edge aaaaaaa",
+      `status 9 success deployed aaaaaaa ${EDGE_URL}`,
+      `docker image rm ${STALE}`,
+    ]);
+  });
+
+  test("a failed beforeStart command rolls an upgrade back with its own reason, never a failed up", async () => {
+    const { log, services } = fakes({ migrate: [exited(1)] }, AFTER_HEALTHY);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(4)).toEqual([
+      "docker migrate edge aaaaaaa",
+      "docker one-offs rm edge",
+      "docker stop edge",
+      "docker snapshot restore edge 9",
+      "docker up edge bbbbbbb",
+      "docker health edge bbbbbbb",
+      "status 9 failure migrate exited 1, rolled back to bbbbbbb",
+    ]);
+  });
+
+  test("a failed beforeStart command removes a first boot, before its firstBoot runs", async () => {
+    const { log, services } = fakes({ migrate: [exited(1)] });
+
+    await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
+
+    expect(log.slice(-5)).toEqual([
+      "docker migrate edge aaaaaaa",
+      "docker one-offs rm edge",
+      "docker down edge aaaaaaa",
+      "docker volume rm edge",
+      "status 9 failure migrate exited 1",
+    ]);
+    expect(log).not.toContain("docker setup edge aaaaaaa");
+  });
+
+  test("a rollback runs no phase: only the Snapshot and the previous images go back", async () => {
+    const { log, services } = fakes({ up: [exited(1), ok()] }, AFTER_HEALTHY);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(5)).toEqual([
+      "docker up edge aaaaaaa",
+      "docker one-offs rm edge",
+      "docker stop edge",
+      "docker snapshot restore edge 9",
+      "docker up edge bbbbbbb",
+      "docker health edge bbbbbbb",
+      "status 9 failure api not healthy after 60 s, rolled back to bbbbbbb",
+    ]);
+  });
+
+  test("a failed afterHealthy command leaves it a success that notes it, skips the rest, and stops or rolls back nothing", async () => {
+    const { log, services } = fakes({ warm: [exited(1)] }, AFTER_HEALTHY);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(5)).toEqual([
+      "docker up edge aaaaaaa",
+      "docker health edge aaaaaaa",
+      "docker warm edge aaaaaaa",
+      `status 9 success deployed aaaaaaa, warm exited 1 ${EDGE_URL}`,
+      "docker snapshot prune edge",
+      `docker image rm ${STALE}`,
+    ]);
+    expect(quiet[1]).toHaveBeenCalledWith(expect.stringContaining("afterHealthy: warm exited 1"));
+  });
+
+  test("a Reset's afterHealthy that times out says so after reset to", async () => {
+    const { log, services } = fakes(
+      { notify: [{ ...exited(137), timedOut: true }] },
+      AFTER_HEALTHY,
+    );
+
+    await deployLongLived(deployAction({ reset: true }), services);
+
+    expect(log).toContain(`status 9 success reset to aaaaaaa, notify timed out ${EDGE_URL}`);
+    expect(log).not.toContain("docker snapshot restore edge 9");
+  });
+
+  test("an afterHealthy command that throws is noted as an agent error, and the deploy stands", async () => {
+    const { log, services } = fakes({}, AFTER_HEALTHY);
+    const runCommand = services.docker.runCommand;
+    services.docker.runCommand = (file, invocation, name) =>
+      name === "warm"
+        ? Promise.reject(new Error("socket gone"))
+        : runCommand(file, invocation, name);
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log).toContain(
+      `status 9 success deployed aaaaaaa, agent error, see the agent's log ${EDGE_URL}`,
+    );
+    expect(log).not.toContain("docker snapshot restore edge 9");
+  });
+});
+
+/** Edge's one-off container for the `place`th command of `phase`, in this deploy. */
+const container = (phase: string, place: number) => `banki-edge-${phase}-${place}-${NOW.getTime()}`;
+
+// A phase command killed for its timeout leaves its one-off container
+// running, which neither `docker compose stop` nor `down` removes: it would
+// write on while a rollback restores the Snapshot under it.
+describe("a lifecycle phase's command that times out", () => {
+  const timedOut = { ...exited(137), timedOut: true };
+
+  test("on an upgrade, has its container removed, then every one-off, before the restore", async () => {
+    const { log, services } = fakes({ migrate: [timedOut] });
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.slice(4)).toEqual([
+      "docker migrate edge aaaaaaa",
+      `docker rm ${container("beforestart", 1)}`,
+      "docker one-offs rm edge",
+      "docker stop edge",
+      "docker snapshot restore edge 9",
+      "docker up edge bbbbbbb",
+      "docker health edge bbbbbbb",
+      "status 9 failure migrate timed out, rolled back to bbbbbbb",
+    ]);
+  });
+
+  test("on a first boot, has its container removed before the volume is", async () => {
+    const { log, services } = fakes({ seed: [timedOut] });
+
+    await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
+
+    expect(log.slice(-6)).toEqual([
+      "docker seed edge aaaaaaa",
+      `docker rm ${container("firstboot", 2)}`,
+      "docker one-offs rm edge",
+      "docker down edge aaaaaaa",
+      "docker volume rm edge",
+      "status 9 failure seed timed out",
+    ]);
+  });
+
+  test("runs each command in a container named by its project, phase, place and the deploy's start", async () => {
+    const { invocations, services } = fakes();
+
+    await deployLongLived(deployAction({ volume: "missing", rollbackTo: undefined }), services);
+
+    expect(invocations.map((invocation) => invocation.container)).toEqual([
+      container("beforestart", 1),
+      container("firstboot", 1),
+      container("firstboot", 2),
+    ]);
+    expect(invocations[0]?.args.slice(0, 5)).toEqual([
+      "run",
+      "--rm",
+      "-T",
+      "--name",
+      container("beforestart", 1),
+    ]);
+  });
+
+  test("whose container can't be removed still fails with its own reason, and is rolled back", async () => {
+    const { log, services } = fakes({ migrate: [timedOut], rm: [exited(1)] });
+
+    await deployLongLived(deployAction(), services);
+
+    expect(log.at(-1)).toBe("status 9 failure migrate timed out, rolled back to bbbbbbb");
+    expect(quiet[1]).toHaveBeenCalledWith(expect.stringContaining("couldn't remove it"));
+  });
+
+  test("a sweep of one-off containers that fails or throws is logged, and the rollback goes on", async () => {
+    const failing = fakes({ migrate: [exited(1)], "one-offs rm": [exited(1)] });
+    const throwing = fakes({ migrate: [exited(1)] });
+    throwing.services.docker.removeOneOffs = () => Promise.reject(new Error("socket gone"));
+
+    await deployLongLived(deployAction(), failing.services);
+    await deployLongLived(deployAction(), throwing.services);
+
+    for (const { log } of [failing, throwing]) {
+      expect(log.at(-1)).toBe("status 9 failure migrate exited 1, rolled back to bbbbbbb");
+    }
+    expect(quiet[1]).toHaveBeenCalledWith(
+      expect.stringContaining("couldn't remove its one-off containers"),
+    );
   });
 });

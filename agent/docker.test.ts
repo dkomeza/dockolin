@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   commandInvocation,
+  oneOffName,
   type Listed,
   previewInjection,
   previewVariables,
@@ -49,7 +50,7 @@ describe("projectsFrom", () => {
     ]);
   });
 
-  test("a project with only a volume and a network, as a failed seed leaves it", () => {
+  test("a project with only a volume and a network, as a failed firstBoot leaves it", () => {
     const projects = projectsFrom({
       containers: "",
       volumes: labels("banki-pr-5"),
@@ -102,7 +103,7 @@ describe("projectsFrom", () => {
     }
   });
 
-  test("a one-off container from a seed command finds the project, but isn't its api", () => {
+  test("a one-off container from a lifecycle phase's command finds the project, but isn't its api", () => {
     const projects = projectsFrom({
       containers: container("banki-pr-5", "api", "running", "True"),
       volumes: "",
@@ -296,7 +297,7 @@ describe("what the agent sets in a Preview's template", () => {
   });
 });
 
-describe("a seed command", () => {
+describe("a lifecycle phase's command", () => {
   const secrets: Record<string, string> = {
     "preview-email": "preview@banki.dkomeza.com",
     "preview-password": "abcd-efgh",
@@ -308,14 +309,17 @@ describe("a seed command", () => {
   };
 
   test("runs in a one-off container of its service, a secret in stdin going nowhere else", () => {
-    const [setup] = APP.config.previews?.seed ?? [];
-    const invocation = commandInvocation(setup!, read);
+    const [setup] = APP.config.previews?.firstBoot ?? [];
+    const invocation = commandInvocation(setup!, read, "banki-pr-5-firstboot-1-0");
 
     expect(invocation).toEqual({
+      container: "banki-pr-5-firstboot-1-0",
       args: [
         "run",
         "--rm",
         "-T",
+        "--name",
+        "banki-pr-5-firstboot-1-0",
         "api",
         "bun",
         "run",
@@ -331,10 +335,40 @@ describe("a seed command", () => {
   });
 
   test("with no stdin, gets none", () => {
-    const seed = APP.config.previews?.seed[1];
-    expect(commandInvocation(seed!, read)).toEqual({
-      args: ["run", "--rm", "-T", "api", "bun", "run", "banki", "seed"],
+    const seed = APP.config.previews?.firstBoot[1];
+    expect(commandInvocation(seed!, read, "banki-pr-5-firstboot-2-0")).toEqual({
+      container: "banki-pr-5-firstboot-2-0",
+      args: [
+        "run",
+        "--rm",
+        "-T",
+        "--name",
+        "banki-pr-5-firstboot-2-0",
+        "api",
+        "bun",
+        "run",
+        "banki",
+        "seed",
+      ],
       stdin: undefined,
     });
+  });
+
+  test("runs in a container named by its project, phase, place and the deploy's start, as Docker takes names", () => {
+    const at = new Date("2026-10-20T12:00:00Z");
+    const names = [
+      oneOffName("banki-pr-5", "beforeStart", 0, at),
+      oneOffName("banki-slug-blue", "firstBoot", 1, at),
+      oneOffName("banki-edge", "afterHealthy", 0, at),
+      oneOffName("banki-edge", "afterHealthy", 0, new Date(at.getTime() + 1)),
+    ];
+
+    expect(names).toEqual([
+      `banki-pr-5-beforestart-1-${at.getTime()}`,
+      `banki-slug-blue-firstboot-2-${at.getTime()}`,
+      `banki-edge-afterhealthy-1-${at.getTime()}`,
+      `banki-edge-afterhealthy-1-${at.getTime() + 1}`,
+    ]);
+    for (const name of names) expect(name).toMatch(/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/);
   });
 });

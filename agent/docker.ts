@@ -1,5 +1,5 @@
 import { type App, builtServices, imagesOf, previewResources, type ReadSecret } from "./app";
-import { type Command, newtAddress } from "./app-config";
+import { type Command, newtAddress, type Phase } from "./app-config";
 import { keyOf, poolOf, type PreviewKey } from "./naming";
 import type { DockerProject, ImageDigests, ServiceState } from "./planner";
 import { run, type RunOptions, type RunResult } from "./run";
@@ -274,17 +274,37 @@ export const pull = (prepared: Prepared) =>
   });
 
 /**
- * The `docker compose` arguments and stdin of one seed command, its secrets
- * read now from the app's secrets directory. A secret in stdin goes nowhere
- * else, never into argv or an environment. Pure but for `readSecret`, so it
- * is unit-tested.
+ * The name of the one-off container that runs a lifecycle phase's command,
+ * the `index`th of its phase: its project's, then the phase, the place and
+ * the deploy's start. A deploy's start is new on every try, so no two runs
+ * share a name, and the agent knows it beforehand: a run that times out
+ * leaves its container running, which {@link removeContainer} then removes.
  */
-export function commandInvocation(command: Command, readSecret: ReadSecret) {
+export const oneOffName = (project: string, phase: Phase, index: number, deployedAt: Date) =>
+  `${project}-${phase.toLowerCase()}-${index + 1}-${deployedAt.getTime()}`;
+
+/** How a lifecycle phase's command runs: `docker compose` arguments, stdin and its container's name. */
+export type Invocation = { args: string[]; stdin?: string; container: string };
+
+/**
+ * The `docker compose` arguments and stdin of one lifecycle phase's command,
+ * in the one-off container `container`, its secrets read now from the app's
+ * secrets directory. A secret in stdin goes nowhere else, never into argv or
+ * an environment. Pure but for `readSecret`, so it is unit-tested.
+ */
+export function commandInvocation(
+  command: Command,
+  readSecret: ReadSecret,
+  container: string,
+): Invocation {
   return {
+    container,
     args: [
       "run",
       "--rm",
       "-T",
+      "--name",
+      container,
       command.service,
       ...command.command.map((arg) => (typeof arg === "string" ? arg : readSecret(arg.secret))),
     ],
@@ -292,12 +312,8 @@ export function commandInvocation(command: Command, readSecret: ReadSecret) {
   };
 }
 
-/** One seed command, in a one-off container of its service. */
-export function runCommand(
-  prepared: Prepared,
-  invocation: { args: string[]; stdin?: string },
-  name: string,
-) {
+/** One lifecycle phase's command, in a one-off container of its service. */
+export function runCommand(prepared: Prepared, invocation: Invocation, name: string) {
   return compose(prepared, invocation.args, {
     timeoutMs: 120_000,
     ...(invocation.stdin === undefined ? {} : { stdin: invocation.stdin }),
@@ -341,6 +357,23 @@ export const health = (prepared: Prepared, check: { service: string; command: st
  */
 export async function stop(prepared: Prepared): Promise<void> {
   await compose(prepared, ["stop"], { timeoutMs: 60_000, logAs: `${prepared.project} stop` });
+  await removeOneOffs(prepared);
+}
+
+/**
+ * Removes one container, whatever it is doing: a lifecycle phase's one-off
+ * container, which keeps running when its `docker compose run` is killed for
+ * its timeout. Neither `docker compose stop` nor `down` removes it.
+ */
+export const removeContainer = (container: string) =>
+  run(["docker", "rm", "--force", container], { timeoutMs: 60_000, logAs: `${container} rm` });
+
+/**
+ * Removes every one-off container of the project, such as a timed-out
+ * lifecycle phase's, so none writes to what a failure then stops, restores
+ * or removes. Its result is the listing's, or the removal's.
+ */
+export async function removeOneOffs(prepared: Prepared): Promise<RunResult> {
   const oneoffs = await run(
     [
       "docker",
@@ -354,8 +387,13 @@ export async function stop(prepared: Prepared): Promise<void> {
     ],
     { timeoutMs: LIST_TIMEOUT_MS },
   );
+  if (oneoffs.exitCode !== 0) return oneoffs;
   const ids = lines(oneoffs.stdout);
-  if (ids.length > 0) await run(["docker", "rm", "--force", ...ids], { timeoutMs: 60_000 });
+  if (ids.length === 0) return oneoffs;
+  return run(["docker", "rm", "--force", ...ids], {
+    timeoutMs: 60_000,
+    logAs: `${prepared.project} one-offs rm`,
+  });
 }
 
 /** A failed command's last line of output, for a log or an error. */

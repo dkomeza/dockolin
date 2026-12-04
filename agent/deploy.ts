@@ -1,5 +1,5 @@
 import type { App, ReadSecret } from "./app";
-import type { Command } from "./app-config";
+import type { Command, Phase } from "./app-config";
 import { ConfigError } from "./config";
 import * as docker from "./docker";
 import type { GitHub } from "./github";
@@ -15,6 +15,10 @@ import type { SlugAction } from "./slug-planner";
 // Slug's newest Deployment. Each blocks the loop: the agent runs one action
 // at a time, and each step has its own timeout.
 //
+// The app's own lifecycle phases run at fixed points of a deploy: down, pull,
+// beforeStart, firstBoot, up, health, route, afterHealthy. A confirm runs
+// none: its head already runs.
+//
 // A Deployment's description is public, and logs never go to GitHub: a
 // failure there is one of a few fixed, short reasons, and the detail behind
 // it goes to the agent's own log.
@@ -25,7 +29,15 @@ export type ConfirmAction = Extract<Action | SlugAction, { kind: "confirm" }>;
 /** The Docker steps a deploy runs: docker.ts in the agent, a fake in tests. */
 export type DockerSteps = Pick<
   typeof docker,
-  "prepare" | "down" | "pull" | "runCommand" | "up" | "serviceStates" | "health" | "stop"
+  | "prepare"
+  | "down"
+  | "pull"
+  | "runCommand"
+  | "removeContainer"
+  | "up"
+  | "serviceStates"
+  | "health"
+  | "stop"
 >;
 
 /** Everything a deploy or confirm acts through, passed in so tests can fake it. */
@@ -98,11 +110,13 @@ export async function confirm(action: ConfirmAction, services: Services): Promis
   await finish(action, target, services, async () => {
     await checkHealth(target, action.sha, services);
     await route(services, key);
+    return undefined;
   });
 }
 
 /**
- * Runs `body`, then marks the Deployment a success, or stops the Preview and
+ * Runs `body`, then marks the Deployment a success, with the note `body`
+ * returns, such as a failed afterHealthy command, or stops the Preview and
  * marks it a failure. Either way the Deployments it supersedes go inactive:
  * whatever they made is gone. A Slug Preview taken down meanwhile gets
  * neither: its `inactive` stays the last word, and the next loop tears it
@@ -112,15 +126,16 @@ async function finish(
   action: DeployAction | ConfirmAction,
   target: docker.Prepared,
   services: Services,
-  body: () => Promise<void>,
+  body: () => Promise<string | undefined>,
 ): Promise<void> {
   const { sha, deploymentId } = action;
   const key = keyOf(action);
   const { names } = services.app;
   const name = names.projectName(key);
   let reason: string | undefined;
+  let note: string | undefined;
   try {
-    await body();
+    note = await body();
   } catch (error) {
     if (error instanceof DeployFailure) {
       reason = error.reason;
@@ -149,13 +164,9 @@ async function finish(
     return;
   }
   if (reason === undefined) {
-    console.log(`${name}: deployed ${shortSha(sha)} at ${names.previewUrl(key)}`);
-    await services.github.setStatus(
-      deploymentId,
-      "success",
-      `deployed ${shortSha(sha)}`,
-      names.previewUrl(key),
-    );
+    const done = withNote(`deployed ${shortSha(sha)}`, note);
+    console.log(`${name}: ${done} at ${names.previewUrl(key)}`);
+    await services.github.setStatus(deploymentId, "success", done, names.previewUrl(key));
   } else {
     // Left stopped, never retried: it waits for the next push or the PR's
     // close, or for its Slug to be dispatched again or its time to live.
@@ -168,7 +179,11 @@ async function finish(
   }
 }
 
-async function steps(action: DeployAction, target: docker.Prepared, services: Services) {
+async function steps(
+  action: DeployAction,
+  target: docker.Prepared,
+  services: Services,
+): Promise<string | undefined> {
   const run = services.docker;
   const { app } = services;
   // The previous project's images, so `--rmi all` removes them too. With no
@@ -187,7 +202,9 @@ async function steps(action: DeployAction, target: docker.Prepared, services: Se
   check(await run.down(previous), "down", "couldn't remove the previous Preview");
   check(await run.pull(target), "pull", "couldn't pull the images");
 
-  await runSeed(app.config.previews?.seed ?? [], target, services);
+  // beforeStart first, so the schema exists before firstBoot writes to it.
+  await runPhase(phaseOf(action, app, "beforeStart"), target, services);
+  await runPhase(phaseOf(action, app, "firstBoot"), target, services);
 
   const up = await run.up(target);
   if (up.exitCode !== 0) {
@@ -198,39 +215,107 @@ async function steps(action: DeployAction, target: docker.Prepared, services: Se
 
   await checkHealth(target, action.sha, services);
   await route(services, keyOf(action));
+  const afterHealthy = phaseOf(action, app, "afterHealthy");
+  if (afterHealthy.commands.length === 0) return undefined;
+  // A Slug Preview taken down meanwhile gets no afterHealthy: it is going,
+  // and finish writes nothing over its `inactive`. A read that fails runs it
+  // anyway, as finish's own read then decides what is written.
+  const down = await takenDown(action, services).catch((error: unknown) => {
+    console.error(`${target.project}: couldn't read its Deployment's status: ${errorText(error)}`);
+    return false;
+  });
+  if (down) {
+    console.log(`${target.project}: taken down while it deployed, so no afterHealthy`);
+    return undefined;
+  }
+  return runAfterHealthy(afterHealthy, target, services, target.project);
 }
 
+/** The Previews' commands of one lifecycle phase, for this deploy. */
+const phaseOf = (action: DeployAction, app: App, phase: Phase): PhaseRun => ({
+  phase,
+  commands: app.config.previews?.[phase] ?? [],
+  deployedAt: action.deployedAt,
+});
+
 /**
- * The seed commands, in order, on a fresh database, each in a one-off
- * container. Their secrets are read now, so one `bootstrap` rotated applies
- * from this deploy on.
+ * One lifecycle phase of a deploy: which it is, its commands, and when the
+ * deploy started, which names their one-off containers.
  */
-export async function runSeed<P>(
-  commands: Command[],
-  target: P,
-  services: {
-    docker: {
-      runCommand: (
-        target: P,
-        invocation: { args: string[]; stdin?: string },
-        name: string,
-      ) => Promise<RunResult>;
-    };
-    readSecret: ReadSecret;
-  },
+export type PhaseRun = { phase: Phase; commands: Command[]; deployedAt: Date };
+
+/** What a lifecycle phase runs its commands through: a Preview's or an installation's. */
+export type PhaseServices = {
+  docker: Pick<DockerSteps, "runCommand" | "removeContainer">;
+  readSecret: ReadSecret;
+};
+
+/**
+ * A lifecycle phase's commands, in order, each in a one-off container. The
+ * first that fails ends the phase with a {@link DeployFailure}: `<name>
+ * exited <code>` or `<name> timed out`. A command that times out leaves its
+ * container running, so it is removed first, before anything stops,
+ * restores or removes what it may still write to. Their secrets are read
+ * now, so one `bootstrap` rotated applies from this deploy on.
+ */
+export async function runPhase(
+  run: PhaseRun,
+  target: docker.Prepared,
+  services: PhaseServices,
 ): Promise<void> {
-  for (const command of commands) {
-    let invocation: { args: string[]; stdin?: string };
+  for (const [index, command] of run.commands.entries()) {
+    const container = docker.oneOffName(target.project, run.phase, index, run.deployedAt);
+    let invocation: docker.Invocation;
     try {
-      invocation = docker.commandInvocation(command, services.readSecret);
+      invocation = docker.commandInvocation(command, services.readSecret, container);
     } catch (error) {
       if (!(error instanceof ConfigError)) throw error;
       console.error(error.message);
       throw new DeployFailure(`${command.name}: a secret is missing, see the agent's log`);
     }
-    check(await services.docker.runCommand(target, invocation, command.name), command.name);
+    const result = await services.docker.runCommand(target, invocation, command.name);
+    if (result.timedOut) await removeQuietly(container, services);
+    check(result, command.name);
   }
 }
+
+/** Removes a timed-out command's container. A failure is logged: the deploy's failure goes on. */
+async function removeQuietly(container: string, services: PhaseServices): Promise<void> {
+  const removed = await services.docker.removeContainer(container).catch((error: unknown) => {
+    console.error(`${container}: couldn't remove it: ${errorText(error)}`);
+  });
+  if (removed !== undefined && removed.exitCode !== 0) {
+    console.error(`${container}: couldn't remove it: ${docker.failure(removed)}`);
+  }
+}
+
+/**
+ * The afterHealthy phase, once the new version serves. Its failure only
+ * logs: the new version already writes data, and a rollback to the Snapshot
+ * would drop those writes. So nothing is stopped or rolled back, and the
+ * phase's later commands are skipped. Returns the failure's short reason, for
+ * the success's description, or undefined when every command passed.
+ */
+export async function runAfterHealthy(
+  run: PhaseRun,
+  target: docker.Prepared,
+  services: PhaseServices,
+  name: string,
+): Promise<string | undefined> {
+  try {
+    await runPhase(run, target, services);
+    return undefined;
+  } catch (error) {
+    const reason = error instanceof DeployFailure ? error.reason : AGENT_ERROR;
+    const detail = error instanceof DeployFailure ? reason : `agent error: ${errorText(error)}`;
+    console.error(`${name}: afterHealthy: ${detail}, so it stopped there; the deploy stands`);
+    return reason;
+  }
+}
+
+/** A success's description, with a failed afterHealthy's reason after it. */
+export const withNote = (done: string, note: string | undefined) =>
+  note === undefined ? done : `${done}, ${note}`;
 
 /**
  * Whether a Slug Preview's Deployment went inactive while it deployed: the

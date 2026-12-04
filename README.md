@@ -46,9 +46,11 @@ Within the deploy config:
 - **The health check** runs a command inside one of the app's services after
   each deploy, and can check that the app reports the deployed commit:
   [The health check](docs/deploy-config.md#the-health-check).
-- **Seed commands** set up a fresh Preview, or an installation's first boot,
-  with secrets from the server on stdin only:
-  [Seed commands](docs/deploy-config.md#seed-commands).
+- **Lifecycle phases** run the app's own commands at fixed points of a
+  deploy: `beforeStart` before every start, such as migrations, `firstBoot`
+  on a fresh database, and `afterHealthy` once it is healthy. Secrets from the
+  server go in on stdin only:
+  [Lifecycle phases](docs/deploy-config.md#lifecycle-phases).
 - **The snapshot strategy**, `sqlite` or `postgres`, saves an installation's
   data before each deploy, and restores it if the deploy fails:
   [Snapshots](docs/deploy-config.md#snapshots).
@@ -67,7 +69,7 @@ write its secrets, and add it to the list of apps: see
 - [docs/adding-an-app.md](docs/adding-an-app.md): setting up the server, and
   adding an app to it.
 - [docs/deploy-config.md](docs/deploy-config.md): the deploy config, the
-  templates and their rules, seeds, the health check, Snapshots, and how apps
+  templates and their rules, lifecycle phases, the health check, Snapshots, and how apps
   are kept apart.
 - [docs/images-workflow.md](docs/images-workflow.md): the shared images
   workflow, its inputs, and pinning a Release.

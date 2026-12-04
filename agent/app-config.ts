@@ -174,7 +174,7 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
 /** A secret file of the app's, read from its secrets directory when the command runs. */
 export type SecretRef = { secret: string };
 
-/** One command run in a one-off container of a service: a seed step. */
+/** One command run in a one-off container of a service: a step of a lifecycle phase. */
 export type Command = {
   /** What a failure is called in the Deployment's status: `<name> exited 1`. */
   name: string;
@@ -183,6 +183,21 @@ export type Command = {
   /** Written to the command's stdin, the only place a real secret should go. */
   stdin: SecretRef | undefined;
 };
+
+/**
+ * The points of a deploy where an app runs its own commands, each a list run
+ * in order, which stops at its first failure:
+ *
+ * - `firstBoot`: on a fresh database, a first boot's or a Reset's, such as a first User and sample data;
+ * - `beforeStart`: on every deploy, before `up`, such as migrations. A failure fails the deploy;
+ * - `afterHealthy`: once the health check passes, such as warming a cache. A failure only logs.
+ */
+export const PHASES = ["firstBoot", "beforeStart", "afterHealthy"] as const;
+
+export type Phase = (typeof PHASES)[number];
+
+/** Each lifecycle phase's commands: see {@link PHASES}. */
+export type Phases = Record<Phase, Command[]>;
 
 /** Each service's memory and CPU limits, as Compose's `mem_limit` and `cpus` take them. */
 export type Resources = Record<string, { memory: string; cpus: string }>;
@@ -203,11 +218,9 @@ export type SlugPool = {
   resources: Resources;
 };
 
-export type PreviewsConfig = {
+export type PreviewsConfig = Phases & {
   /** The template's path in the repo. */
   template: string;
-  /** Run once on a fresh Preview, before it starts. */
-  seed: Command[];
   pr: PrPool | undefined;
   slug: SlugPool | undefined;
 };
@@ -239,15 +252,13 @@ export const SNAPSHOT_STRATEGIES = ["sqlite", "postgres"] as const;
 /** Each strategy's default `user`: the app images' usual uid, and the official Postgres image's. */
 const DEFAULT_SNAPSHOT_USER = { sqlite: "1000:1000", postgres: "999:999" } as const;
 
-export type LongLivedEnvironment = {
+export type LongLivedEnvironment = Phases & {
   /** The GitHub Deployments environment, and the installation's name: `<app>-<name>`. */
   name: string;
   /** Its host: the app's domain, or one name under it. */
   host: string;
-  /** Whether a Deployment with `reset: true` in its payload clears its data and seeds it again. */
+  /** Whether a Deployment with `reset: true` in its payload clears its data and runs its `firstBoot` again. */
   resettable: boolean;
-  /** Run on its first boot, and after a Reset clears its data. */
-  seed: Command[];
   /** Interpolation variables its template may use, beside the agent's own. */
   variables: Record<string, string>;
 };
@@ -465,7 +476,8 @@ export function checkDeployConfig(value: unknown): DeployConfig {
 }
 
 function checkPreviews(value: unknown, services: string[]): PreviewsConfig {
-  const fields = Fields.of(value, "previews", ["template", "seed", "pr", "slug"]);
+  refuseSeed(value, "previews");
+  const fields = Fields.of(value, "previews", ["template", ...PHASES, "pr", "slug"]);
   const pr = fields.has("pr") ? checkPrPool(fields.value.pr, services) : undefined;
   const slug = fields.has("slug") ? checkSlugPool(fields.value.slug, services) : undefined;
   if (pr === undefined && slug === undefined) {
@@ -473,7 +485,7 @@ function checkPreviews(value: unknown, services: string[]): PreviewsConfig {
   }
   return {
     template: templatePath(fields, DEFAULT_TEMPLATES.preview),
-    seed: commands(fields, "seed"),
+    ...phases(fields),
     pr,
     slug,
   };
@@ -579,7 +591,8 @@ function checkLongLivedEnvironment(
   at: string,
   domain: string,
 ): LongLivedEnvironment {
-  const fields = Fields.of(value, at, ["name", "host", "resettable", "seed", "variables"]);
+  refuseSeed(value, at);
+  const fields = Fields.of(value, at, ["name", "host", "resettable", ...PHASES, "variables"]);
   const name = fields.string(
     "name",
     LONG_LIVED_NAME,
@@ -619,12 +632,30 @@ function checkLongLivedEnvironment(
     }
     variables[key] = String(variable);
   }
-  const seed = commands(fields, "seed");
+  const found = phases(fields);
   const resettable = fields.boolean("resettable", false);
-  if (resettable && seed.length === 0) {
-    throw new AppConfigError(`${at}: a resettable environment needs a seed to run after a Reset`);
+  // A Reset leaves the database empty: a beforeStart's schema alone is no installation.
+  if (resettable && found.firstBoot.length === 0) {
+    throw new AppConfigError(
+      `${at}: a resettable environment needs a firstBoot to run after a Reset`,
+    );
   }
-  return { name, host, resettable, seed, variables };
+  return { name, host, resettable, ...found, variables };
+}
+
+/** `seed` became `firstBoot` (BAN-116): a config that still has it says so, rather than "unknown key". */
+function refuseSeed(value: unknown, at: string): void {
+  if (isRecord(value) && "seed" in value) {
+    throw new AppConfigError(`${at}.seed: seed is now firstBoot`);
+  }
+}
+
+function phases(fields: Fields): Phases {
+  return {
+    firstBoot: commands(fields, "firstBoot"),
+    beforeStart: commands(fields, "beforeStart"),
+    afterHealthy: commands(fields, "afterHealthy"),
+  };
 }
 
 function templatePath(fields: Fields, fallback: string): string {
@@ -639,7 +670,7 @@ function templatePath(fields: Fields, fallback: string): string {
   return path;
 }
 
-function commands(fields: Fields, key: string): Command[] {
+function commands(fields: Fields, key: Phase): Command[] {
   return fields.list(key).map((value, index) => {
     const at = `${fields.path(key)}[${index}]`;
     const command = Fields.of(value, at, ["name", "service", "command", "stdin"]);
@@ -653,7 +684,7 @@ function commands(fields: Fields, key: string): Command[] {
     return {
       name: command.has("name")
         ? command.string("name", /^[a-z][a-z0-9 -]{0,30}$/, "a short lowercase name")
-        : `seed ${index + 1}`,
+        : `${key} ${index + 1}`,
       service: command.string("service", SERVICE, "a service name"),
       command: argv,
       stdin: command.has("stdin") ? secretRef(command.value.stdin, `${at}.stdin`) : undefined,
