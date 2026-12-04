@@ -170,6 +170,35 @@ describe("an app's subnets", () => {
     );
   });
 
+  test("name what else holds the range when it has no block left, so the cause shows", () => {
+    const server = [
+      ...SERVER,
+      network("banki-previews", "172.31.255.0/24"),
+      network("banki-long-lived", "172.31.254.0/24"),
+      network("banki-pr-12_default", "172.31.0.0/16"),
+      network("homelab", "172.31.128.0/20", "fd00:2::/64"),
+    ];
+
+    expect(() => subnetsFor("pop", server, [])).toThrow(
+      "no /26 is free in 172.31.0.0/16 for pop-previews: banki-pr-12_default holds 172.31.0.0/16, homelab holds 172.31.128.0/20, though the range is kept for apps' networks (docs/deploy-config.md#each-apps-subnets)",
+    );
+  });
+
+  test("blame no app's own network when the apps' networks fill the range", () => {
+    const full = Array.from({ length: 256 }, (_, index) =>
+      network(`app${index}-previews`, `172.31.${index}.0/24`),
+    );
+
+    let message = "";
+    try {
+      subnetsFor("pop", [...SERVER, ...full], []);
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain("no /26 is free in 172.31.0.0/16 for pop-previews");
+    expect(message).not.toContain("holds");
+  });
+
   test("say so when its network has no IPv4 subnet to read back", () => {
     expect(() => subnetsFor("pop", [network("pop-previews", "fd00::/64")], [])).toThrow(
       "pop-previews has no IPv4 subnet",

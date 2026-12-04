@@ -106,6 +106,35 @@ The agent picks each app's two subnets itself (BAN-120). The range
 `172.31.0.0/16` is kept for apps' networks: use it for nothing else on the
 server.
 
+**Keep Docker's own networks out of it.** Docker's default address pools end
+with `172.31.0.0/16`: every network made without a subnet, such as each
+Preview's `<project>_default`, takes the next free `/16` of
+`172.17.0.0/16` to `172.31.0.0/16`, then `/20`s of `192.168.0.0/16`. Once a
+server has handed out `172.17` to `172.30`, the next such network takes
+`172.31.0.0/16` whole, and from then on no app's new network has a block. So,
+before the first app, give Docker pools without it in `/etc/docker/daemon.json`.
+These keep every other default:
+
+```json
+{
+  "default-address-pools": [
+    { "base": "172.17.0.0/16", "size": 16 },
+    { "base": "172.18.0.0/15", "size": 16 },
+    { "base": "172.20.0.0/14", "size": 16 },
+    { "base": "172.24.0.0/14", "size": 16 },
+    { "base": "172.28.0.0/15", "size": 16 },
+    { "base": "172.30.0.0/16", "size": 16 },
+    { "base": "192.168.0.0/16", "size": 20 }
+  ]
+}
+```
+
+Then restart Docker (`sudo systemctl restart docker`). The pools apply only to
+networks made after the restart: a network already in the range keeps its
+subnet until it is removed. When no block is free, the agent's log line names
+what holds the range, such as
+`no /26 is free in 172.31.0.0/16 for pop-previews: banki-pr-12_default holds 172.31.0.0/16`.
+
 - **The sizes.** Each app gets a `/26` (64 addresses) for `<app>-previews` and
   a `/28` (16 addresses) for `<app>-long-lived`, banki included. Its Newt sits
   at the block's `.2`, and Docker hands out only the upper half, taking its

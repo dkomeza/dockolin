@@ -113,6 +113,23 @@ export function pickBlock(
   return undefined;
 }
 
+/** An app's own network, which the range is kept for: `<app>-previews` or `<app>-long-lived`. */
+const APP_NETWORK = /^[a-z][a-z0-9]{0,29}-(?:previews|long-lived)$/;
+
+/**
+ * What holds part of the range but isn't an app's network, such as a
+ * Preview's default network that Docker's default address pools put there:
+ * `banki-pr-12_default holds 172.31.0.0/16`.
+ */
+const intruders = (networks: DockerNetwork[]) =>
+  networks
+    .filter((network) => !APP_NETWORK.test(network.name))
+    .flatMap((network) =>
+      network.subnets
+        .filter((subnet) => overlaps(subnet, RESERVED_RANGE))
+        .map((subnet) => `${network.name} holds ${subnet}`),
+    );
+
 /**
  * The app's two subnets: each of its networks' own when the network exists,
  * and otherwise a new block, clear of every Docker network on the server, of
@@ -142,7 +159,10 @@ export function subnetsFor(
     if (subnets[kind] !== undefined) continue;
     const block = pickBlock(PREFIXES[kind], [...taken, ...Object.values(subnets)]);
     if (block === undefined) {
-      throw new Error(`no /${PREFIXES[kind]} is free in ${RESERVED_RANGE} for ${nameOf[kind]}`);
+      const holders = intruders(networks);
+      throw new Error(
+        `no /${PREFIXES[kind]} is free in ${RESERVED_RANGE} for ${nameOf[kind]}${holders.length === 0 ? "" : `: ${holders.join(", ")}, though the range is kept for apps' networks (docs/deploy-config.md#each-apps-subnets)`}`,
+      );
     }
     subnets[kind] = block;
     picked.push(kind);

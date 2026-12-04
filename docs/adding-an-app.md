@@ -13,7 +13,12 @@ The steps below are for `pop`. Swap in your app's name.
 
 Do this once, when the server doesn't run the agent yet:
 
-- **Docker** with Compose v2 on the home server.
+- **Docker** with Compose v2 on the home server, with default address pools
+  that leave out `172.31.0.0/16`, which is kept for apps' networks. Docker's
+  own defaults end with it, so a Preview's default network could take it
+  whole. Set `default-address-pools` in `/etc/docker/daemon.json` as
+  [Each app's subnets](deploy-config.md#each-apps-subnets) shows, then restart
+  Docker. The pools apply only to networks made after the restart.
 - **Pangolin** (Community edition) on a VPS, with its Integration API on:
   `flags.enable_integration_api: true` in Pangolin's `config/config.yml`, and a
   Traefik route from a host of your choice (such as
