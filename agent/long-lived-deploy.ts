@@ -1,5 +1,5 @@
 import type { App, ReadSecret } from "./app";
-import type { Command, Phase } from "./app-config";
+import type { Phase } from "./app-config";
 import {
   AGENT_ERROR,
   check,
@@ -7,6 +7,7 @@ import {
   DeployFailure,
   errorText,
   notUpOf,
+  type PhaseRun,
   runAfterHealthy,
   runPhase,
   withNote,
@@ -46,6 +47,8 @@ export type LongLivedDockerSteps = Pick<
   | "down"
   | "pull"
   | "runCommand"
+  | "removeContainer"
+  | "removeOneOffs"
   | "up"
   | "serviceStates"
   | "health"
@@ -127,7 +130,7 @@ export async function deployLongLived(
     // Not in start(), which a rollback runs too. The new version serves from
     // here on, so a failure only notes it in the success.
     note = await runAfterHealthy(
-      phaseOf(services.app, environment, "afterHealthy"),
+      phaseOf(target, services, "afterHealthy"),
       prepared,
       services,
       name,
@@ -217,13 +220,19 @@ async function bootSteps(
   await start(prepared, target.sha, services);
 }
 
-/** The environment's commands of one lifecycle phase. */
-const phaseOf = (app: App, environment: string, phase: Phase): Command[] =>
-  app.config.longLived?.environments.find((each) => each.name === environment)?.[phase] ?? [];
+/** The environment's commands of one lifecycle phase, for this deploy. */
+const phaseOf = (target: LongLivedTarget, services: LongLivedServices, phase: Phase): PhaseRun => ({
+  phase,
+  commands:
+    services.app.config.longLived?.environments.find((each) => each.name === target.environment)?.[
+      phase
+    ] ?? [],
+  deployedAt: target.deployedAt,
+});
 
 /** The environment's beforeStart, on the deploy's new images, before `up`. */
 const beforeStart = (target: LongLivedTarget, prepared: Prepared, services: LongLivedServices) =>
-  runPhase(phaseOf(services.app, target.environment, "beforeStart"), prepared, services);
+  runPhase(phaseOf(target, services, "beforeStart"), prepared, services);
 
 /**
  * An empty database's phases, a first boot's or a Reset's: beforeStart, so
@@ -235,7 +244,7 @@ async function freshDatabase(
   services: LongLivedServices,
 ) {
   await beforeStart(target, prepared, services);
-  await runPhase(phaseOf(services.app, target.environment, "firstBoot"), prepared, services);
+  await runPhase(phaseOf(target, services, "firstBoot"), prepared, services);
 }
 
 /**
@@ -327,6 +336,8 @@ async function rollBack(
   const run = services.docker;
   const previous = action.rollbackTo;
   let restoreFailed = false;
+  // A timed-out phase's container may still write: it goes before the restore.
+  await removeOneOffs(prepared, services);
   try {
     check(await run.stop(prepared, keepRunning(services.app)), "stop");
     const back =
@@ -359,9 +370,24 @@ async function rollBack(
   }
 }
 
-/** Stops every service, the database included. Failures are logged. */
+/**
+ * Removes every one-off container of the project, such as a timed-out
+ * phase's, which `stop` and `down` leave running. Failures are logged.
+ */
+async function removeOneOffs(prepared: Prepared, services: LongLivedServices) {
+  const name = prepared.project;
+  const removed = await services.docker.removeOneOffs(prepared).catch((error: unknown) => {
+    console.error(`${name}: couldn't remove its one-off containers: ${errorText(error)}`);
+  });
+  if (removed !== undefined && removed.exitCode !== 0) {
+    console.error(`${name}: couldn't remove its one-off containers: exited ${removed.exitCode}`);
+  }
+}
+
+/** Stops every service, the database included, and its one-off containers. Failures are logged. */
 async function stopAll(prepared: Prepared, services: LongLivedServices) {
   const name = prepared.project;
+  await removeOneOffs(prepared, services);
   const stopped = await services.docker.stop(prepared).catch((stopError: unknown) => {
     console.error(`${name}: couldn't stop it: ${errorText(stopError)}`);
   });
@@ -386,6 +412,7 @@ async function removeFirstBoot(
       console.error(`${name}: ${step} exited ${done.exitCode}`);
     }
   };
+  await removeOneOffs(prepared, services);
   await quietly("down", services.docker.down(prepared));
   if (progress.ownsVolume) {
     await quietly("volume rm", services.docker.removeVolume(target));

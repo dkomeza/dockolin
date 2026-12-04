@@ -293,6 +293,12 @@ longLived:
 Commands shared between environments repeat, or use a YAML anchor, as
 `&migrate` and `*migrate` above.
 
+Each command runs in a container named `<project>-<phase>-<place>-<deploy's
+start>`, such as `banki-edge-beforestart-1-1792497600000`. A command that
+times out leaves that container running, so the agent removes it, and a
+failed deploy removes every one-off container of the project before it stops,
+restores or removes anything, so none writes on under a restored Snapshot.
+
 `beforeStart` always runs before `firstBoot`, so the schema exists before
 `firstBoot` writes to it. The order of each deploy:
 

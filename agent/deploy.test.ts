@@ -7,7 +7,7 @@ import {
   confirm,
   deploy,
 } from "./deploy";
-import { type ComposeTarget, type Prepared, previewInjection } from "./docker";
+import { type ComposeTarget, type Invocation, type Prepared, previewInjection } from "./docker";
 import type { PreviewKey } from "./naming";
 import { PangolinError } from "./pangolin";
 import type { Action, DeploymentStatus, DockerProject } from "./planner";
@@ -118,16 +118,16 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
       },
       down: (file: Prepared) => result("down", file),
       pull: (file: Prepared) => result("pull", file),
-      runCommand: (
-        file: Prepared,
-        invocation: { args: string[]; stdin?: string },
-        name: string,
-      ) => {
+      runCommand: (file: Prepared, invocation: Invocation, name: string) => {
         if (name === "setup") {
           passwords.push(invocation.stdin?.trim() ?? "");
           log.push(`email ${invocation.args[invocation.args.indexOf("--email") + 1]}`);
         }
         return result(name, file);
+      },
+      removeContainer: (container: string) => {
+        log.push(`docker rm ${container}`);
+        return Promise.resolve(ok());
       },
       up: (file: Prepared) => result("up", file),
       health: (file: Prepared) => result("health", file),
@@ -341,12 +341,46 @@ describe("deploy", () => {
     expect(quiet[1]).toHaveBeenCalledWith(expect.stringContaining("afterHealthy: warm exited 1"));
   });
 
+  test("a beforeStart command that times out has its container removed before the Preview is stopped", async () => {
+    const fake = fakes({ migrate: { ...exited(137), timedOut: true } });
+
+    await deploy(deployAction(), fake.services);
+
+    expect(fake.log.slice(-5)).toEqual([
+      "docker migrate aaaaaaa",
+      // Its `docker compose run` was killed, but its container runs on.
+      `docker rm banki-pr-5-beforestart-1-${NOW.getTime()}`,
+      "docker stop aaaaaaa",
+      "status 7 failure migrate timed out",
+      "status 3 inactive superseded by a newer deploy",
+    ]);
+  });
+
+  test("names each command's one-off container by its project, phase, place and the deploy's start", async () => {
+    const fake = fakes();
+    const containers: string[] = [];
+    const runCommand = fake.services.docker.runCommand;
+    fake.services.docker.runCommand = (file, invocation, name) => {
+      containers.push(invocation.container);
+      return runCommand(file, invocation, name);
+    };
+
+    await deploy(deployAction(), fake.services);
+
+    expect(containers).toEqual([
+      `banki-pr-5-beforestart-1-${NOW.getTime()}`,
+      `banki-pr-5-firstboot-1-${NOW.getTime()}`,
+      `banki-pr-5-firstboot-2-${NOW.getTime()}`,
+    ]);
+  });
+
   test("an afterHealthy command that times out says so in the success", async () => {
     const fake = fakes({ notify: { ...exited(137), timedOut: true } });
 
     await deploy(deployAction(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
 
     expect(fake.log).toContain(`status 7 success deployed aaaaaaa, notify timed out ${URL}`);
+    expect(fake.log).toContain(`docker rm banki-pr-5-afterhealthy-2-${NOW.getTime()}`);
     expect(fake.log).not.toContain("docker stop aaaaaaa");
   });
 
@@ -584,6 +618,31 @@ describe("a Slug Preview's deploy", () => {
         web: { memory: "48m", cpus: "0.25" },
       });
     }
+  });
+
+  test("taken down once it is routed runs no afterHealthy, and is marked nothing", async () => {
+    const fake = fakes();
+    fake.setLatest("queued", "inactive");
+
+    await deploy(slugDeploy(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
+
+    expect(fake.log.slice(-4)).toEqual([
+      "docker health aaaaaaa",
+      "pangolin createOrKeep blue",
+      "latest status 7",
+      "latest status 7",
+    ]);
+    expect(fake.log).not.toContain("docker warm aaaaaaa");
+  });
+
+  test("whose status can't be read once it is routed still runs afterHealthy", async () => {
+    const fake = fakes();
+    fake.setLatest("queued", new Error("GitHub 502"), "queued");
+
+    await deploy(slugDeploy(), { ...fake.services, app: withPhases(AFTER_HEALTHY) });
+
+    expect(fake.log).toContain("docker warm aaaaaaa");
+    expect(fake.log).toContain("status 7 success deployed aaaaaaa https://blue.banki.dkomeza.com");
   });
 
   test("taken down while it deployed isn't marked a success, which would bring it back", async () => {

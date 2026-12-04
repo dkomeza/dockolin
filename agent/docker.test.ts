@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   commandInvocation,
+  oneOffName,
   type Listed,
   previewInjection,
   previewVariables,
@@ -309,13 +310,16 @@ describe("a lifecycle phase's command", () => {
 
   test("runs in a one-off container of its service, a secret in stdin going nowhere else", () => {
     const [setup] = APP.config.previews?.firstBoot ?? [];
-    const invocation = commandInvocation(setup!, read);
+    const invocation = commandInvocation(setup!, read, "banki-pr-5-firstboot-1-0");
 
     expect(invocation).toEqual({
+      container: "banki-pr-5-firstboot-1-0",
       args: [
         "run",
         "--rm",
         "-T",
+        "--name",
+        "banki-pr-5-firstboot-1-0",
         "api",
         "bun",
         "run",
@@ -332,9 +336,39 @@ describe("a lifecycle phase's command", () => {
 
   test("with no stdin, gets none", () => {
     const seed = APP.config.previews?.firstBoot[1];
-    expect(commandInvocation(seed!, read)).toEqual({
-      args: ["run", "--rm", "-T", "api", "bun", "run", "banki", "seed"],
+    expect(commandInvocation(seed!, read, "banki-pr-5-firstboot-2-0")).toEqual({
+      container: "banki-pr-5-firstboot-2-0",
+      args: [
+        "run",
+        "--rm",
+        "-T",
+        "--name",
+        "banki-pr-5-firstboot-2-0",
+        "api",
+        "bun",
+        "run",
+        "banki",
+        "seed",
+      ],
       stdin: undefined,
     });
+  });
+
+  test("runs in a container named by its project, phase, place and the deploy's start, as Docker takes names", () => {
+    const at = new Date("2026-10-20T12:00:00Z");
+    const names = [
+      oneOffName("banki-pr-5", "beforeStart", 0, at),
+      oneOffName("banki-slug-blue", "firstBoot", 1, at),
+      oneOffName("banki-edge", "afterHealthy", 0, at),
+      oneOffName("banki-edge", "afterHealthy", 0, new Date(at.getTime() + 1)),
+    ];
+
+    expect(names).toEqual([
+      `banki-pr-5-beforestart-1-${at.getTime()}`,
+      `banki-slug-blue-firstboot-2-${at.getTime()}`,
+      `banki-edge-afterhealthy-1-${at.getTime()}`,
+      `banki-edge-afterhealthy-1-${at.getTime() + 1}`,
+    ]);
+    for (const name of names) expect(name).toMatch(/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/);
   });
 });

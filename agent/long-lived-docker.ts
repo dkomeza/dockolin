@@ -7,6 +7,7 @@ import {
   failure,
   lines,
   type Prepared,
+  removeOneOffs,
   serviceState,
   UP_WAIT_SECONDS,
 } from "./docker";
@@ -29,7 +30,15 @@ import { type Injection, postgresServiceMount, render, writeRendered } from "./t
 // app's own Postgres service. The `docker compose` commands themselves are
 // docker.ts's, on the rendered file.
 
-export { health, pull, runCommand, serviceStates, up } from "./docker";
+export {
+  health,
+  pull,
+  removeContainer,
+  removeOneOffs,
+  runCommand,
+  serviceStates,
+  up,
+} from "./docker";
 
 const COMPOSE_PROJECT = "com.docker.compose.project";
 
@@ -263,23 +272,7 @@ export async function stop(prepared: Prepared, keepRunning: string[] = []): Prom
     logAs: `${prepared.project} stop`,
   });
   if (stopped.exitCode !== 0) return stopped;
-  const oneoffs = await run(
-    [
-      "docker",
-      "ps",
-      "--all",
-      "--quiet",
-      "--filter",
-      `label=${COMPOSE_PROJECT}=${prepared.project}`,
-      "--filter",
-      "label=com.docker.compose.oneoff=True",
-    ],
-    { timeoutMs: LIST_TIMEOUT_MS },
-  );
-  if (oneoffs.exitCode !== 0) return oneoffs;
-  const ids = lines(oneoffs.stdout);
-  if (ids.length === 0) return oneoffs;
-  return run(["docker", "rm", "--force", ...ids], { timeoutMs: 60_000 });
+  return removeOneOffs(prepared);
 }
 
 /** An installation, by its app and environment: what its volume and Snapshots need. */
