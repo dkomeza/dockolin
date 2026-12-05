@@ -14,6 +14,7 @@ import { type App, builtServices, imagesOf } from "./app";
 import * as clone from "./clone";
 import {
   ageIdentity,
+  agentRepo,
   ConfigError,
   gitHubAppId,
   NEWTS_DIR,
@@ -84,6 +85,8 @@ type Settings = {
   pangolin: Pangolin;
   /** The PANGOLIN_ENDPOINT every app's Newts reach Pangolin at. */
   newtEndpoint: string;
+  /** The agent repo, `owner/name`, whose `main` the agent updates itself from. */
+  agentRepo: string;
   /** An installation token for the agent repo, which its clone fetches with. */
   agentToken: () => Promise<string>;
 };
@@ -104,6 +107,8 @@ async function start(): Promise<Settings> {
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
     const endpoint = newtEndpoint();
+    const repo = agentRepo();
+    console.log(`Updates itself from ${repo}'s main, which the GitHub App must be installed on`);
     // Read on every use, like the App's key: an identity that can't be read stops the start.
     const recipient = await identityToRecipient(ageIdentity());
     console.log(
@@ -122,7 +127,8 @@ async function start(): Promise<Settings> {
       tokens,
       pangolin: org,
       newtEndpoint: endpoint,
-      agentToken: () => tokens.tokenFor(clone.AGENT_REPO),
+      agentRepo: repo,
+      agentToken: () => tokens.tokenFor(repo),
     };
     return { ...settings, apps: appsOf(settings) };
   } catch (error) {
@@ -140,12 +146,14 @@ const failedUpdates = new Set<string>();
  * the loop like any action; on success the new agent replaces this one in the
  * middle of it.
  */
-async function keepCurrent({ agentToken }: Settings): Promise<void> {
+async function keepCurrent({ agentRepo: repo, agentToken }: Settings): Promise<void> {
   let main: string;
   try {
-    main = await clone.fetchMain(await agentToken());
+    main = await clone.fetchMain(await agentToken(), repo);
   } catch (error) {
-    console.error(`Self-update: couldn't fetch main, trying again next loop: ${errorText(error)}`);
+    console.error(
+      `Self-update: couldn't fetch ${repo}'s main, trying again next loop: ${errorText(error)}`,
+    );
     return;
   }
   // Empty for an agent a person started; the helper sets it to what it builds.

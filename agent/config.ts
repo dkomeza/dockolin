@@ -89,6 +89,26 @@ export function gitHubAppId(env: Record<string, string | undefined> = process.en
   return value;
 }
 
+/** The agent repo when agent.env doesn't name one: upstream dockolin. */
+export const DEFAULT_AGENT_REPO = "dkomeza/dockolin";
+
+/**
+ * The agent repo (DOCKOLIN_REPO, from agent.env), read on start: the
+ * `owner/name` whose `main` the agent clones and updates itself from, which
+ * the GitHub App must be installed on. An operator who isn't dkomeza names
+ * their own fork, since their App can't be installed on upstream.
+ */
+export function agentRepo(env: Record<string, string | undefined> = process.env): string {
+  const value = env.DOCKOLIN_REPO?.trim();
+  if (value === undefined || value === "") return DEFAULT_AGENT_REPO;
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/.test(value) || value.endsWith(".git")) {
+    throw new ConfigError(
+      `DOCKOLIN_REPO is ${JSON.stringify(value)}, not a GitHub repo's owner/name. Run bootstrap.`,
+    );
+  }
+  return value;
+}
+
 /** The Pangolin org. The agent makes each app's sites in it (sites.ts). */
 export function pangolinSettings() {
   return {

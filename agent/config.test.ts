@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { ageIdentity, ConfigError, gitHubAppId, newtEndpoint } from "./config";
+import {
+  ageIdentity,
+  agentRepo,
+  ConfigError,
+  DEFAULT_AGENT_REPO,
+  gitHubAppId,
+  newtEndpoint,
+} from "./config";
 import { TEST_IDENTITY } from "./test-secrets";
 
 // The agent's own settings come from agent.env and its secret files, which
@@ -40,6 +47,30 @@ describe("the Newts' endpoint", () => {
   for (const value of ["pangolin.example.com", "https://a b", "https://$HOST", "ftp://x"]) {
     test(`refuses ${JSON.stringify(value)}, which isn't a URL a Newt's env file can hold`, () => {
       expect(() => newtEndpoint({ NEWT_ENDPOINT: value })).toThrow(ConfigError);
+    });
+  }
+});
+
+describe("the agent repo", () => {
+  test("is read from the environment, without surrounding whitespace", () => {
+    expect(agentRepo({ DOCKOLIN_REPO: " you/dockolin " })).toBe("you/dockolin");
+  });
+
+  for (const value of [undefined, "", " "]) {
+    test(`is upstream dockolin when unset: ${JSON.stringify(value)}`, () => {
+      expect(agentRepo({ DOCKOLIN_REPO: value })).toBe(DEFAULT_AGENT_REPO);
+    });
+  }
+
+  for (const value of [
+    "dockolin",
+    "https://github.com/you/dockolin",
+    "you/dockolin.git",
+    "a/b/c",
+    "you/$X",
+  ]) {
+    test(`refuses ${JSON.stringify(value)}, which isn't owner/name`, () => {
+      expect(() => agentRepo({ DOCKOLIN_REPO: value })).toThrow(ConfigError);
     });
   }
 });

@@ -3,25 +3,28 @@
 The agent's design was decided in banki, before the agent left it, and those
 decisions stay recorded there, in banki's ADRs. They aren't copied here: they
 also decide things that are only banki's own (its Slug workflow, its Releases,
-its sign-in cookie).
+its sign-in cookie). banki has since moved onto the shared agent, and is now
+one app among others: [docs/examples/banki/](examples/banki/) is its deploy
+config, kept here as the worked example.
 
 An `ADR-00xx` in this repo, in the code or the docs, is one of banki's:
 
 | ADR                                                                                                                                     | What it decided                                                                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| [ADR-0008](https://github.com/dkomeza/banki/blob/main/docs/adr/0008-previews-pulled-by-an-agent-on-the-home-server.md)                  | Previews are pulled from prebuilt images by an agent on the home server: GitHub never reaches the server.                  |
+| [ADR-0008](https://github.com/dkomeza/banki/blob/main/docs/adr/0008-previews-pulled-by-an-agent-on-the-home-server.md)                  | Previews are pulled from prebuilt images by an agent on the server: GitHub never reaches the server.                       |
 | [ADR-0009](https://github.com/dkomeza/banki/blob/main/docs/adr/0009-the-pull-agent-updates-itself-through-a-helper-container.md)        | The agent updates itself from its own clone of `main`, through a helper container.                                         |
 | [ADR-0011](https://github.com/dkomeza/banki/blob/main/docs/adr/0011-slug-previews-dispatched-from-main-in-a-pool-of-their-own.md)       | Slug Previews are dispatched from `main` and run in a pool of their own.                                                   |
 | [ADR-0017](https://github.com/dkomeza/banki/blob/main/docs/adr/0017-edge-follows-main-and-releases-promote-its-images-to-production.md) | Edge follows `main`, a Release promotes Edge's images to Production, and both are deployed with a Snapshot and a rollback. |
 
 ## What changed since
 
-Each still holds, with these changes from the Shared pull agent project. Where
+Each still holds, with these changes made since the agent left banki. Where
 an ADR and this repo's docs disagree, the docs say how the agent works now.
 
 - **One agent for many apps.** What the ADRs say of banki, the agent now does
-  for each app the GitHub App is installed on. Each app has its own names, networks,
-  Newts, Pangolin sites and secrets, so no app reaches another's containers
+  for each app the GitHub App is installed on. Each app has its own names,
+  networks, Newts, Pangolin sites and secrets, so no app reaches another's
+  containers
   ([deploy-config.md](deploy-config.md#each-apps-own-networks-newts-and-secrets)).
   Where ADR-0008 has one shared `banki-previews` network, each app has
   `<app>-previews`.
@@ -33,11 +36,22 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
 - **A GitHub App instead of a PAT.** ADR-0008's agent called GitHub with a
   fine-grained PAT. It now gets a token per repo from a GitHub App, which
   expires after an hour ([github-app.md](github-app.md)).
-- **The agent updates itself from this repo.** ADR-0009's agent fetched banki's
-  `main` anonymously and rebuilt when `deploy/preview/` changed. It now fetches
-  `dkomeza/dockolin`'s `main` with an installation token, and rebuilds whenever `main` moves. It knows its commit from
-  `DOCKOLIN_COMMIT`, not `BANKI_PREVIEW_COMMIT`
+- **The agent updates itself from the agent repo.** ADR-0009's agent fetched
+  banki's `main` anonymously and rebuilt when `deploy/preview/` changed. It
+  now fetches the agent repo's `main` with an installation token, and
+  rebuilds whenever `main` moves. It knows its commit from `DOCKOLIN_COMMIT`,
+  not `BANKI_PREVIEW_COMMIT`
   ([github-app.md](github-app.md#self-update)).
+- **The agent repo is a setting.** The agent first updated itself from
+  `dkomeza/dockolin`, fixed in its code. A GitHub App set to "Only on this
+  account" can't be installed on another account's repo, so an operator on
+  another account could never fetch it, and their agent never updated
+  itself. The agent repo is now `DOCKOLIN_REPO` in `agent.env`, as
+  `owner/name`, which `bootstrap` asks for last; unset, it is
+  `dkomeza/dockolin`. An operator forks dockolin, installs their App on the
+  fork and names it there, so whoever can merge to the fork's `main` decides
+  what runs as root on their server
+  ([server-setup.md](server-setup.md#1-fork-dockolin)).
 - **Images are built by one shared workflow.** ADR-0017's multi-arch `main`
   builds and sweep, and the PR builds and cleanup, are this repo's
   [images workflow](images-workflow.md), which each app calls.
@@ -54,11 +68,11 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
 - **The agent picks each app's subnets.** ADR-0008's `banki-previews` was on
   a `/24` chosen by hand, and so, for a while, were each app's two networks,
   in its line of the server's list of apps, since gone (see below). The
-  agent now picks them itself, from `172.31.0.0/16`, from the top down: a `/26` for an app's Previews
-  network and a `/28` for its long-lived network, clear of every Docker
-  network on the server. The networks are the record: once one exists, the
-  agent reads its subnet back from Docker, and there is no state file. A
-  deploy config whose Previews or environments don't fit is refused
+  agent now picks them itself, from `172.31.0.0/16`, from the top down: a
+  `/26` for an app's Previews network and a `/28` for its long-lived
+  network, clear of every Docker network on the server. The networks are
+  the record: once one exists, the agent reads its subnet back from Docker,
+  and there is no state file. A deploy config whose Previews or environments don't fit is refused
   ([deploy-config.md](deploy-config.md#each-apps-subnets)).
 - **The agent makes each app's Pangolin sites.** ADR-0008's Previews site and
   Newt, and each app's two sites after it, were made by hand, with their Newt
@@ -78,8 +92,8 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   app, read once on start, so adding one also took a restart. The agent now
   lists the repos its GitHub App is installed on, on every loop, and a repo
   with a deploy config on its `main` is an app. The App is private, so only
-  dkomeza can install it on a repo, which makes the installation as safe an
-  allowlist as the file was. Repos are known by their numeric IDs, so a
+  the App's owner can install it on a repo, which makes the installation as
+  safe an allowlist as the file was. Repos are known by their numeric IDs, so a
   rename is safe. An app's name is its config's `name`, or else its repo's:
   an app on the server keeps its name while its repo is installed, and two
   installed repos that claim a name nobody holds, or overlapping domains, are

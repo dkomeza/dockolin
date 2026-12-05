@@ -3,9 +3,10 @@
 #
 #   docker compose -f agent.compose.yaml up -d --build
 #
-# From then on the agent updates itself (ADR-0009, BAN-111): when this repo's
-# `main` moves, a helper container runs that same command on the agent's own
-# clone of `main`, with DOCKOLIN_SECRETS and DOCKOLIN_COMMIT set.
+# From then on the agent updates itself (ADR-0009, BAN-111): when the agent
+# repo's `main` moves (DOCKOLIN_REPO in agent.env: this repo, or your fork),
+# a helper container runs that same command on the agent's own clone of
+# `main`, with DOCKOLIN_SECRETS and DOCKOLIN_COMMIT set.
 #
 # Its settings and secrets come from `./bootstrap`, which writes them to
 # $DOCKOLIN_SECRETS (default ~/.config/dockolin), outside the clone.
@@ -43,9 +44,10 @@ services:
       # same path: Compose reads the env files and has the daemon mount the
       # secret files from there.
       DOCKOLIN_SECRETS: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}
-    # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID and NEWT_ENDPOINT:
-    # not secret. Each app's limits are in its own deploy config, on its
-    # main, and the agent makes its Pangolin sites itself.
+    # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID, NEWT_ENDPOINT and
+    # DOCKOLIN_REPO, the fork of this repo it updates itself from: not
+    # secret. Each app's limits are in its own deploy config, on its main,
+    # and the agent makes its Pangolin sites itself.
     env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/agent.env
     # Files under /run/secrets, so none is in its environment in
     # `docker inspect`.
