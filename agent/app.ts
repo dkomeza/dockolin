@@ -1,6 +1,7 @@
 import type { AppEntry, DeployConfig, Resources } from "./app-config";
 import type { Names } from "./naming";
 import type { PreviewKey } from "./naming";
+import type { LockOnMain } from "./secrets-lock";
 import type { Subnets } from "./subnets";
 import type { Template } from "./template";
 
@@ -15,6 +16,8 @@ export type App = EntryWithSubnets & {
   /** The `main` commit its config and templates were read at. */
   commit: string;
   config: DeployConfig;
+  /** Its secrets lock at `commit`, read only when its config names a secret. */
+  secretsLock: LockOnMain;
   names: Names;
   /** Set when the config has `previews`. */
   previewTemplate: Template | undefined;
@@ -36,5 +39,5 @@ export const builtServices = (app: Pick<App, "config">): string[] =>
 export const previewResources = (app: Pick<App, "config">, key: PreviewKey): Resources =>
   (typeof key === "number" ? app.config.previews?.pr : app.config.previews?.slug)?.resources ?? {};
 
-/** A file of the app's secrets directory, as config.ts reads the agent's own. */
-export type ReadSecret = (name: string) => string;
+/** One of the app's secrets, by its GitHub Actions secret's name, from its secrets lock (secrets-lock.ts). */
+export type ReadSecret = (name: string) => Promise<string>;

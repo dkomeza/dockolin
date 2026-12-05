@@ -1,6 +1,9 @@
-# The agent's image takes only the agent's code: each app's templates come
-# from that app's main.
+# The agent's image takes only the agent's code and its dependencies'
+# lockfile: each app's templates come from that app's main.
 *
+!package.json
+!bun.lock
 !agent/*.ts
 agent/*.test.ts
 agent/test-app.ts
+agent/test-secrets.ts

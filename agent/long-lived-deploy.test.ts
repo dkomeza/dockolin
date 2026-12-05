@@ -7,6 +7,7 @@ import type { Invocation, Prepared } from "./docker";
 import { deployLongLived, type LongLivedDeployAction } from "./long-lived-deploy";
 import type { Installation, LongLivedTarget, SnapshotCommand } from "./long-lived-docker";
 import type { RunResult } from "./run";
+import { SecretsLockError } from "./secrets-lock";
 import { RESTORE_UNFINISHED_EXIT } from "./snapshot";
 import { exampleApp } from "./test-app";
 
@@ -171,8 +172,8 @@ function fakes(results: Partial<Record<Step, RunResult[]>> = {}, app = APP) {
       removeImage: (ref: string) => result("image rm", ref),
     },
     readSecret: (name: string) => {
-      if (secretError !== undefined) throw secretError;
-      return name === "edge-password" ? PASSWORD : EMAIL;
+      if (secretError !== undefined) return Promise.reject(secretError);
+      return Promise.resolve(name === "BANKI_EDGE_PASSWORD" ? PASSWORD : EMAIL);
     },
     sleep: () => Promise.resolve(),
   };
@@ -645,7 +646,7 @@ describe("a first boot", () => {
 
   test("on Edge without its Email or Password, fails with a fixed reason and removes what it made", async () => {
     const { log, services, failSecrets } = fakes();
-    failSecrets(new ConfigError("Can't read the secret edge-password"));
+    failSecrets(new ConfigError("Can't read the secret age-key"));
 
     await deployLongLived(deployAction({ volume: "missing" }), services);
 
@@ -653,6 +654,23 @@ describe("a first boot", () => {
       "docker down edge aaaaaaa",
       "docker volume rm edge",
       "status 9 failure setup: a secret is missing, see the agent's log",
+    ]);
+  });
+
+  test("on Edge whose secret isn't in its secrets lock, says so in its status and removes what it made", async () => {
+    const { log, services, failSecrets } = fakes();
+    failSecrets(
+      new SecretsLockError(
+        "BANKI_EDGE_EMAIL isn't in .dockolin/secrets.lock.yaml: run the secrets workflow",
+      ),
+    );
+
+    await deployLongLived(deployAction({ volume: "missing" }), services);
+
+    expect(log.slice(-3)).toEqual([
+      "docker down edge aaaaaaa",
+      "docker volume rm edge",
+      "status 9 failure setup: BANKI_EDGE_EMAIL isn't in .dockolin/secrets.lock.yaml: run the secrets workflow",
     ]);
   });
 });
@@ -780,7 +798,7 @@ describe("a Reset of Edge", () => {
 
   test("without Edge's Email or Password, is rolled back with a fixed reason", async () => {
     const { log, services, failSecrets } = fakes();
-    failSecrets(new ConfigError("Can't read the secret edge-password"));
+    failSecrets(new ConfigError("Can't read the secret age-key"));
 
     await deployLongLived(reset(), services);
 

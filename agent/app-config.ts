@@ -31,19 +31,14 @@ export const DEFAULT_TEMPLATES = {
 // ---------------------------------------------------------------------------
 // An app.
 
-/** An app the agent deploys: its name, its repo and its secrets directory. */
+/** An app the agent deploys: its name and its repo. */
 export type AppEntry = {
   /** The app's name, which every project, network, volume and label of it starts with. */
   name: string;
   /** `owner/name` on GitHub, as the installation last listed it. */
   repo: string;
-  /** The repo's numeric ID on GitHub, which a rename or a transfer keeps: the app's key. */
+  /** The repo's numeric ID on GitHub, which a rename or a transfer keeps: the app's key, and what its secrets are bound to (secrets-lock.ts). */
   repoId: number;
-  /**
-   * The directory, inside the agent's container, of the app's own secret
-   * files: `<app secrets root>/<name>`, so no two apps share one.
-   */
-  secretsDir: string;
 };
 
 /**
@@ -77,7 +72,11 @@ export function appNameOf(config: Pick<DeployConfig, "name">, repo: string): str
 // ---------------------------------------------------------------------------
 // The deploy config.
 
-/** A secret file of the app's, read from its secrets directory when the command runs. */
+/**
+ * A GitHub Actions secret of the app's repo, by its name. The app's secrets
+ * workflow encrypts it into the secrets lock on its `main`, and the agent
+ * decrypts it from there when the command runs (secrets-lock.ts).
+ */
 export type SecretRef = { secret: string };
 
 /** One command run in a one-off container of a service: a step of a lifecycle phase. */
@@ -193,7 +192,9 @@ export type DeployConfig = {
 };
 
 const SERVICE = /^[a-z][a-z0-9_-]{0,30}$/;
-const SECRET = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** A GitHub Actions secret's name, as GitHub takes one: never from a digit, nor GITHUB_. */
+export const SECRET_NAME = /^[A-Z_][A-Z0-9_]*$/;
+const SECRET_NAME_SHAPE = "uppercase letters, digits and _, not from a digit";
 const ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** The environment name whose project, `<app>-newts`, is the app's Newts': see newts.ts. */
 const NEWTS = "newts";
@@ -604,9 +605,35 @@ function commands(fields: Fields, key: Phase): Command[] {
 
 function secretRef(value: unknown, at: string): SecretRef {
   const fields = Fields.of(value, at, ["secret"]);
-  return {
-    secret: fields.string("secret", SECRET, "the name of a file in the app's secrets directory"),
-  };
+  const name = fields.value.secret;
+  // A file name from before secrets came from GitHub, such as preview-email.
+  if (typeof name === "string" && name !== "" && !SECRET_NAME.test(name)) {
+    throw new AppConfigError(
+      `${fields.path("secret")}: ${JSON.stringify(name)} isn't a GitHub Actions secret's name: use the name of the app repo's secret, ${SECRET_NAME_SHAPE}`,
+    );
+  }
+  const secret = fields.string("secret", SECRET_NAME, `a GitHub Actions secret's name`);
+  if (secret.startsWith("GITHUB_")) {
+    throw new AppConfigError(
+      `${fields.path("secret")}: ${secret} starts with GITHUB_, which GitHub keeps for its own`,
+    );
+  }
+  return { secret };
+}
+
+/** Every GitHub Actions secret the config's commands name, once each, sorted. */
+export function secretNames(config: DeployConfig): string[] {
+  const all = [config.previews, ...(config.longLived?.environments ?? [])].flatMap((pool) =>
+    pool === undefined
+      ? []
+      : PHASES.flatMap((phase) =>
+          pool[phase].flatMap((command) => [
+            ...command.command.filter((arg) => typeof arg !== "string"),
+            ...(command.stdin === undefined ? [] : [command.stdin]),
+          ]),
+        ),
+  );
+  return [...new Set(all.map((ref) => ref.secret))].toSorted();
 }
 
 function resources(fields: Fields, services: string[]): Resources {

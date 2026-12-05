@@ -8,6 +8,7 @@ import {
   longLivedVariables,
 } from "./agent/long-lived-docker";
 import { isRecord } from "./agent/parse";
+import { SECRETS_LOCK_PATH } from "./agent/secrets-lock";
 import { render, writeRendered } from "./agent/template";
 import { EXAMPLE_COMMIT, exampleApp, exampleFile } from "./agent/test-app";
 import { run } from "./agent/run";
@@ -104,11 +105,14 @@ describe.skipIf(!hasDocker)("banki's deploy config", () => {
       { commit: EXAMPLE_COMMIT, config: parseDeployConfig(exampleFile(DEPLOY_CONFIG_PATH)) },
       {
         mainCommit: () => Promise.resolve(EXAMPLE_COMMIT),
-        fileAt: (path) => Promise.resolve(exampleFile(path)),
+        // The example has no secrets lock: banki's secrets workflow writes its own.
+        fileAt: (path) =>
+          Promise.resolve(path === SECRETS_LOCK_PATH ? undefined : exampleFile(path)),
       },
     );
 
     expect(app?.config.domain).toBe("banki.dkomeza.com");
+    expect(app?.secretsLock).toEqual({ kind: "missing" });
     expect(app?.previewTemplate?.services).toEqual(["api", "web"]);
     expect(app?.longLivedTemplate?.services).toEqual(["api", "web"]);
     expect(exampleFile(DEPLOY_CONFIG_PATH)).toContain("domain: banki.dkomeza.com");

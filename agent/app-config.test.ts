@@ -6,6 +6,7 @@ import {
   DEFAULT_TEMPLATES,
   domainsOverlap,
   parseDeployConfig,
+  secretNames,
 } from "./app-config";
 import { exampleFile } from "./test-app";
 
@@ -45,8 +46,17 @@ const postgres = (snapshot: Record<string, unknown> = {}) =>
 
 /** A lifecycle phase of one command, named `name`, with a secret in its argv and its stdin. */
 const phaseCommand = (name: string) => [
-  { name, service: "web", command: ["x", { secret: "token" }], stdin: { secret: "password" } },
+  { name, service: "web", command: ["x", { secret: "TOKEN" }], stdin: { secret: "PASSWORD" } },
 ];
+
+/** A config whose one firstBoot command names `secret` in its argv. */
+const withSecret = (secret: string) => ({
+  ...minimal(),
+  previews: {
+    ...minimal().previews,
+    firstBoot: [{ service: "web", command: ["x", { secret }], stdin: { secret: "PASSWORD" } }],
+  },
+});
 
 const refusal = (value: unknown) => {
   try {
@@ -122,7 +132,7 @@ describe("the deploy config", () => {
       reserved: ["runner"],
     });
     expect(config.previews?.firstBoot.map((command) => command.name)).toEqual(["setup", "seed"]);
-    expect(config.previews?.firstBoot[0]?.stdin).toEqual({ secret: "preview-password" });
+    expect(config.previews?.firstBoot[0]?.stdin).toEqual({ secret: "BANKI_PREVIEW_PASSWORD" });
     expect(config.previews?.beforeStart.map((command) => command.command)).toEqual([
       ["bun", "run", "banki", "migrate"],
     ]);
@@ -253,11 +263,49 @@ describe("the deploy config", () => {
     );
   });
 
-  test("refuses a command whose secret is a path, so it names only its app's own files", () => {
-    const firstBoot = [{ service: "web", command: ["x"], stdin: { secret: "../github-app-key" } }];
-    expect(refusal({ ...minimal(), previews: { ...minimal().previews, firstBoot } })).toContain(
-      "previews.firstBoot[0].stdin.secret",
+  test("takes a GitHub Actions secret's name", () => {
+    for (const name of ["PREVIEW_EMAIL", "_X", "A1", "BANKI_EDGE_PASSWORD"]) {
+      expect(refusal(withSecret(name))).toBe("accepted");
+    }
+  });
+
+  test("refuses a secret's file name from before, saying to use the GitHub secret's name", () => {
+    expect(refusal(withSecret("preview-email"))).toBe(
+      "previews.firstBoot[0].command[1].secret: \"preview-email\" isn't a GitHub Actions secret's name: use the name of the app repo's secret, uppercase letters, digits and _, not from a digit",
     );
+  });
+
+  test("refuses a name GitHub wouldn't take for a secret, or keeps for its own", () => {
+    for (const name of ["../github-app-key", "1PASSWORD", "PREVIEW-EMAIL", "Preview_Email", ""]) {
+      expect(refusal(withSecret(name))).toContain("previews.firstBoot[0].command[1].secret");
+    }
+    for (const name of ["GITHUB_TOKEN", "GITHUB_X"]) {
+      expect(refusal(withSecret(name))).toBe(
+        `previews.firstBoot[0].command[1].secret: ${name} starts with GITHUB_, which GitHub keeps for its own`,
+      );
+    }
+  });
+
+  test("lists every secret its commands name, once each, sorted", () => {
+    const phases = {
+      firstBoot: [{ service: "web", command: ["x", { secret: "B" }], stdin: { secret: "A" } }],
+      afterHealthy: [{ service: "web", command: ["x"], stdin: { secret: "C" } }],
+    };
+    const config = checkDeployConfig({
+      ...longLived({ beforeStart: phases.firstBoot }),
+      previews: { ...minimal().previews, ...phases },
+    });
+    expect(secretNames(config)).toEqual(["A", "B", "C"]);
+    expect(secretNames(checkDeployConfig(minimal()))).toEqual([]);
+  });
+
+  test("lists banki's four secrets", () => {
+    expect(secretNames(parseDeployConfig(exampleFile(".dockolin/deploy.yaml")))).toEqual([
+      "BANKI_EDGE_EMAIL",
+      "BANKI_EDGE_PASSWORD",
+      "BANKI_PREVIEW_EMAIL",
+      "BANKI_PREVIEW_PASSWORD",
+    ]);
   });
 
   test("takes each lifecycle phase under previews and under each long-lived environment", () => {
@@ -277,8 +325,8 @@ describe("the deploy config", () => {
       expect(found?.afterHealthy[0]).toEqual({
         name: "warm",
         service: "web",
-        command: ["x", { secret: "token" }],
-        stdin: { secret: "password" },
+        command: ["x", { secret: "TOKEN" }],
+        stdin: { secret: "PASSWORD" },
       });
     }
   });

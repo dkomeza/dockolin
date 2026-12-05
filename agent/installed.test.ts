@@ -148,7 +148,6 @@ describe("the installed apps", () => {
           name: "banki",
           repo: "dkomeza/banki",
           repoId: 101,
-          secretsDir: "/run/secrets/app-secrets/banki",
         },
         commit: COMMIT_A,
       },

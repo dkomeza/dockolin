@@ -47,31 +47,24 @@ services:
     # not secret. Each app's limits are in its own deploy config, on its
     # main, and the agent makes its Pangolin sites itself.
     env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/agent.env
-    # Files under /run/secrets, so neither is in its environment in
+    # Files under /run/secrets, so none is in its environment in
     # `docker inspect`.
     secrets:
       - github-app-key
       - pangolin-api-key
+      - age-key
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
       # Its own clone of the agent repo's `main`, which only it writes to.
       - dockolin-src:/src
-      # Each app's own secrets, in app-secrets/<app>: its lifecycle phases read
-      # only their own app's. None of the agent's is in there, so no deploy
-      # config can hand them to its containers. bootstrap makes the
-      # directories, and a missing one stops the agent from starting.
-      - type: bind
-        source: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/app-secrets
-        target: /run/secrets/app-secrets
-        read_only: true
-        bind: { create_host_path: false }
       # Each app's Newts' settings, newts/<app>-previews.env and
       # newts/<app>-long-lived.env, which the agent writes when it makes or
       # re-keys the app's Pangolin sites (agent/sites.ts), and Compose reads
       # in here when the agent brings the app's Newts up (agent/newts.ts).
-      # Read-write, unlike app-secrets/. Never in an app's secrets
-      # directory, so no lifecycle phase can read them.
+      # Read-write. No lifecycle phase can read them: an app's commands get
+      # only the secrets its own secrets lock holds. bootstrap makes the
+      # directory, and a missing one stops the agent from starting.
       - type: bind
         source: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/newts
         target: /run/secrets/newts
@@ -81,7 +74,7 @@ services:
     # DAC_READ_SEARCH, to read the secrets, the host user's files, mode
     # 0600; and DAC_OVERRIDE, to write each app's Newts' settings in newts/,
     # the host user's 0700 directory (BAN-121). Every other mount is
-    # read-only (app-secrets/) or root's own (the socket, and the clone's
+    # read-only (its secrets) or root's own (the socket, and the clone's
     # volume, so git needs nothing more), and the rest of its filesystem is
     # read-only: DAC_OVERRIDE reaches nothing but newts/.
     cap_drop: [ALL]
@@ -105,3 +98,7 @@ secrets:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/github-app-key
   pangolin-api-key:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/pangolin-api-key
+  # The server's age identity, which decrypts each app's secrets lock
+  # (docs/secrets-workflow.md). bootstrap makes it, and prints its recipient.
+  age-key:
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/age-key

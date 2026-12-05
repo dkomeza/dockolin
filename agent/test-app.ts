@@ -27,7 +27,6 @@ export const BANKI_ENTRY: EntryWithSubnets = {
   repo: "dkomeza/banki",
   repoId: 101,
   subnets: { previews: "172.31.255.192/26", longLived: "172.31.255.176/28" },
-  secretsDir: "/run/secrets/app-secrets/banki",
 };
 
 /** banki's App, from the worked example, with `overrides` on top. */
@@ -40,6 +39,7 @@ export function exampleApp(overrides: Partial<App> = {}): App {
     ...BANKI_ENTRY,
     commit: EXAMPLE_COMMIT,
     config,
+    secretsLock: { kind: "missing" },
     names: names({
       name: "banki",
       domain: config.domain,
