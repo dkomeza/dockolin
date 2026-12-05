@@ -32,15 +32,21 @@ import {
 //   REPO_ID       the app repo's numeric ID
 //   SECRETS_JSON  toJSON(secrets): the secrets the caller passed with
 //                 `secrets: inherit`
-//   BASE_LOCK     the lock on the branch of the open secrets pull request,
-//                 when there is one: the run starts from it rather than from
-//                 main's, so a rotation that isn't merged yet is kept
+//   BASE_LOCK     the path of a copy of the lock on the open secrets pull
+//                 request's branch, when there is one: the run starts from it
+//                 rather than from main's, so a rotation that isn't merged
+//                 yet is kept. Empty or unset for main's.
 // It writes to $GITHUB_OUTPUT: changed (true when it wrote a new lock), and
-// encrypted, kept and dropped, the names of each, space-separated.
+// encrypted, kept and dropped, the names of each, space-separated, as the
+// pull request's diff against main shows them.
 
 type Env = Record<string, string | undefined>;
 
-/** What a run did, by name, and the lock it wrote, if any. */
+/**
+ * What a run's lock is against main's, by name: encrypted, a ciphertext main
+ * hasn't (a new one, or one encrypted again); kept, one main has; dropped,
+ * one main has that the lock no longer does.
+ */
 export type LockResult = {
   changed: boolean;
   encrypted: string[];
@@ -97,6 +103,12 @@ export async function writeLock(
     throw new WorkflowError("SECRETS_JSON isn't JSON");
   }
   if (!isRecord(given)) throw new WorkflowError("SECRETS_JSON isn't a JSON object");
+  const branchLock = env.BASE_LOCK ?? "";
+  if (branchLock !== "" && !existsSync(branchLock)) {
+    throw new WorkflowError(
+      `BASE_LOCK is ${JSON.stringify(branchLock)}, which doesn't exist: the open pull request's lock wasn't written`,
+    );
+  }
 
   const configPath = join(appDir, DEPLOY_CONFIG_PATH);
   if (!existsSync(configPath)) throw new WorkflowError(`main has no ${DEPLOY_CONFIG_PATH}`);
@@ -126,7 +138,7 @@ export async function writeLock(
 
   // The lock this run starts from: the open pull request's, or else main's.
   const lockPath = join(appDir, SECRETS_LOCK_PATH);
-  const branchLock = env.BASE_LOCK ?? "";
+  const onMain = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const [where, basePath] =
     branchLock === ""
       ? (["main", lockPath] as const)
@@ -159,20 +171,12 @@ export async function writeLock(
   const again = mode === "rotate" || base === undefined || otherRepo || otherRecipient;
 
   const lock: SecretsLock = { repoId, recipient, secrets: {} };
-  const result: LockResult = { changed: false, encrypted: [], kept: [], dropped: [] };
   for (const name of names) {
-    const kept = again ? undefined : base?.secrets[name];
-    if (kept !== undefined) {
-      lock.secrets[name] = kept;
-      result.kept.push(name);
-      continue;
-    }
-    lock.secrets[name] = await sealSecret(recipient, { repoId, name }, values.get(name) ?? "");
-    result.encrypted.push(name);
+    lock.secrets[name] =
+      (again ? undefined : base?.secrets[name]) ??
+      (await sealSecret(recipient, { repoId, name }, values.get(name) ?? ""));
   }
-  result.dropped = Object.keys(base?.secrets ?? {})
-    .filter((name) => !names.includes(name))
-    .toSorted();
+  const result = againstMain(lock, onMain);
 
   const text = formatSecretsLock(lock);
   if (text === before) {
@@ -189,6 +193,26 @@ export async function writeLock(
     if (list.length > 0) print(`${what}: ${list.join(", ")}`);
   }
   return result;
+}
+
+/** `lock`'s names against main's lock, `onMain`: see {@link LockResult}. */
+function againstMain(lock: SecretsLock, onMain: string | undefined): LockResult {
+  let main: Record<string, string> = {};
+  try {
+    main = onMain === undefined ? {} : parseSecretsLock(onMain).secrets;
+  } catch (error) {
+    // A lock main has that is refused counts as none: every name is new.
+    if (!(error instanceof SecretsLockError)) throw error;
+  }
+  const names = Object.keys(lock.secrets).toSorted();
+  return {
+    changed: false,
+    encrypted: names.filter((name) => lock.secrets[name] !== main[name]),
+    kept: names.filter((name) => lock.secrets[name] === main[name]),
+    dropped: Object.keys(main)
+      .filter((name) => lock.secrets[name] === undefined)
+      .toSorted(),
+  };
 }
 
 if (import.meta.main) {

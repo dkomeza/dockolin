@@ -103,6 +103,10 @@ async function lockStep(
 /** What the test app's secret `name` is bound to. */
 const binding = (name: string) => ({ repoId: TEST_REPO_ID, name });
 
+/** The test app's lock of `secrets`, for the test server. */
+const lockOf = (secrets: Record<string, string>) =>
+  formatSecretsLock({ repoId: TEST_REPO_ID, recipient: TEST_RECIPIENT, secrets });
+
 /** Every secret of `text`, as the agent decrypts it for the test app. */
 async function decrypted(text: string | undefined): Promise<Record<string, string>> {
   if (text === undefined) throw new Error("no lock");
@@ -305,11 +309,15 @@ describe("the lock", () => {
   });
 
   test("on a push with a secrets pull request open, starts from its branch's lock, keeping an unmerged rotation", async () => {
-    // main has the vector; the open pull request rotated it, and still holds OLD_SECRET.
+    // main has the vector and GONE; the open pull request rotated the vector,
+    // and holds OLD_SECRET, which the config no longer names, besides.
     const onMain = formatSecretsLock({
       repoId: TEST_REPO_ID,
       recipient: TEST_RECIPIENT,
-      secrets: { [VECTOR.name]: VECTOR.armored },
+      secrets: {
+        [VECTOR.name]: VECTOR.armored,
+        GONE: await sealSecret(TEST_RECIPIENT, binding("GONE"), "gone"),
+      },
     });
     const rotated = await sealSecret(TEST_RECIPIENT, binding(VECTOR.name), VECTOR.value);
     const onBranch = formatSecretsLock({
@@ -328,14 +336,82 @@ describe("the lock", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.log).toContain("Starting from the lock on the open pull request's branch");
+    const lock = parseSecretsLock(result.lock ?? "");
+    expect(lock.secrets[VECTOR.name]).toBe(rotated);
+    expect(Object.keys(lock.secrets).toSorted()).toEqual([...NAMES]);
+    expect(await decrypted(result.lock)).toEqual(VALUES);
+    // Listed against main, as the pull request's diff shows it: the rotation stays in sight.
     expect(result.out).toEqual({
       changed: "true",
-      encrypted: "BANKI_EDGE_EMAIL BANKI_EDGE_PASSWORD BANKI_PREVIEW_PASSWORD",
-      kept: VECTOR.name,
-      dropped: "OLD_SECRET",
+      encrypted: NAMES.join(" "),
+      kept: "",
+      dropped: "GONE",
     });
-    expect(parseSecretsLock(result.lock ?? "").secrets[VECTOR.name]).toBe(rotated);
-    expect(await decrypted(result.lock)).toEqual(VALUES);
+  });
+
+  test("lists a rotation against main after a push that adds a name, not as kept", async () => {
+    // A rotation of all but BANKI_EDGE_PASSWORD, whose pull request is open,
+    // then a push that adds BANKI_EDGE_PASSWORD.
+    const three = NAMES.filter((name) => name !== "BANKI_EDGE_PASSWORD");
+    const sealed = async () =>
+      Object.fromEntries(
+        await Promise.all(
+          three.map(
+            async (name) =>
+              [name, await sealSecret(TEST_RECIPIENT, binding(name), VALUES[name] ?? "")] as const,
+          ),
+        ),
+      );
+    const onMain = lockOf(await sealed());
+    const rotation = await sealed();
+
+    const result = await lockStep(
+      { BASE_LOCK: "branch.lock.yaml" },
+      { [`app/${SECRETS_LOCK_PATH}`]: onMain, "branch.lock.yaml": lockOf(rotation) },
+    );
+
+    expect(result.out).toEqual({
+      changed: "true",
+      encrypted: NAMES.join(" "),
+      kept: "",
+      dropped: "",
+    });
+    const lock = parseSecretsLock(result.lock ?? "");
+    for (const name of three) expect(lock.secrets[name]).toBe(rotation[name]);
+  });
+
+  test("lists as kept what is still main's, with a pull request open", async () => {
+    const onMain = (await lockStep()).lock ?? "";
+    const onBranch = formatSecretsLock({
+      ...parseSecretsLock(onMain),
+      secrets: {
+        ...parseSecretsLock(onMain).secrets,
+        OLD_SECRET: await sealSecret(TEST_RECIPIENT, binding("OLD_SECRET"), "old"),
+      },
+    });
+
+    const result = await lockStep(
+      { BASE_LOCK: "branch.lock.yaml" },
+      { [`app/${SECRETS_LOCK_PATH}`]: onMain, "branch.lock.yaml": onBranch },
+    );
+
+    // Dropping OLD_SECRET brings the lock back to main's.
+    expect(result.out).toEqual({
+      changed: "true",
+      encrypted: "",
+      kept: NAMES.join(" "),
+      dropped: "",
+    });
+  });
+
+  test("fails when the open pull request's lock it is told of isn't there", async () => {
+    const result = await lockStep({ BASE_LOCK: "branch.lock.yaml" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.log).toContain(
+      "::error::BASE_LOCK is \"branch.lock.yaml\", which doesn't exist: the open pull request's lock wasn't written",
+    );
+    expect(result.lock).toBeUndefined();
   });
 
   test("on a push with a secrets pull request open, does nothing when its branch's lock wouldn't change", async () => {
@@ -721,23 +797,30 @@ describe("the workflow", () => {
     ]);
   });
 
-  test("lets only the lock step see the secrets, after dockolin's checkout is checked", () => {
+  test("lets only the lock step see the secrets, after dockolin's checkout is checked and the pull request's lock is found", () => {
     const steps = job("lock").steps ?? [];
     const at = (predicate: (each: (typeof steps)[number]) => boolean) => steps.findIndex(predicate);
-    const withSecrets = steps.filter((each) =>
-      Object.values(each.env ?? {}).some((value) => value.includes("secrets")),
+    // Every expression of each step's env, with and run that reads the secrets.
+    const reading = steps.flatMap((each, index) =>
+      (["env", "with", "run"] as const).flatMap((field) =>
+        (JSON.stringify(each[field] ?? "").match(/\$\{\{[^}]*\}\}/g) ?? [])
+          .filter((expression) => /\bsecrets\b/.test(expression))
+          .map((expression) => `${each.id ?? index} ${field} ${expression}`),
+      ),
     );
-    expect(withSecrets.map((each) => each.id)).toEqual(["lock"]);
-    const source = at((each) => each.id === "source");
-    const checkout = at((each) => each.with?.path === "dockolin");
-    const verify = at((each) => each.id === "verify");
-    const install = at((each) => each.id === "install");
-    const lock = at((each) => each.id === "lock");
-    expect(source).toBeGreaterThan(-1);
-    expect([source, checkout, verify, install, lock]).toEqual(
-      [source, checkout, verify, install, lock].toSorted((a, b) => a - b),
-    );
-    expect(new Set([source, checkout, verify, install, lock]).size).toBe(5);
+    expect(reading).toEqual(["lock env ${{ toJSON(secrets) }}"]);
+    const order = [
+      at((each) => each.id === "source"),
+      at((each) => each.with?.path === "dockolin"),
+      at((each) => each.id === "verify"),
+      at((each) => each.id === "install"),
+      at((each) => each.id === "base"),
+      at((each) => each.id === "lock"),
+    ];
+    const [source = -1] = order;
+    expect(order).not.toContain(-1);
+    expect(order).toEqual(order.toSorted((a, b) => a - b));
+    expect(new Set(order).size).toBe(order.length);
     // A failed check skips every later step: none of them overrides it.
     for (const each of steps.slice(source + 1)) {
       expect(each.if ?? "").not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
