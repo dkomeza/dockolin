@@ -63,6 +63,47 @@ const healthCheckFields = (ip: string, port: number, path: string) => ({
   hcTimeout: HEALTH_TIMEOUT_S,
 });
 
+/** Where a resource of the agent's routes: a container and port on a site, and its health check path, if any. */
+export type RoutedTarget = { siteId: number; ip: string; port: number; health: string | undefined };
+
+/**
+ * The target the agent makes for `target`: HTTP to its container and port,
+ * with its health check when `health` is set. `method` is always set:
+ * without it, Newt silently drops the target. Without `health`, a new
+ * target's body has no health check field at all, so an older Pangolin
+ * isn't sent fields it would refuse; an updated one's has `hcEnabled: false`,
+ * since an update that leaves it out turns the check off anyway.
+ */
+export function targetBody(target: RoutedTarget, update = false): Record<string, unknown> {
+  const { siteId, ip, port, health } = target;
+  return {
+    siteId,
+    ip,
+    port,
+    method: "http",
+    ...(health !== undefined
+      ? healthCheckFields(ip, port, health)
+      : update
+        ? { hcEnabled: false }
+        : {}),
+  };
+}
+
+/** A resource's target, as Pangolin lists it: its ID and site, and every field it lists. */
+export type ListedTarget = { targetId: number; siteId: number; fields: Record<string, unknown> };
+
+/**
+ * Whether `listed` routes elsewhere than `target`, or checks its health
+ * otherwise: some field of the target's body differs from what Pangolin
+ * lists. A check that is off may be listed as false, null or not at all.
+ */
+export function isStale(listed: ListedTarget, target: RoutedTarget): boolean {
+  return Object.entries(targetBody(target, true)).some(([key, wanted]) => {
+    const value = listed.fields[key];
+    return wanted === false ? value !== false && value != null : value !== wanted;
+  });
+}
+
 /** A site of the org, as {@link pangolin}'s `site` finds it by its niceId. */
 export type Site = {
   siteId: number;
@@ -236,16 +277,14 @@ export function pangolin(
    * targeting `ip:port` on `siteId`, with a health check of `health` there
    * when it is set. A half-made resource is deleted again.
    */
-  async function createRouted(resource: {
-    name: string;
-    domain: string;
-    host: string;
-    subdomain: string | undefined;
-    siteId: number;
-    ip: string;
-    port: number;
-    health: string | undefined;
-  }): Promise<void> {
+  async function createRouted(
+    resource: RoutedTarget & {
+      name: string;
+      domain: string;
+      host: string;
+      subdomain: string | undefined;
+    },
+  ): Promise<void> {
     const domain = await domainId(resource.domain);
     if (domain === undefined) {
       throw new Error(`Pangolin org "${options.orgId}" has no domain ${resource.domain}`);
@@ -276,17 +315,7 @@ export function pangolin(
     try {
       // Every new resource starts with SSO on.
       await call("POST", `/public-resource/${resourceId}`, { sso: false });
-      // Without `method`, Newt silently drops the target.
-      await call("PUT", `/public-resource/${resourceId}/target`, {
-        siteId: resource.siteId,
-        ip: resource.ip,
-        port: resource.port,
-        method: "http",
-        // Only when asked for: an older Pangolin refuses a field it doesn't know.
-        ...(resource.health === undefined
-          ? {}
-          : healthCheckFields(resource.ip, resource.port, resource.health)),
-      });
+      await call("PUT", `/public-resource/${resourceId}/target`, targetBody(resource));
     } catch (error) {
       await deleteResource(resourceId).catch(() => undefined);
       throw error;
@@ -363,6 +392,24 @@ export function pangolin(
     },
 
     deleteResource,
+
+    /** The targets of resource `resourceId`. */
+    async targets(resourceId: number): Promise<ListedTarget[]> {
+      const data = asObject(await call("GET", `/public-resource/${resourceId}/targets`), "targets");
+      return asArray(data.targets, "targets.targets").map((value) => {
+        const target = asObject(value, "target");
+        return {
+          targetId: asNumber(target.targetId, "target.targetId"),
+          siteId: asNumber(target.siteId, "target.siteId"),
+          fields: target,
+        };
+      });
+    },
+
+    /** Sets target `targetId` to route to `target`, health check and all. */
+    async updateTarget(targetId: number, target: RoutedTarget): Promise<void> {
+      await call("POST", `/target/${targetId}`, targetBody(target, true));
+    },
   };
 }
 

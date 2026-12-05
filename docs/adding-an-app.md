@@ -36,8 +36,11 @@ Do this once, when the server doesn't run the agent yet:
 - **A Pangolin org API key** with these actions, and no others: `createSite`,
   `listSites`, `getSite`, `reGenerateSecret`, `listOrgDomains`,
   `listResources`, `getResource`, `createResource`, `updateResource`,
-  `deleteResource`, `createTarget`, `listTargets`, `deleteTarget` and
-  `deleteSite`. The key reaches the whole org, so the agent's code is the
+  `deleteResource`, `createTarget`, `listTargets`, `updateTarget`,
+  `deleteTarget` and `deleteSite`. A key without `updateTarget` still
+  deploys, but the agent logs that it can't keep existing resources' targets
+  in line with `route` (see
+  [The route](deploy-config.md#the-route)). The key reaches the whole org, so the agent's code is the
   guard: it only touches its apps' own sites, `<app>-previews` and
   `<app>-long-lived`, their Previews' resources, on their Previews sites, and
   their long-lived installations' resources, on their long-lived sites. It
