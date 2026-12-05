@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.0](https://github.com/dkomeza/dockolin/compare/v1.2.0...v1.3.0) (2026-12-05)
+
+
+### Features
+
+* docs an operator can run dockolin from, and the agent repo as a setting ([#22](https://github.com/dkomeza/dockolin/issues/22)) ([25d224f](https://github.com/dkomeza/dockolin/commit/25d224f7ac0d0a741164268d73b105cfe2cf3f0e))
+* the agent reads private GHCR packages with an optional GHCR token ([#24](https://github.com/dkomeza/dockolin/issues/24)) ([38179d1](https://github.com/dkomeza/dockolin/commit/38179d1cd981795bbbc7981fd05b6797356161ff))
+
 ## [1.2.0](https://github.com/dkomeza/dockolin/compare/v1.1.0...v1.2.0) (2026-12-05)
 
 
