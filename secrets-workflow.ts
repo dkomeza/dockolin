@@ -32,6 +32,9 @@ import {
 //   REPO_ID       the app repo's numeric ID
 //   SECRETS_JSON  toJSON(secrets): the secrets the caller passed with
 //                 `secrets: inherit`
+//   BASE_LOCK     the lock on the branch of the open secrets pull request,
+//                 when there is one: the run starts from it rather than from
+//                 main's, so a rotation that isn't merged yet is kept
 // It writes to $GITHUB_OUTPUT: changed (true when it wrote a new lock), and
 // encrypted, kept and dropped, the names of each, space-separated.
 
@@ -121,8 +124,15 @@ export async function writeLock(
     );
   }
 
+  // The lock this run starts from: the open pull request's, or else main's.
   const lockPath = join(appDir, SECRETS_LOCK_PATH);
-  const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
+  const branchLock = env.BASE_LOCK ?? "";
+  const [where, basePath] =
+    branchLock === ""
+      ? (["main", lockPath] as const)
+      : (["the open pull request's branch", branchLock] as const);
+  const before = existsSync(basePath) ? readFileSync(basePath, "utf8") : undefined;
+  print(`Starting from the lock on ${where}`);
   let base: SecretsLock | undefined;
   if (before !== undefined) {
     try {
@@ -130,21 +140,25 @@ export async function writeLock(
     } catch (error) {
       if (!(error instanceof SecretsLockError)) throw error;
       print(
-        `::warning::${SECRETS_LOCK_PATH} on main is refused (${error.message}), so every secret is encrypted again`,
+        `::warning::${SECRETS_LOCK_PATH} on ${where} is refused (${error.message}), so every secret is encrypted again`,
       );
     }
   }
   const unchanged: LockResult = { changed: false, encrypted: [], kept: [], dropped: [] };
   if (before === undefined && names.length === 0) {
-    print(`${DEPLOY_CONFIG_PATH} names no secret, and main has no ${SECRETS_LOCK_PATH}`);
+    print(`${DEPLOY_CONFIG_PATH} names no secret, and ${where} has no ${SECRETS_LOCK_PATH}`);
     return unchanged;
   }
-  const again = mode === "rotate" || base === undefined || base.recipient !== recipient;
-  if (mode === "update" && base !== undefined && base.recipient !== recipient) {
-    print(`The lock on main is for another recipient, so every secret is encrypted again`);
+  const otherRepo = base !== undefined && base.repoId !== repoId;
+  const otherRecipient = base !== undefined && base.recipient !== recipient;
+  if (mode === "update" && otherRepo) {
+    print(`The lock on ${where} is another repo's, so every secret is encrypted again`);
+  } else if (mode === "update" && otherRecipient) {
+    print(`The lock on ${where} is for another recipient, so every secret is encrypted again`);
   }
+  const again = mode === "rotate" || base === undefined || otherRepo || otherRecipient;
 
-  const lock: SecretsLock = { recipient, secrets: {} };
+  const lock: SecretsLock = { repoId, recipient, secrets: {} };
   const result: LockResult = { changed: false, encrypted: [], kept: [], dropped: [] };
   for (const name of names) {
     const kept = again ? undefined : base?.secrets[name];
@@ -162,7 +176,7 @@ export async function writeLock(
 
   const text = formatSecretsLock(lock);
   if (text === before) {
-    print(`${SECRETS_LOCK_PATH} wouldn't change`);
+    print(`${SECRETS_LOCK_PATH} on ${where} wouldn't change`);
     return unchanged;
   }
   writeFileSync(lockPath, text);

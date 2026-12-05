@@ -23,12 +23,16 @@ encrypts, the agent's own code decrypts.
 
 ## What it does
 
-| The app's event                               | What it does                                                                                  |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| A dispatch (Run workflow)                     | Encrypts every secret the config names again: a rotation, or a new server key.                |
-| A push to `main` that changes `deploy.yaml`   | Keeps each ciphertext the config still names, drops the rest, and encrypts only the new ones. |
-| A push whose lock is for another recipient    | Encrypts every secret again, for the recipient it is given.                                   |
-| Anything else, or a lock that wouldn't change | Nothing.                                                                                      |
+| The app's event                                            | What it does                                                                                  |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| A dispatch (Run workflow)                                  | Encrypts every secret the config names again: a rotation, or a new server key.                |
+| A push to `main` that changes `deploy.yaml`                | Keeps each ciphertext the config still names, drops the rest, and encrypts only the new ones. |
+| A push whose lock is for another recipient or another repo | Encrypts every secret again, for the recipient and repo it is given.                          |
+| Anything else, or a lock that wouldn't change              | Nothing.                                                                                      |
+
+A push starts from the lock on the branch of the secrets pull request when
+one is open, so a rotation that isn't merged yet is kept, and from `main`'s
+lock otherwise.
 
 Then it opens a pull request titled `chore: update dockolin secrets` from
 the branch `dockolin/secrets`, or updates the one already open. Its one
@@ -48,8 +52,10 @@ Error: .dockolin/deploy.yaml names BANKI_EDGE_EMAIL, which isn't a secret of thi
 
 It reads the config with the agent's own parser, from dockolin at the
 workflow's commit, so a config the agent would refuse fails the run too. It
-masks every value with `::add-mask::` before it prints anything, and prints
-only names.
+checks out dockolin from GitHub's `job.workflow_repository` and
+`job.workflow_sha`: it stops when either is empty, and when the checkout
+isn't at that commit, before any step sees a secret. It masks every value
+with `::add-mask::` before it prints anything, and prints only names.
 
 ## Calling it
 
@@ -99,6 +105,7 @@ jobs:
 ```yaml
 # dockolin's secrets lock: …
 version: 1
+repoId: 123456789
 recipient: age1…
 secrets:
   BANKI_PREVIEW_EMAIL: |
@@ -107,7 +114,9 @@ secrets:
     -----END AGE ENCRYPTED FILE-----
 ```
 
-- `recipient` is the key it was encrypted to.
+- `repoId` is the app repo's numeric ID, and `recipient` the key it was
+  encrypted to. A push encrypts everything again when either isn't this
+  run's, and the agent refuses a lock of another repo.
 - Each entry is one secret, by its name, ASCII-armored. Its plaintext is
   `{"v":1,"repoId":…,"name":"…","value":"…"}`: the value, bound to the
   repo's numeric ID and the secret's name. The agent refuses a ciphertext
@@ -127,6 +136,7 @@ deploy that can't get a secret fails, and its Deployment says why:
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
 | Missing, or without the secret             | `setup: BANKI_PREVIEW_PASSWORD isn't in .dockolin/secrets.lock.yaml: run the secrets workflow`                                 |
 | Encrypted to another key                   | `setup: .dockolin/secrets.lock.yaml is encrypted to another key: run the secrets workflow with this server's recipient, age1…` |
+| Another repo's                             | `setup: .dockolin/secrets.lock.yaml is repo 1's, not this repo's (2): run the secrets workflow`                                |
 | A ciphertext bound to another repo or name | `setup: BANKI_PREVIEW_PASSWORD in .dockolin/secrets.lock.yaml was encrypted as repo 1's OTHER, not repo 2's …`                 |
 
 A deploy that names no secret never reads the lock. When `main` moves, the

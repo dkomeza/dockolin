@@ -42,7 +42,10 @@ describe("the key maker", () => {
     const armored = await sealSecret(made.recipient, binding, "value");
     const read = lockSecrets({
       repoId: 1,
-      lock: { kind: "lock", lock: { recipient: made.recipient, secrets: { A_SECRET: armored } } },
+      lock: {
+        kind: "lock",
+        lock: { repoId: 1, recipient: made.recipient, secrets: { A_SECRET: armored } },
+      },
       identity: () => made.identity,
     });
 

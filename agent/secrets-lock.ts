@@ -34,8 +34,13 @@ export class SecretsLockError extends Error {
   override name = "SecretsLockError";
 }
 
-/** The lock: the recipient it was encrypted to, and each secret's armored ciphertext by name. */
-export type SecretsLock = { recipient: string; secrets: Record<string, string> };
+/**
+ * The lock: the repo whose secrets it holds, by its numeric ID, the
+ * recipient it was encrypted to, and each secret's armored ciphertext by
+ * name. Each plaintext binds its repo too: the ID out here only lets the
+ * workflow and the agent see a lock of another repo without decrypting it.
+ */
+export type SecretsLock = { repoId: number; recipient: string; secrets: Record<string, string> };
 
 /** What a ciphertext's plaintext binds the value to. */
 export type Binding = { repoId: number; name: string };
@@ -56,7 +61,7 @@ export function parseSecretsLock(text: string): SecretsLock {
   }
   if (!isRecord(parsed)) throw new SecretsLockError("expected a mapping");
   const unknown = Object.keys(parsed).filter(
-    (key) => !["version", "recipient", "secrets"].includes(key),
+    (key) => !["version", "repoId", "recipient", "secrets"].includes(key),
   );
   if (unknown.length > 0) throw new SecretsLockError(`unknown keys ${unknown.join(", ")}`);
   if (parsed.version !== VERSION) {
@@ -64,7 +69,10 @@ export function parseSecretsLock(text: string): SecretsLock {
       `version ${JSON.stringify(parsed.version)} isn't ${VERSION}, the one this agent reads`,
     );
   }
-  const { recipient } = parsed;
+  const { repoId, recipient } = parsed;
+  if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) {
+    throw new SecretsLockError("repoId: expected the repo's numeric ID");
+  }
   if (typeof recipient !== "string" || !RECIPIENT.test(recipient)) {
     throw new SecretsLockError("recipient: expected an age recipient, age1…");
   }
@@ -80,7 +88,7 @@ export function parseSecretsLock(text: string): SecretsLock {
     }
     found[name] = armored;
   }
-  return { recipient, secrets: found };
+  return { repoId, recipient, secrets: found };
 }
 
 /** The lock's YAML text, its secrets sorted by name, so an unchanged lock writes the same bytes. */
@@ -91,6 +99,7 @@ export function formatSecretsLock(lock: SecretsLock): string {
     "# names, encrypted with age to the server's key. Written by dockolin's secrets",
     "# workflow: run it again rather than editing this file.",
     `version: ${VERSION}`,
+    `repoId: ${lock.repoId}`,
     `recipient: ${lock.recipient}`,
     names.length === 0 ? "secrets: {}" : "secrets:",
   ];
@@ -186,6 +195,11 @@ export function lockSecrets(options: {
     const armored = lock.kind === "lock" ? lock.lock.secrets[name] : undefined;
     if (lock.kind === "missing" || armored === undefined) {
       throw new SecretsLockError(`${name} isn't in ${SECRETS_LOCK_PATH}: run the secrets workflow`);
+    }
+    if (lock.lock.repoId !== repoId) {
+      throw new SecretsLockError(
+        `${SECRETS_LOCK_PATH} is repo ${lock.lock.repoId}'s, not this repo's (${repoId}): run the secrets workflow`,
+      );
     }
     const identity = options.identity();
     const own = await identityToRecipient(identity);

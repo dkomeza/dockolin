@@ -131,7 +131,11 @@ describe("loading an app", () => {
   });
 
   test("reads its secrets lock at that commit, and keeps it whole", async () => {
-    const lock = { recipient: TEST_RECIPIENT, secrets: { [VECTOR.name]: VECTOR.armored } };
+    const lock = {
+      repoId: ENTRY.repoId,
+      recipient: TEST_RECIPIENT,
+      secrets: { [VECTOR.name]: VECTOR.armored },
+    };
     const { repo } = source({ [SECRETS_LOCK_PATH]: formatSecretsLock(lock) });
 
     const app = await loadFrom(ENTRY, repo, noRender);
@@ -357,7 +361,11 @@ describe("the loader", () => {
   });
 
   test("says once per commit when the secrets lock is missing, refused, or lacks a secret the config names", async () => {
-    const lock = { recipient: TEST_RECIPIENT, secrets: { [VECTOR.name]: VECTOR.armored } };
+    const lock = {
+      repoId: ENTRY.repoId,
+      recipient: TEST_RECIPIENT,
+      secrets: { [VECTOR.name]: VECTOR.armored },
+    };
     for (const [text, said] of [
       [
         undefined,
