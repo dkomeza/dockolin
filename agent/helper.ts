@@ -6,14 +6,14 @@ import { run } from "./run";
 // image that runs `docker compose up -d --build` on the agent.compose.yaml in
 // the clone of the agent repo's `main`, which rebuilds the agent and replaces
 // it. The agent can't run that itself: recreating its own container would
-// kill the call halfway. The helper isn't part of the banki-preview project, so that `up`
-// leaves it alone.
+// kill the call halfway. The helper isn't part of the `dockolin` project, so
+// that `up` leaves it alone.
 
-export const HELPER = "banki-preview-updater";
+export const HELPER = "dockolin-updater";
 /** The agent's own image, as agent.compose.yaml names it. */
-export const AGENT_IMAGE = "banki-preview-agent";
+export const AGENT_IMAGE = "dockolin-agent";
 /** The clone's volume, as agent.compose.yaml names it. */
-const CLONE_VOLUME = "banki-preview-src";
+const CLONE_VOLUME = "dockolin-src";
 const COMPOSE_FILE = `${CLONE_DIR}/agent.compose.yaml`;
 
 /** A build and a restart; well past what either takes, short of hanging the loop forever. */

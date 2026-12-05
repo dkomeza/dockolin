@@ -55,7 +55,7 @@ docker compose -f agent.compose.yaml up -d --build
 ```
 
 `bootstrap` writes everything to `$DOCKOLIN_SECRETS`, by default
-`~/.config/banki-preview`, outside the clone. Every directory there is `0700`
+`~/.config/dockolin`, outside the clone. Every directory there is `0700`
 and every file `0600`. The rest of this page calls it the secrets directory.
 
 ## 1. The app's repo
@@ -141,7 +141,7 @@ the app's, and write its files, by hand, as the user who owns the secrets
 directory, without echoing a value:
 
 ```sh
-dir="${DOCKOLIN_SECRETS:-$HOME/.config/banki-preview}/app-secrets/pop"
+dir="${DOCKOLIN_SECRETS:-$HOME/.config/dockolin}/app-secrets/pop"
 mkdir -m 700 -p "$dir"
 read -r -s -p "preview-password: " value && echo
 (umask 077 && printf '%s\n' "$value" >"$dir/preview-password")

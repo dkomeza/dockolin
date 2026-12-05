@@ -167,7 +167,7 @@ describe("snapshotInvocation", () => {
       "1000:1000",
       "--volume",
       "banki-edge-data:/data",
-      "banki-preview-agent",
+      "dockolin-agent",
       "bun",
       "agent/snapshot.ts",
       "--database",

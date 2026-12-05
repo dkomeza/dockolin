@@ -5,7 +5,7 @@ import { run, type RunResult } from "./run";
 import { isCommit } from "./self-update";
 
 // The git adapter: the agent's own clone of the agent repo's `main`
-// (ADR-0009, BAN-111), in the banki-preview-src volume. Only that repo's
+// (ADR-0009, BAN-111), in the dockolin-src volume. Only that repo's
 // `refs/heads/main` is ever fetched or checked out, so a pull request's
 // branch, and any app repo's code, never reaches the server. A person's
 // checkout is never written to.

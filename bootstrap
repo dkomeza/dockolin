@@ -12,7 +12,7 @@
 # agent makes each app's Pangolin sites and writes their Newts' settings
 # there itself (BAN-121), with the NEWT_ENDPOINT asked for here.
 #
-# Everything goes to $DOCKOLIN_SECRETS (default ~/.config/banki-preview),
+# Everything goes to $DOCKOLIN_SECRETS (default ~/.config/dockolin),
 # outside the clone: every directory is 0700 and every file 0600. GitHub
 # never holds any of it. agent.compose.yaml hands the agent's files to it as
 # compose secrets, agent.env as its environment, app-secrets/ read-only and
@@ -21,7 +21,7 @@
 # Usage: ./bootstrap
 set -euo pipefail
 
-dir="${DOCKOLIN_SECRETS:-$HOME/.config/banki-preview}"
+dir="${DOCKOLIN_SECRETS:-$HOME/.config/dockolin}"
 default_email="preview@banki.dkomeza.com"
 
 die() {

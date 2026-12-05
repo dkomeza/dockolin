@@ -18,7 +18,7 @@ setDefaultTimeout(30_000);
 
 const SECRET_FILES = ["github-app-key", "pangolin-api-key"];
 
-const secrets = mkdtempSync(join(tmpdir(), "banki-preview-secrets-"));
+const secrets = mkdtempSync(join(tmpdir(), "dockolin-secrets-"));
 for (const file of SECRET_FILES) {
   writeFileSync(join(secrets, file), "dummy\n", { mode: 0o600 });
 }
@@ -85,7 +85,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(agent).toMatchObject({ read_only: true, restart: "unless-stopped" });
     expect(agent?.volumes).toEqual([
       expect.objectContaining({ source: "/var/run/docker.sock", target: "/var/run/docker.sock" }),
-      expect.objectContaining({ type: "volume", source: "banki-preview-src", target: "/src" }),
+      expect.objectContaining({ type: "volume", source: "dockolin-src", target: "/src" }),
       expect.objectContaining({
         type: "bind",
         source: join(secrets, "app-secrets"),
@@ -142,7 +142,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
   test("names the clone's volume outside the project, so the helper can mount it", async () => {
     const { volumes } = await render();
 
-    expect(volumes?.["banki-preview-src"]).toMatchObject({ name: "banki-preview-src" });
+    expect(volumes?.["dockolin-src"]).toMatchObject({ name: "dockolin-src" });
   });
 
   test("publishes no host port", async () => {
