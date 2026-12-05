@@ -150,7 +150,8 @@ Pangolin or a file fails, the agent logs why once and that app's deploys wait.
 Each long-lived installation also gets its resource from the agent: an HTTP
 resource at the environment's `host`, on the app's long-lived site, with SSO
 off (the app's own sign-in is the gate), targeting
-`<app>-<environment>-<route.service>-1` on `route.port`. It is made when it is
+`<app>-<environment>-<route.service>-1` on `route.port`, with a health check
+when `route.health` is set ([The route](#the-route)). It is made when it is
 missing, on every loop, whether or not the installation runs yet. It is never
 deleted when an environment leaves the config: only the app's teardown removes
 it. A resource at the host is the agent's when it targets the app's long-lived
@@ -275,7 +276,7 @@ agent never ignores it.
 | `name`      | no               | The app's name, when it isn't its repo's: see [The app's name](#the-apps-name).                  |
 | `domain`    | yes              | Previews live at `pr-<N>.<domain>` and `<slug>.<domain>`.                                        |
 | `services`  | yes              | The images CI builds, one per service: `<name>: { image: ghcr.io/<owner>/<name> }`, with no tag. |
-| `route`     | yes              | `{ service, port }`: the container and port that Pangolin routes a Preview's host to.            |
+| `route`     | yes              | `{ service, port, health? }`: see [The route](#the-route).                                       |
 | `health`    | yes              | `{ service, command, commit? }`: see [The health check](#the-health-check).                      |
 | `previews`  | one of these two | The Preview pools: see below.                                                                    |
 | `longLived` | one of these two | The long-lived installations: see below.                                                         |
@@ -506,6 +507,24 @@ runs. A command whose secret isn't in the lock fails its deploy with
 app's secret is ever on the server's disk. See
 [secrets-workflow.md](secrets-workflow.md): calling the workflow, the lock,
 and rotating a secret or the server's key.
+
+## The route
+
+`route.service` and `route.port` are the container and port that Pangolin
+routes each Preview's and installation's host to.
+
+With `route.health`, a path such as `/api/health`, each resource the agent
+makes also gets a Pangolin health check: the site's Newt asks for that path
+on the same container and port, over HTTP, every 30 seconds, waits 5 seconds
+for an answer, and takes any 2xx as healthy. Pangolin shows the result on
+the resource. It is separate from the agent's own check below, which decides
+whether a deploy succeeds.
+
+The agent never changes a resource it has made, so the check reaches only
+resources made after `route.health` is set: new Previews, and installations
+whose resource is missing. To give an existing installation's resource one,
+delete the resource in Pangolin, and the agent makes it again, with its
+check, on its next loop. Its host is unreachable until then.
 
 ## The health check
 
