@@ -9,7 +9,8 @@
 # Pangolin sites and writes their Newts' settings in newts/ itself (BAN-121),
 # and an app's secrets are its own GitHub Actions secrets, which its secrets
 # workflow encrypts to this server's age key (BAN-122). So it asks only for
-# the App, Pangolin and the Newts' endpoint, and makes newts/ empty.
+# the App, Pangolin and the Newts' endpoint. It makes newts/ if it's missing,
+# and writes nothing in it: the agent fills it.
 #
 # It makes the server's age key pair once, keeps the private key as the
 # compose secret age-key, and prints the public key, the recipient that each

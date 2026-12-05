@@ -13,7 +13,7 @@ export const HELPER = "dockolin-updater";
 /** The agent's own image, as agent.compose.yaml names it. */
 export const AGENT_IMAGE = "dockolin-agent";
 /** The clone's volume, as agent.compose.yaml names it. */
-const CLONE_VOLUME = "dockolin-src";
+export const CLONE_VOLUME = "dockolin-src";
 const COMPOSE_FILE = `${CLONE_DIR}/agent.compose.yaml`;
 
 /** A build and a restart; well past what either takes, short of hanging the loop forever. */

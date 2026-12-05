@@ -2,6 +2,7 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AGENT_IMAGE, CLONE_VOLUME } from "./agent/helper";
 import { isRecord } from "./agent/parse";
 
 // Renders agent.compose.yaml with `docker compose config`, the way Compose
@@ -36,6 +37,7 @@ type Service = Record<string, unknown> & {
   volumes?: { type: string; source: string; target: string }[];
 };
 type Rendered = {
+  name?: string;
   services: Record<string, Service>;
   networks: Record<string, Record<string, unknown>>;
   volumes?: Record<string, { name?: string; labels?: Record<string, string> }>;
@@ -134,7 +136,14 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
   test("names the clone's volume outside the project, so the helper can mount it", async () => {
     const { volumes } = await render();
 
-    expect(volumes?.["dockolin-src"]).toMatchObject({ name: "dockolin-src" });
+    expect(volumes?.[CLONE_VOLUME]).toMatchObject({ name: CLONE_VOLUME });
+  });
+
+  test("is the project dockolin, its agent's image the one the helper runs", async () => {
+    const rendered = await render();
+
+    expect(rendered.name).toBe("dockolin");
+    expect(rendered.services.agent?.image).toBe(AGENT_IMAGE);
   });
 
   test("publishes no host port", async () => {

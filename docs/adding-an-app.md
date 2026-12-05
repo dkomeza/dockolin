@@ -65,11 +65,17 @@ every file `0600`. The rest of this page calls it the secrets directory.
 It also makes the server's age key pair, once, and keeps the private key in
 the secrets directory as `age-key`. It prints the public key, the recipient
 that each app's secrets workflow encrypts to, and prints it again on every
-run. The agent logs it on start too:
+run. bootstrap's first run ends with:
 
 ```text
 Made the age key, /home/you/.config/dockolin/age-key. Each app's secrets workflow encrypts to its recipient:
   age1…
+```
+
+The agent logs the same recipient each time it starts:
+
+```text
+This server's age recipient, which each app's secrets workflow encrypts to: age1…
 ```
 
 It needs nothing on the server but bash, coreutils and Docker: it makes the
