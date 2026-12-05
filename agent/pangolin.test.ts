@@ -28,7 +28,7 @@ const createdWithoutNewt = () => Promise.resolve(ok({ siteId: 3, niceId: "x" }, 
  * site is the next ID, with its Newt's ID and secret made up by the fake, as
  * Pangolin makes them up.
  */
-function fakeOrg(options: { resourceTaken?: boolean } = {}) {
+function fakeOrg(options: { resourceTaken?: boolean; targetFails?: boolean } = {}) {
   const sites = new Map<string, FakeSite>([
     ["banki-previews", { siteId: 7, niceId: "banki-previews", type: "newt", newtId: "n7" }],
     ["pop-previews", { siteId: 8, niceId: "pop-previews", type: "newt", newtId: "n8" }],
@@ -54,6 +54,9 @@ function fakeOrg(options: { resourceTaken?: boolean } = {}) {
       return ok({ ...created, name: niceId, secret: `secret-${niceId}` }, 201);
     }
     if (method === "POST" && path.startsWith("/re-key/")) return ok({});
+    if (method === "PUT" && /^\/public-resource\/\d+\/target$/.test(path) && options.targetFails) {
+      return new Response("Site not found", { status: 404 });
+    }
     if (path.startsWith("/org/org/public-resources")) {
       return ok({ resources: [], pagination: { total: 0, pageSize: 100 } });
     }
@@ -217,6 +220,21 @@ describe("a long-lived installation's resource", () => {
       "PUT",
     ]);
     expect(calls.find((call) => call.method === "DELETE")?.path).toBe("/public-resource/31");
+  });
+
+  test("is deleted again when it can't be finished, so no half-made resource holds the host", async () => {
+    const { client, calls } = fakeOrg({ targetFails: true });
+
+    const failed = await rejection(
+      client.createLongLived(app, { name: "edge", host: "edge.pop.example.com" }, []),
+    );
+
+    expect(failed).toContain("HTTP 404");
+    expect(calls.map((call) => `${call.method} ${call.path}`).slice(-3)).toEqual([
+      "POST /public-resource/42",
+      "PUT /public-resource/42/target",
+      "DELETE /public-resource/42",
+    ]);
   });
 
   test("says when another org's resource holds its host", async () => {

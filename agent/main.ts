@@ -32,15 +32,11 @@ import { HELPER, removeFinishedHelper, runHelper, START_WAIT_MS } from "./helper
 import { appLoader } from "./load";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
-import {
-  type LongLivedAction,
-  longLivedResourceAt,
-  planLongLivedParts,
-  withoutWaiting,
-} from "./long-lived-planner";
+import { type LongLivedAction, planLongLivedParts, withoutWaiting } from "./long-lived-planner";
+import { LogOnce, placeLongLivedResources } from "./long-lived-resources";
 import { keyOf, shortSha } from "./naming";
 import { ensureNewts, loopNetworks, networksOnServer } from "./newts";
-import { type Pangolin, pangolin, PangolinError, type RoutedApp } from "./pangolin";
+import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
   type DockerProject,
@@ -179,8 +175,8 @@ const loader = appLoader();
 const turns = new Map<string, Pool>();
 let appTurn = 0;
 
-/** The refusals already logged, so each is logged once while it lasts. */
-let refusedBefore = new Set<string>();
+/** The refusals, each logged once while it lasts. */
+const refusals = new LogOnce((line) => console.error(line));
 
 /** One app this loop: its config, its GitHub adapter, and what its actions act through. */
 type Context = {
@@ -195,7 +191,8 @@ type Context = {
 async function reconcile(settings: Settings, loop: number): Promise<void> {
   const { pangolin: org } = settings;
   const loaded: Context[] = [];
-  const refused = new Set<string>();
+  // What the last loop refused is what this loop's refusals are checked against.
+  refusals.next();
   const now = new Date();
   // Every app's subnets come from the networks on the server (BAN-120): its
   // own, read back, or a new block clear of all of them and of the blocks
@@ -217,15 +214,13 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     }).catch((error: unknown) => errorText(error));
     if (typeof sites === "string") {
       const message = `${entry.name}: couldn't find or make its Pangolin sites, so its deploys wait: ${sites}`;
-      refused.add(message);
-      if (!refusedBefore.has(message)) console.error(message);
+      refusals.note(message);
       continue;
     }
     for (const line of sites.done) console.log(`${entry.name}: ${line}`);
     const networks = await networksOf(entry.name);
     if ("waits" in networks) {
-      refused.add(networks.waits);
-      if (!refusedBefore.has(networks.waits)) console.error(networks.waits);
+      refusals.note(networks.waits);
       continue;
     }
     const app = await loader.load({ ...entry, subnets: networks.subnets }, github);
@@ -252,8 +247,7 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     }
     if (why !== undefined) {
       const message = `${app.name}: the deploy config at main ${shortSha(app.commit)} can't be deployed, so nothing of ${app.repo} is: ${why}`;
-      refused.add(message);
-      if (!refusedBefore.has(message)) console.error(message);
+      refusals.note(message);
       continue;
     }
     loaded.push({ app, github, pangolin: org, siteIds: sites.siteIds, now });
@@ -265,10 +259,23 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   // Each installation's resource, made when it is missing. One that isn't
   // in place by now waits this loop, untouched.
   const waiting = new Map<string, Set<string>>();
-  for (const context of loaded) {
-    waiting.set(context.app.name, await placeLongLivedResources(context, resources, refused));
+  for (const { app, siteIds } of loaded) {
+    const placed = await placeLongLivedResources({
+      app: {
+        names: app.names,
+        route: app.config.route,
+        environments: app.config.longLived?.environments ?? [],
+      },
+      siteId: siteIds.longLived,
+      resources,
+      createLongLived: (routed, environment, orphans) =>
+        org.createLongLived(routed, environment, orphans),
+    });
+    for (const line of placed.made) console.log(line);
+    for (const line of placed.failed) console.error(line);
+    for (const line of placed.held) refusals.note(line);
+    waiting.set(app.name, placed.waiting);
   }
-  refusedBefore = refused;
 
   const full = isFullReadLoop(loop);
   const plans: { app: string; plan: AppPlan }[] = [];
@@ -296,59 +303,6 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
           : execute(action, context);
     },
   );
-}
-
-/**
- * Makes each of the app's long-lived installations' resources that is
- * missing (long-lived-planner.ts's longLivedResourceAt), on the app's
- * long-lived site, and gives the installations that wait: those whose host
- * a resource the agent doesn't own holds, which is logged once while it
- * lasts, and those whose resource couldn't be made this loop. A resource is
- * never deleted here, not even when its environment leaves the config.
- */
-async function placeLongLivedResources(
-  context: Context,
-  resources: PangolinResource[],
-  refused: Set<string>,
-): Promise<Set<string>> {
-  const { app, pangolin: org, siteIds } = context;
-  const waiting = new Set<string>();
-  const taken = (project: string, host: string, holder: string) => {
-    const message = `${project}: ${host} is held by ${holder}, which the agent doesn't own, so the installation waits`;
-    refused.add(message);
-    if (!refusedBefore.has(message)) console.error(message);
-  };
-  const routed: RoutedApp = {
-    names: app.names,
-    route: app.config.route,
-    siteId: siteIds.longLived,
-  };
-  for (const environment of app.config.longLived?.environments ?? []) {
-    const project = app.names.longLivedProject(environment.name);
-    const state = longLivedResourceAt(resources, siteIds.longLived, app.names, environment);
-    if (state.kind === "owned") continue;
-    waiting.add(environment.name);
-    if (state.kind === "taken") {
-      taken(project, environment.host, `the Pangolin resource ${state.name} (${state.resourceId})`);
-      continue;
-    }
-    try {
-      await org.createLongLived(routed, environment, state.orphans);
-      waiting.delete(environment.name);
-      console.log(
-        `${project}: made its Pangolin resource at ${environment.host}, on site ${app.names.longLivedSite}`,
-      );
-    } catch (error) {
-      if (error instanceof PangolinError && error.status === 409) {
-        taken(project, environment.host, "a Pangolin resource of another org");
-      } else {
-        console.error(
-          `${project}: couldn't make its Pangolin resource at ${environment.host}, so it waits: ${errorText(error)}`,
-        );
-      }
-    }
-  }
-  return waiting;
 }
 
 /** One app's observations, and its pools' plans, ordered. */

@@ -189,13 +189,52 @@ describe("an app's sites", () => {
   });
 
   test("whose Newt's file holds another Newt's ID are re-keyed, and the file rewritten", async () => {
-    const { api } = fakeSites();
+    const { api, calls } = fakeSites();
     const dir = newtsDir();
     writeFileSync(join(dir, "pop-previews.env"), file("hand-made-newt", "old"));
 
+    const result = await ensureSites("pop", options(api, dir));
+
+    const reKey = calls.find((call) => call.startsWith("re-key 7 "));
+    const secret = reKey?.split(" ")[2] ?? "";
+    expect(secret).toStartWith("chosen-");
+    expect(readFileSync(join(dir, "pop-previews.env"), "utf8")).toBe(file("n7", secret));
+    expect(result.done).toContain(
+      "re-keyed its Pangolin site pop-previews (7), since its Newt's settings were for another Newt, and wrote them",
+    );
+  });
+
+  test("whose Newt's file has another endpoint get it rewritten, keeping the Newt's ID and secret, with no re-key", async () => {
+    const { api, calls } = fakeSites();
+    const dir = newtsDir();
+    // pop-long-lived made, and its file written, first.
+    writeFileSync(join(dir, "pop-previews.env"), file("n7"));
+    await ensureSites("pop", options(api, dir));
+    writeFileSync(join(dir, "pop-previews.env"), file("n7", "kept", "https://old.example.com"));
+    calls.length = 0;
+
+    const result = await ensureSites("pop", options(api, dir));
+
+    expect(readFileSync(join(dir, "pop-previews.env"), "utf8")).toBe(file("n7", "kept"));
+    expect(calls).toEqual(["get pop-previews", "get pop-long-lived"]);
+    expect(result.done).toEqual([`rewrote its pop-previews Newt's settings for ${ENDPOINT}`]);
+  });
+
+  test("sweep up the staged files an earlier, cut-short write left beside the app's Newts' files, and only the app's", async () => {
+    const { api } = fakeSites();
+    const dir = newtsDir();
+    writeFileSync(join(dir, "pop-previews.env"), file("n7"));
+    writeFileSync(join(dir, "pop-previews.env.0a1b2c3d.new"), file("n7", "dead"));
+    writeFileSync(join(dir, "pop-long-lived.env.deadbeef.new"), "PANGOLIN_");
+    writeFileSync(join(dir, "shop-previews.env.0a1b2c3d.new"), file("other"));
+
     await ensureSites("pop", options(api, dir));
 
-    expect(parseNewtFile(readFileSync(join(dir, "pop-previews.env"), "utf8"))?.newtId).toBe("n7");
+    expect(readdirSync(dir).toSorted()).toEqual([
+      "pop-long-lived.env",
+      "pop-previews.env",
+      "shop-previews.env.0a1b2c3d.new",
+    ]);
   });
 
   test("deleted by hand are made again, and their files rewritten", async () => {

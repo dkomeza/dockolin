@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { newtsNames } from "./naming";
 import { NEWTS, newtEnvFile, type NewtKind } from "./newts";
 import type { Pangolin, Site } from "./pangolin";
@@ -143,6 +144,7 @@ export async function ensureSites(app: string, options: SitesOptions): Promise<E
   for (const kind of NEWTS) {
     const niceId = niceIdOf[kind];
     const path = newtEnvFile(options.dir, app, kind);
+    sweepStaged(path);
     const step = siteStep(
       await options.pangolin.site(niceId),
       readNewtFile(path),
@@ -198,18 +200,49 @@ function readNewtFile(path: string): NewtFile | undefined {
   try {
     text = readFileSync(path, "utf8");
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    if (isErrno(error) && error.code === "ENOENT") return undefined;
     throw error;
   }
   return parseNewtFile(text);
 }
 
-/** Writes `text` beside `path`, 0600, and gives the staged file's path. */
+/** Writes `text` beside `path`, 0600, and gives the staged file's path. A half-written one is removed. */
 function stage(path: string, text: string): string {
   const staged = `${path}.${randomBytes(4).toString("hex")}.new`;
-  writeFileSync(staged, text, { mode: 0o600, flag: "wx" });
+  try {
+    writeFileSync(staged, text, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    // Another's, by a one-in-four-billion chance, when it exists already.
+    if (!(isErrno(error) && error.code === "EEXIST")) rmSync(staged, { force: true });
+    throw error;
+  }
   return staged;
 }
+
+/**
+ * Removes the files an earlier, cut-short write staged beside `path`,
+ * `<path>.<hex>.new`. Their secrets are dead: Pangolin either never took
+ * them, or the file they were for is re-keyed again.
+ */
+function sweepStaged(path: string): void {
+  const prefix = `${basename(path)}.`;
+  let names: string[];
+  try {
+    names = readdirSync(dirname(path));
+  } catch (error) {
+    // No directory yet: nothing to sweep, and the write says why it fails.
+    if (isErrno(error) && error.code === "ENOENT") return;
+    throw error;
+  }
+  for (const name of names) {
+    if (name.startsWith(prefix) && /^[0-9a-f]{8}\.new$/.test(name.slice(prefix.length))) {
+      rmSync(join(dirname(path), name), { force: true });
+    }
+  }
+}
+
+const isErrno = (error: unknown): error is NodeJS.ErrnoException =>
+  error instanceof Error && "code" in error;
 
 /** Replaces `path` with `text` at once, so a reader never sees half of it. */
 function writeAtomically(path: string, text: string): void {
