@@ -265,6 +265,21 @@ describe("the loader", () => {
     expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(4);
   });
 
+  test("gives a renamed repo's app its new full name, from the same commit and subnets, reading nothing again", async () => {
+    const loader = appLoader(noRender);
+    const { repo, reads } = source();
+    const atA = await configAt(repo);
+    expect((await loader.load(ENTRY, atA, repo))?.repo).toBe("dkomeza/banki");
+    const before = reads.length;
+
+    const renamed = { ...ENTRY, repo: "dkomeza/banki-renamed" };
+    const app = await loader.load(renamed, atA, repo);
+
+    expect(app?.repo).toBe("dkomeza/banki-renamed");
+    expect(app?.name).toBe("banki");
+    expect(reads).toHaveLength(before);
+  });
+
   test("reads an app again when its subnets change, as when its network was made again", async () => {
     const loader = appLoader(noRender);
     const { repo, reads } = source();

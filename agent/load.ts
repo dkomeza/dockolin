@@ -220,7 +220,13 @@ export function appLoader(checkRender: CheckRender = render) {
       const { commit } = found;
       const previous = loaded.get(entry.name);
       if (previous?.commit === commit && previous.subnets === subnetsKey(entry)) {
-        return previous.result instanceof AppConfigError ? undefined : previous.result;
+        if (previous.result instanceof AppConfigError) return undefined;
+        // The repo may have been renamed or transferred since, its commit
+        // and subnets the same: the App carries its full name now, which
+        // its PRs' head repo is checked against.
+        const current: App = { ...previous.result, ...entry };
+        previous.result = current;
+        return current;
       }
       let result: App | AppConfigError;
       try {
