@@ -11,12 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { identityToRecipient } from "age-encryption";
+import { IDENTITY } from "./agent/secrets-lock";
 
 // Runs the real bootstrap script against a temporary directory, answering
-// its questions on stdin, in the order it asks them.
+// its questions on stdin, in the order it asks them. Its `docker` is a fake
+// that runs age-keygen.ts with this Bun, and records how it was called; one
+// test runs it with the real Docker.
 
 const SCRIPT = join(import.meta.dir, "bootstrap");
-const PASSWORD_SHAPE = /^[a-z0-9]{4}(-[a-z0-9]{4}){4}$/;
 
 let dirs: string[] = [];
 afterEach(() => {
@@ -25,14 +28,14 @@ afterEach(() => {
 });
 
 function secretsDir(): string {
-  const parent = mkdtempSync(join(tmpdir(), "banki-bootstrap-"));
+  const parent = mkdtempSync(join(tmpdir(), "dockolin-bootstrap-"));
   dirs.push(parent);
   return join(parent, "secrets");
 }
 
 /** A file outside the secrets directory, as GitHub's download would be. */
 function download(name: string, content: string): string {
-  const parent = mkdtempSync(join(tmpdir(), "banki-download-"));
+  const parent = mkdtempSync(join(tmpdir(), "dockolin-download-"));
   dirs.push(parent);
   const path = join(parent, name);
   writeFileSync(path, `${content}\n`);
@@ -43,20 +46,34 @@ function download(name: string, content: string): string {
 const PEM_LINE = (edge: string) => ["-----", edge, " RSA ", "PRIVATE KEY", "-----"].join("");
 const APP_KEY = [PEM_LINE("BEGIN"), "ZmFrZS1hcHAta2V5", PEM_LINE("END")].join("\n");
 const OTHER_APP_KEY = [PEM_LINE("BEGIN"), "b3RoZXItYXBwLWtleQ==", PEM_LINE("END")].join("\n");
-const GITHUB_TOKEN = ["fake", "github", "token"].join("-");
 const PANGOLIN_KEY = ["fake", "pangolin", "key"].join("-");
-const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
 const ENDPOINT = "https://pangolin.example.com";
 const DOLLAR_KEY = ["key", "with", "dollars"].join("$");
-const OLD_PASSWORD = ["abcd", "efgh", "ijkl", "mnop", "qrst"].join("-");
-const EDGE_PASSWORD = ["fake", "edge", "password"].join("-");
 
-// Made once, before any test, so FIRST_ANSWERS can hold its path, and
-// removed after the last.
-const KEY_DIR = mkdtempSync(join(tmpdir(), "banki-download-"));
+// Made once, before any test, so FIRST_ANSWERS can hold its path, and the
+// fake docker, and removed after the last.
+const KEY_DIR = mkdtempSync(join(tmpdir(), "dockolin-download-"));
 const KEY_PATH = join(KEY_DIR, "dockolin.private-key.pem");
 writeFileSync(KEY_PATH, `${APP_KEY}\n`);
 afterAll(() => rmSync(KEY_DIR, { recursive: true, force: true }));
+
+// The fake docker: logs its arguments, one per line, then runs the script
+// mounted at /age-keygen.ts with this Bun, or fails when DOCKER_FAILS is set.
+const FAKE_BIN = join(KEY_DIR, "bin");
+mkdirSync(FAKE_BIN);
+writeFileSync(
+  join(FAKE_BIN, "docker"),
+  `#!/usr/bin/env bash
+printf '%s\\n' "$@" >>"$DOCKER_LOG"
+echo --- >>"$DOCKER_LOG"
+[ -z "\${DOCKER_FAILS:-}" ] || exit 1
+for arg in "$@"; do
+  case "$arg" in type=bind,source=*) script="\${arg#type=bind,source=}"; script="\${script%%,*}" ;; esac
+done
+exec "${process.execPath}" "$script" "\${!#}"
+`,
+  { mode: 0o755 },
+);
 
 const FIRST_ANSWERS = [
   "12345",
@@ -65,19 +82,30 @@ const FIRST_ANSWERS = [
   PANGOLIN_KEY,
   "my-org",
   ENDPOINT,
-  // banki's Preview Email: Enter takes the default.
-  "",
 ];
 
 /** The index of the Newts' endpoint in {@link FIRST_ANSWERS}. */
 const ENDPOINT_AT = 5;
 
-/** Enter for every question a re-run asks, keeping each value, then the answer to rotating the Password. */
-const keepAll = (rotate: string) => [...FIRST_ANSWERS.map(() => ""), rotate];
+/** Enter for every question a re-run asks, keeping each value. */
+const KEEP_ALL = FIRST_ANSWERS.map(() => "");
 
-async function bootstrap(dir: string, answers: string[]) {
+let runs = 0;
+
+async function bootstrap(
+  dir: string,
+  answers: string[],
+  options: { realDocker?: boolean; dockerFails?: boolean } = {},
+) {
+  const log = join(KEY_DIR, `docker-${runs++}.log`);
   const proc = Bun.spawn(["bash", SCRIPT], {
-    env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DOCKOLIN_SECRETS: dir },
+    env: {
+      PATH: options.realDocker ? (process.env.PATH ?? "") : `${FAKE_BIN}:${process.env.PATH ?? ""}`,
+      HOME: tmpdir(),
+      DOCKOLIN_SECRETS: dir,
+      DOCKER_LOG: log,
+      ...(options.dockerFails ? { DOCKER_FAILS: "1" } : {}),
+    },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -89,8 +117,17 @@ async function bootstrap(dir: string, answers: string[]) {
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  return { stdout, stderr, exitCode };
+  const docker = existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("---\n")
+        .filter((call) => call !== "")
+        .map((call) => call.trimEnd().split("\n"))
+    : [];
+  return { stdout, stderr, exitCode, docker };
 }
+
+/** The recipient bootstrap printed. */
+const printedRecipient = (stderr: string) => /^ {2}(age1\S+)$/m.exec(stderr)?.[1];
 
 const read = (dir: string, file: string) => readFileSync(join(dir, file), "utf8");
 const mode = (path: string) => statSync(path).mode & 0o777;
@@ -105,8 +142,6 @@ const tree = (dir: string): string[] =>
     .toSorted();
 
 const AGENT_ENV = `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nNEWT_ENDPOINT=${ENDPOINT}\n`;
-const BANKI_LINE = "banki dkomeza/banki";
-const BANKI_PASSWORD = "app-secrets/banki/preview-password";
 
 describe("bootstrap", () => {
   test("passes bash -n", async () => {
@@ -121,18 +156,22 @@ describe("bootstrap", () => {
     expect(await proc.exited).toBe(0);
   });
 
-  test("writes every setting, in 0600 files in 0700 directories", async () => {
+  test("names no app", () => {
+    const script = readFileSync(SCRIPT, "utf8").toLowerCase();
+    for (const word of ["banki", "app-secrets", "preview", "edge"]) {
+      expect(script).not.toContain(word);
+    }
+  });
+
+  test("writes the agent's settings and age key, in 0600 files in 0700 directories, and an empty newts/", async () => {
     const dir = secretsDir();
 
     const result = await bootstrap(dir, FIRST_ANSWERS);
 
     expect(result.exitCode).toBe(0);
     expect(tree(dir)).toEqual([
+      "age-key",
       "agent.env",
-      "app-secrets/",
-      "app-secrets/banki/",
-      "app-secrets/banki/preview-email",
-      "app-secrets/banki/preview-password",
       "github-app-key",
       // Empty: the agent writes each app's Newts' settings.
       "newts/",
@@ -145,74 +184,110 @@ describe("bootstrap", () => {
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
     expect(read(dir, "pangolin-api-key")).toBe(`${PANGOLIN_KEY}\n`);
     expect(read(dir, "agent.env")).toBe(AGENT_ENV);
-    expect(result.stderr).not.toContain("Newt ID");
-    expect(read(dir, "app-secrets/banki/preview-email")).toBe("preview@banki.dkomeza.com\n");
   });
 
-  test("writes no list of apps: says to delete one left from before, and leaves it", async () => {
+  test("makes the age key pair, keeps the identity, and prints only its recipient", async () => {
+    const dir = secretsDir();
+
+    const result = await bootstrap(dir, FIRST_ANSWERS);
+
+    const identity = read(dir, "age-key").trim();
+    expect(identity).toMatch(IDENTITY);
+    const recipient = printedRecipient(result.stderr);
+    expect(recipient).toBe(await identityToRecipient(identity));
+    expect(result.stderr).toContain("Made the age key");
+    expect(result.stdout + result.stderr).not.toContain(identity);
+  });
+
+  test("makes the key in the agent's pinned Bun image, as this user, with no network and only its script", async () => {
+    const dir = secretsDir();
+
+    const result = await bootstrap(dir, FIRST_ANSWERS);
+
+    const dockerfile = readFileSync(join(import.meta.dir, "agent", "Dockerfile"), "utf8");
+    const bunImage = /^FROM (oven\/bun:\S+@sha256:[0-9a-f]{64})$/m.exec(dockerfile)?.[1];
+    expect(bunImage).toBeDefined();
+    const uid = process.getuid?.() ?? 0;
+    const gid = process.getgid?.() ?? 0;
+    expect(result.docker).toEqual([
+      [
+        "run",
+        "--rm",
+        "--interactive",
+        "--network",
+        "none",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--user",
+        `${uid}:${gid}`,
+        "--env",
+        "HOME=/tmp",
+        "--mount",
+        `type=bind,source=${join(import.meta.dir, "age-keygen.ts")},target=/age-keygen.ts,readonly`,
+        bunImage ?? "",
+        "bun",
+        "/age-keygen.ts",
+        "generate",
+      ],
+    ]);
+  });
+
+  test("keeps the age key on a re-run, and prints its recipient again", async () => {
+    const dir = secretsDir();
+    const first = await bootstrap(dir, FIRST_ANSWERS);
+    const identity = read(dir, "age-key");
+    const inode = statSync(join(dir, "age-key")).ino;
+
+    const second = await bootstrap(dir, KEEP_ALL);
+
+    expect(second.exitCode).toBe(0);
+    expect(read(dir, "age-key")).toBe(identity);
+    expect(statSync(join(dir, "age-key")).ino).toBe(inode);
+    expect(printedRecipient(second.stderr)).toBe(printedRecipient(first.stderr));
+    expect(second.stderr).toContain("Kept the age key");
+    expect(second.docker.at(-1)?.at(-1)).toBe("recipient");
+  });
+
+  test("refuses an age key that isn't one, and leaves it", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    expect(existsSync(join(dir, "apps"))).toBe(false);
-    writeFileSync(join(dir, "apps"), `${BANKI_LINE}\n`, { mode: 0o600 });
+    writeFileSync(join(dir, "age-key"), "not-a-key\n", { mode: 0o600 });
 
-    const result = await bootstrap(dir, keepAll("n"));
+    const result = await bootstrap(dir, KEEP_ALL);
 
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "apps")}`);
-    expect(read(dir, "apps")).toBe(`${BANKI_LINE}\n`);
-    expect(readdirSync(join(dir, "app-secrets"))).toEqual(["banki"]);
-    expect(readdirSync(join(dir, "newts"))).toEqual([]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("age-key isn't an age identity");
+    expect(read(dir, "age-key")).toBe("not-a-key\n");
   });
 
-  test("takes over from the agent before BAN-113: its site, its Newt and banki's secrets", async () => {
-    const dir = secretsDir();
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const old = {
-      "agent.env": `${AGENT_ENV.replace(/NEWT_ENDPOINT=.*\n/, "")}PANGOLIN_SITE=old-site\n`,
-      "newt.env": `PANGOLIN_ENDPOINT=https://old.example.com\nNEWT_ID=old-newt\nNEWT_SECRET=${NEWT_SECRET}\n`,
-      "preview-email": "old@example.com\n",
-      "preview-password": `${OLD_PASSWORD}\n`,
-      "edge-email": "edge@example.com\n",
-      "edge-password": `${EDGE_PASSWORD}\n`,
-    };
-    for (const [file, content] of Object.entries(old)) {
-      writeFileSync(join(dir, file), content, { mode: 0o600 });
-    }
-    // Enter for every value it has, the endpoint from newt.env included, and no rotation.
-    const answers = ["12345", KEY_PATH, "", PANGOLIN_KEY, "", "", "", "n"];
-
-    const result = await bootstrap(dir, answers);
-
-    expect(result.exitCode).toBe(0);
-    expect(read(dir, "agent.env")).not.toContain("PANGOLIN_SITE");
-    expect(read(dir, "agent.env")).toContain("NEWT_ENDPOINT=https://old.example.com\n");
-    expect(result.stderr).toContain("Dropped PANGOLIN_SITE from agent.env");
-    expect(readdirSync(join(dir, "newts"))).toEqual([]);
-    expect(read(dir, "app-secrets/banki/preview-email")).toBe(old["preview-email"]);
-    expect(read(dir, BANKI_PASSWORD)).toBe(old["preview-password"]);
-    expect(read(dir, "app-secrets/banki/edge-email")).toBe(old["edge-email"]);
-    expect(read(dir, "app-secrets/banki/edge-password")).toBe(old["edge-password"]);
-    expect(result.stderr).toContain("preview-password edge-email edge-password");
-    // Copied, not moved: whatever still reads them there keeps working.
-    for (const [file, content] of Object.entries(old)) {
-      if (file !== "agent.env") expect(read(dir, file)).toBe(content);
-    }
-    expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "newt.env")}`);
-    expect(result.stderr).not.toContain(OLD_PASSWORD);
-  });
-
-  test("generates the Password and prints it once, never on stdout", async () => {
+  test("writes nothing when the age key can't be made", async () => {
     const dir = secretsDir();
 
-    const first = await bootstrap(dir, FIRST_ANSWERS);
-    const password = read(dir, BANKI_PASSWORD).trim();
-    const second = await bootstrap(dir, keepAll("n"));
+    const result = await bootstrap(dir, FIRST_ANSWERS, { dockerFails: true });
 
-    expect(password).toMatch(PASSWORD_SHAPE);
-    expect(first.stderr).toContain(`Password: ${password}`);
-    expect(first.stdout).not.toContain(password);
-    expect(second.stderr).not.toContain(password);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("couldn't make the age key");
+    expect(readdirSync(dir)).toEqual([]);
   });
+
+  test.skipIf(Bun.which("docker") === null)(
+    "makes a key age reads, with the real Docker",
+    async () => {
+      const dir = secretsDir();
+
+      const result = await bootstrap(dir, FIRST_ANSWERS, { realDocker: true });
+
+      expect(result.exitCode).toBe(0);
+      const identity = read(dir, "age-key").trim();
+      expect(printedRecipient(result.stderr)).toBe(await identityToRecipient(identity));
+    },
+    120_000,
+  );
 
   test("keeps every value on a re-run where Enter is the answer", async () => {
     const dir = secretsDir();
@@ -223,7 +298,7 @@ describe("bootstrap", () => {
       );
     const before = contents();
 
-    const result = await bootstrap(dir, keepAll(""));
+    const result = await bootstrap(dir, KEEP_ALL);
 
     expect(result.exitCode).toBe(0);
     expect(contents()).toEqual(before);
@@ -232,43 +307,13 @@ describe("bootstrap", () => {
   test("changes only the value given a new answer", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    const answers = keepAll("n");
+    const answers = [...KEEP_ALL];
     answers[4] = "other-org";
 
     await bootstrap(dir, answers);
 
     expect(read(dir, "agent.env")).toBe(AGENT_ENV.replace("my-org", "other-org"));
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
-  });
-
-  test("drops the Preview limits once set by hand in agent.env, which each app's config holds now, and says so", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    const env = join(dir, "agent.env");
-    writeFileSync(env, `${read(dir, "agent.env")}PREVIEW_CAP=2\nSLUG_PREVIEW_API_MEMORY=96m\n`);
-
-    const result = await bootstrap(dir, keepAll("n"));
-
-    expect(result.exitCode).toBe(0);
-    expect(read(dir, "agent.env")).toBe(AGENT_ENV);
-    expect(result.stderr).toContain("Dropped from agent.env: PREVIEW_CAP SLUG_PREVIEW_API_MEMORY.");
-    expect(mode(env)).toBe(0o600);
-  });
-
-  test("rotates the Password only when the answer is yes", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    const first = read(dir, BANKI_PASSWORD);
-
-    await bootstrap(dir, keepAll("n"));
-    expect(read(dir, BANKI_PASSWORD)).toBe(first);
-
-    const rotated = await bootstrap(dir, keepAll("y"));
-    const second = read(dir, BANKI_PASSWORD);
-    expect(second).not.toBe(first);
-    expect(second.trim()).toMatch(PASSWORD_SHAPE);
-    expect(rotated.stderr).toContain(`Password: ${second.trim()}`);
-    expect(mode(join(dir, BANKI_PASSWORD))).toBe(0o600);
   });
 
   test("refuses a $ in a value for agent.env, which Compose would interpolate, and asks again", async () => {
@@ -285,33 +330,6 @@ describe("bootstrap", () => {
     expect(read(dir, "agent.env")).toBe(AGENT_ENV);
   });
 
-  test("takes the Newts' endpoint from a Newt's env file it wrote before, skipping one it can't read", async () => {
-    const dir = secretsDir();
-    mkdirSync(join(dir, "newts"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, "agent.env"), AGENT_ENV.replace(/NEWT_ENDPOINT=.*\n/, ""), {
-      mode: 0o600,
-    });
-    // As the agent writes them, root's: this user can't read the first.
-    writeFileSync(
-      join(dir, "newts/a-previews.env"),
-      "PANGOLIN_ENDPOINT=https://root.example.com\n",
-      {
-        mode: 0o000,
-      },
-    );
-    writeFileSync(
-      join(dir, "newts/banki-previews.env"),
-      `PANGOLIN_ENDPOINT=https://before.example.com\nNEWT_ID=n\nNEWT_SECRET=${NEWT_SECRET}\n`,
-      { mode: 0o600 },
-    );
-    const answers = [...FIRST_ANSWERS];
-    answers[ENDPOINT_AT] = "";
-
-    const result = await bootstrap(dir, answers);
-
-    expect(result.exitCode).toBe(0);
-    expect(read(dir, "agent.env")).toContain("NEWT_ENDPOINT=https://before.example.com\n");
-  });
   test("allows a $ in a secret that isn't in an env file", async () => {
     const dir = secretsDir();
     const answers = [...FIRST_ANSWERS];
@@ -327,7 +345,7 @@ describe("bootstrap", () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
     const inode = statSync(join(dir, "github-app-key")).ino;
-    const answers = keepAll("n");
+    const answers = [...KEEP_ALL];
     answers[1] = download("rotated.private-key.pem", OTHER_APP_KEY);
 
     const result = await bootstrap(dir, answers);
@@ -359,18 +377,6 @@ describe("bootstrap", () => {
     expect(result.stderr).toContain("is not a PEM private key.");
     expect(read(dir, "agent.env")).toStartWith("GITHUB_APP_ID=12345\n");
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
-  });
-
-  test("says to delete and revoke a PAT left from before the App, and never reads it", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    writeFileSync(join(dir, "github-token"), `${GITHUB_TOKEN}\n`, { mode: 0o600 });
-
-    const result = await bootstrap(dir, keepAll("n"));
-
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "github-token")}`);
-    expect(result.stderr).not.toContain(GITHUB_TOKEN);
   });
 
   test("exits 1 and writes nothing when stdin runs out before a needed value", async () => {

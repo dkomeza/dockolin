@@ -1,8 +1,14 @@
 import type { App, EntryWithSubnets } from "./app";
-import { AppConfigError, type DeployConfig, PHASES, type Phases } from "./app-config";
+import { AppConfigError, type DeployConfig, PHASES, type Phases, secretNames } from "./app-config";
 import { noDigests, previewInjection, previewVariables } from "./docker";
 import { longLivedInjection, longLivedVariables } from "./long-lived-docker";
 import { names, shortSha } from "./naming";
+import {
+  type LockOnMain,
+  parseSecretsLock,
+  SECRETS_LOCK_PATH,
+  SecretsLockError,
+} from "./secrets-lock";
 import { tooSmall } from "./subnets";
 import {
   checkTemplateSource,
@@ -14,9 +20,9 @@ import {
   type TemplateKind,
 } from "./template";
 
-// Reads one app's templates from its `main` (BAN-109), at the commit its
-// deploy config was read at (installed.ts, BAN-119), so a loop never mixes
-// two versions. They are read again only when `main` moves, or the app's
+// Reads one app's templates and secrets lock from its `main` (BAN-109,
+// BAN-122), at the commit its deploy config was read at (installed.ts,
+// BAN-119), so a loop never mixes two versions. They are read again only when `main` moves, or the app's
 // subnets change: an app's result, good or not, is kept for its commit and
 // subnets.
 
@@ -68,6 +74,7 @@ export async function loadAt(
     ...entry,
     commit,
     config,
+    secretsLock: await lockAt(source, commit, config),
     names: names({
       name: entry.name,
       domain: config.domain,
@@ -136,6 +143,42 @@ export async function loadAt(
   }
   checkRoom(app, joining);
   return app;
+}
+
+/**
+ * The app's secrets lock at `commit`, when its config names a secret. A lock
+ * that is missing or refused doesn't stop the app: only the deploys whose
+ * commands need a secret fail, saying why (secrets-lock.ts).
+ */
+async function lockAt(
+  source: AppSource,
+  commit: string,
+  config: DeployConfig,
+): Promise<LockOnMain> {
+  if (secretNames(config).length === 0) return { kind: "missing" };
+  const text = await source.fileAt(SECRETS_LOCK_PATH, commit);
+  if (text === undefined) return { kind: "missing" };
+  try {
+    return { kind: "lock", lock: parseSecretsLock(text) };
+  } catch (error) {
+    if (!(error instanceof SecretsLockError)) throw error;
+    return { kind: "refused", why: error.message };
+  }
+}
+
+/** What is wrong with the app's secrets lock for its config, if anything. */
+function lockProblem(app: App): string | undefined {
+  const named = secretNames(app.config);
+  const lock = app.secretsLock;
+  const at = shortSha(app.commit);
+  if (named.length === 0) return undefined;
+  if (lock.kind === "missing") {
+    return `main ${at} has no ${SECRETS_LOCK_PATH}, which the secrets its config names come from`;
+  }
+  if (lock.kind === "refused") return `${SECRETS_LOCK_PATH} at main ${at} is refused: ${lock.why}`;
+  const lacking = named.filter((name) => lock.lock.secrets[name] === undefined);
+  if (lacking.length === 0) return undefined;
+  return `${SECRETS_LOCK_PATH} at main ${at} lacks ${lacking.join(", ")}, which its config names`;
 }
 
 /**
@@ -251,6 +294,10 @@ export function appLoader(checkRender: CheckRender = render) {
       console.log(
         `${entry.name}: deploying ${entry.repo} by its config at main ${shortSha(commit)}`,
       );
+      const problem = lockProblem(result);
+      if (problem !== undefined) {
+        console.error(`${entry.name}: ${problem}: run the secrets workflow`);
+      }
       return result;
     },
   };

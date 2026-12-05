@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { EntryWithSubnets } from "./app";
 import { DEPLOY_CONFIG_PATH, parseDeployConfig } from "./app-config";
 import { appLoader, type AppSource, type CheckRender, type ConfigAt, loadAt } from "./load";
+import { formatSecretsLock, SECRETS_LOCK_PATH } from "./secrets-lock";
 import { BANKI_ENTRY, exampleFile } from "./test-app";
+import { TEST_RECIPIENT, VECTOR } from "./test-secrets";
 
 // The agent reads each app's templates from its main, at the commit its
 // config was read at (installed.ts), and keeps the result until main moves.
@@ -22,7 +24,9 @@ function source(files: Record<string, string | undefined> = {}) {
     mainCommit: () => Promise.resolve(main),
     fileAt: (path, sha) => {
       reads.push(`${path}@${sha.slice(0, 1)}`);
-      return Promise.resolve(path in files ? files[path] : exampleFile(path));
+      // The worked example has no secrets lock: the secrets workflow writes banki's.
+      if (path in files) return Promise.resolve(files[path]);
+      return Promise.resolve(path === SECRETS_LOCK_PATH ? undefined : exampleFile(path));
     },
   };
   return {
@@ -109,7 +113,7 @@ describe("loading an app with the postgres strategy", () => {
 });
 
 describe("loading an app", () => {
-  test("reads both templates at the commit it is handed, whatever main is at now", async () => {
+  test("reads its secrets lock and both templates at the commit it is handed, whatever main is at now", async () => {
     // The fake's main is at COMMIT_A; the config was read at COMMIT_B.
     const { repo, reads } = source();
     const atB = await configAt(repo, COMMIT_B);
@@ -118,11 +122,61 @@ describe("loading an app", () => {
     const app = await loadAt(ENTRY, atB, repo, noRender);
 
     expect(reads).toEqual([
+      `${SECRETS_LOCK_PATH}@b`,
       ".dockolin/preview.compose.yaml@b",
       ".dockolin/long-lived.compose.yaml@b",
     ]);
     expect(app.commit).toBe(COMMIT_B);
     expect(app.names.projectName(5)).toBe("banki-pr-5");
+  });
+
+  test("reads its secrets lock at that commit, and keeps it whole", async () => {
+    const lock = {
+      repoId: ENTRY.repoId,
+      recipient: TEST_RECIPIENT,
+      secrets: { [VECTOR.name]: VECTOR.armored },
+    };
+    const { repo } = source({ [SECRETS_LOCK_PATH]: formatSecretsLock(lock) });
+
+    const app = await loadFrom(ENTRY, repo, noRender);
+
+    expect(app.secretsLock).toEqual({ kind: "lock", lock });
+  });
+
+  test("still loads without a secrets lock, or with one refused: only the deploys that need a secret fail", async () => {
+    const missing = await loadFrom(ENTRY, source().repo, noRender);
+    const refused = await loadFrom(
+      ENTRY,
+      source({ [SECRETS_LOCK_PATH]: "version: 2\n" }).repo,
+      noRender,
+    );
+
+    expect(missing.secretsLock).toEqual({ kind: "missing" });
+    expect(refused.secretsLock).toEqual({
+      kind: "refused",
+      why: "version 2 isn't 1, the one this agent reads",
+    });
+  });
+
+  test("reads no secrets lock when its config names no secret", async () => {
+    // banki's, without the firstBoot commands that name its secrets.
+    const example = parseDeployConfig(exampleFile(DEPLOY_CONFIG_PATH));
+    const { previews, longLived } = example;
+    if (previews === undefined || longLived === undefined) throw new Error("no pools");
+    const config = {
+      ...example,
+      previews: { ...previews, firstBoot: [] },
+      longLived: {
+        ...longLived,
+        environments: longLived.environments.map((each) => ({ ...each, firstBoot: [] })),
+      },
+    };
+    const { repo, reads } = source();
+
+    const app = await loadAt(ENTRY, { commit: COMMIT_A, config }, repo, noRender);
+
+    expect(reads).not.toContain(`${SECRETS_LOCK_PATH}@a`);
+    expect(app.secretsLock).toEqual({ kind: "missing" });
   });
 
   test("lets each template join only the app's own network of its kind", async () => {
@@ -257,12 +311,12 @@ describe("the loader", () => {
 
     expect(await loader.load(ENTRY, atA, repo)).toBeDefined();
     expect(await loader.load(ENTRY, atA, repo)).toBeDefined();
-    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(2);
+    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(3);
 
     move(COMMIT_B);
     const atB = await configAt(repo, COMMIT_B);
     expect((await loader.load(ENTRY, atB, repo))?.commit).toBe(COMMIT_B);
-    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(4);
+    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(6);
   });
 
   test("gives a renamed repo's app its new full name, from the same commit and subnets, reading nothing again", async () => {
@@ -288,7 +342,7 @@ describe("the loader", () => {
     expect(await loader.load(ENTRY, atA, repo)).toBeDefined();
     const moved = withSubnets("172.31.255.128/26", "172.31.255.176/28");
     expect((await loader.load(moved, atA, repo))?.subnets).toEqual(moved.subnets);
-    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(4);
+    expect(reads.filter((read) => !read.startsWith(DEPLOY_CONFIG_PATH))).toHaveLength(6);
   });
 
   test("stops a refused app, saying why once per commit, until main fixes it", async () => {
@@ -304,6 +358,37 @@ describe("the loader", () => {
     expect(refusals).toHaveLength(1);
     expect(refusals[0]).toContain("banki: the deploy config at main aaaaaaa is refused");
     expect(refusals[0]).toContain(".dockolin/preview.compose.yaml doesn't exist");
+  });
+
+  test("says once per commit when the secrets lock is missing, refused, or lacks a secret the config names", async () => {
+    const lock = {
+      repoId: ENTRY.repoId,
+      recipient: TEST_RECIPIENT,
+      secrets: { [VECTOR.name]: VECTOR.armored },
+    };
+    for (const [text, said] of [
+      [
+        undefined,
+        `banki: main aaaaaaa has no ${SECRETS_LOCK_PATH}, which the secrets its config names come from: run the secrets workflow`,
+      ],
+      [
+        "version: 2\n",
+        `banki: ${SECRETS_LOCK_PATH} at main aaaaaaa is refused: version 2 isn't 1, the one this agent reads: run the secrets workflow`,
+      ],
+      [
+        formatSecretsLock(lock),
+        `banki: ${SECRETS_LOCK_PATH} at main aaaaaaa lacks BANKI_EDGE_EMAIL, BANKI_EDGE_PASSWORD, BANKI_PREVIEW_PASSWORD, which its config names: run the secrets workflow`,
+      ],
+    ] as const) {
+      errors.mockClear();
+      const loader = appLoader(noRender);
+      const { repo } = source({ [SECRETS_LOCK_PATH]: text });
+      const atA = await configAt(repo);
+
+      expect(await loader.load(ENTRY, atA, repo)).toBeDefined();
+      expect(await loader.load(ENTRY, atA, repo)).toBeDefined();
+      expect(errors.mock.calls.map((call: unknown[]) => String(call[0]))).toEqual([said]);
+    }
   });
 
   test("tries a failed read again next loop, without counting it as the config's fault", async () => {

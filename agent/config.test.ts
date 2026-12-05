@@ -1,14 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { appSecretsDir, ConfigError, gitHubAppId, newtEndpoint, readAppSecret } from "./config";
+import { ageIdentity, ConfigError, gitHubAppId, newtEndpoint } from "./config";
+import { TEST_IDENTITY } from "./test-secrets";
 
-// The agent's own settings come from agent.env, which a person edits by
-// hand, and each app's secrets from its secrets directory: a wrong value
-// stops the agent on start, or fails the step that reads it, instead of
-// being guessed at. The limits moved to each app's deploy config
-// (app-config.test.ts).
+// The agent's own settings come from agent.env and its secret files, which
+// bootstrap writes: a wrong value stops the agent on start, or fails the
+// step that reads it, instead of being guessed at. The limits moved to each
+// app's deploy config (app-config.test.ts), and each app's secrets to its
+// secrets lock (secrets-lock.test.ts).
 
 describe("the GitHub App ID", () => {
   test("is read from the environment, without surrounding whitespace", () => {
@@ -46,44 +44,16 @@ describe("the Newts' endpoint", () => {
   }
 });
 
-describe("an app's secrets", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dockolin-app-secrets-"));
-  writeFileSync(join(dir, "preview-email"), " preview@example.com \n");
-  writeFileSync(join(dir, "empty"), "\n");
-  const app = { name: "banki", secretsDir: dir };
-
-  test("are read from the app's own secrets directory, without surrounding whitespace", () => {
-    expect(readAppSecret(app, "preview-email")).toBe("preview@example.com");
+describe("the server's age identity", () => {
+  test("is read from its secret file, as bootstrap writes it", () => {
+    expect(ageIdentity(() => TEST_IDENTITY)).toBe(TEST_IDENTITY);
   });
 
-  test("refuse a missing or empty file, naming the app", () => {
-    expect(() => readAppSecret(app, "nope")).toThrow(/banki's secret nope/);
-    expect(() => readAppSecret(app, "empty")).toThrow(/is empty/);
-  });
-
-  test("refuse the agent's own secrets, by name or by a directory that holds them", () => {
-    writeFileSync(join(dir, "github-app-key"), "key\n");
-    expect(() => readAppSecret(app, "github-app-key")).toThrow("one of the agent's own secrets");
-    expect(() =>
-      readAppSecret({ name: "banki", secretsDir: "/run/secrets" }, "preview-email"),
-    ).toThrow("one of the agent's own secrets");
-  });
-
-  for (const name of ["../github-app-key", "/run/secrets/github-app-key", "a/b", ".hidden", ""]) {
-    test(`refuse ${JSON.stringify(name)}, so a deploy config reads only its app's own files`, () => {
-      expect(() => readAppSecret(app, name)).toThrow(ConfigError);
+  for (const value of ["age1abc", "AGE-SECRET-KEY-PQ-1ABC", "key"]) {
+    test(`refuses ${JSON.stringify(value)}, which isn't an X25519 identity`, () => {
+      expect(() => ageIdentity(() => value)).toThrow(
+        "age-key isn't an age identity, AGE-SECRET-KEY-1…. Run bootstrap.",
+      );
     });
   }
-
-  test("cleanup", () => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-});
-
-describe("an app's secrets directory", () => {
-  // SECRETS_DIR is read on import, so the agent's own directory is /run/secrets here.
-  test("is its own, under app-secrets, which holds none of the agent's", () => {
-    expect(appSecretsDir("banki")).toBe("/run/secrets/app-secrets/banki");
-    expect(appSecretsDir("pop")).toBe("/run/secrets/app-secrets/pop");
-  });
 });

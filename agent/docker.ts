@@ -289,27 +289,23 @@ export type Invocation = { args: string[]; stdin?: string; container: string };
 
 /**
  * The `docker compose` arguments and stdin of one lifecycle phase's command,
- * in the one-off container `container`, its secrets read now from the app's
- * secrets directory. A secret in stdin goes nowhere else, never into argv or
+ * in the one-off container `container`, its secrets decrypted now from the
+ * app's secrets lock. A secret in stdin goes nowhere else, never into argv or
  * an environment. Pure but for `readSecret`, so it is unit-tested.
  */
-export function commandInvocation(
+export async function commandInvocation(
   command: Command,
   readSecret: ReadSecret,
   container: string,
-): Invocation {
+): Promise<Invocation> {
+  const argv: string[] = [];
+  for (const arg of command.command) {
+    argv.push(typeof arg === "string" ? arg : await readSecret(arg.secret));
+  }
   return {
     container,
-    args: [
-      "run",
-      "--rm",
-      "-T",
-      "--name",
-      container,
-      command.service,
-      ...command.command.map((arg) => (typeof arg === "string" ? arg : readSecret(arg.secret))),
-    ],
-    stdin: command.stdin === undefined ? undefined : `${readSecret(command.stdin.secret)}\n`,
+    args: ["run", "--rm", "-T", "--name", container, command.service, ...argv],
+    stdin: command.stdin === undefined ? undefined : `${await readSecret(command.stdin.secret)}\n`,
   };
 }
 

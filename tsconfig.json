@@ -1,6 +1,6 @@
 {
-  // The pull agent and its tests: Bun runs them as they are, with no npm
-  // dependencies of their own.
+  // The pull agent and its tests: Bun runs them as they are. Its one npm
+  // dependency is age-encryption (agent/secrets-lock.ts).
   "compilerOptions": {
     "target": "ES2023",
     "module": "ESNext",

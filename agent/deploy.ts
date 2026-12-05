@@ -8,6 +8,7 @@ import { isRecord, parseJson } from "./parse";
 import { PangolinError } from "./pangolin";
 import type { Action } from "./planner";
 import type { RunResult } from "./run";
+import { SecretsLockError } from "./secrets-lock";
 import type { SlugAction } from "./slug-planner";
 
 // One deploy of a Preview's commit, from scratch, start to finish, and the
@@ -255,8 +256,10 @@ export type PhaseServices = {
  * first that fails ends the phase with a {@link DeployFailure}: `<name>
  * exited <code>` or `<name> timed out`. A command that times out leaves its
  * container running, so it is removed first, before anything stops,
- * restores or removes what it may still write to. Their secrets are read
- * now, so one `bootstrap` rotated applies from this deploy on.
+ * restores or removes what it may still write to. Their secrets are
+ * decrypted now, from the app's secrets lock at the deployed config's
+ * commit, so a secret the secrets workflow rotated applies once its pull
+ * request is merged.
  */
 export async function runPhase(
   run: PhaseRun,
@@ -267,8 +270,14 @@ export async function runPhase(
     const container = docker.oneOffName(target.project, run.phase, index, run.deployedAt);
     let invocation: docker.Invocation;
     try {
-      invocation = docker.commandInvocation(command, services.readSecret, container);
+      invocation = await docker.commandInvocation(command, services.readSecret, container);
     } catch (error) {
+      if (error instanceof SecretsLockError) {
+        // The app's: it names the secret and what to do, never a value.
+        console.error(`${target.project} ${command.name}: ${error.message}`);
+        throw new DeployFailure(`${command.name}: ${error.message}`);
+      }
+      // The agent's own, such as its age key: only its log says which.
       if (!(error instanceof ConfigError)) throw error;
       console.error(error.message);
       throw new DeployFailure(`${command.name}: a secret is missing, see the agent's log`);

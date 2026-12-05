@@ -144,8 +144,9 @@ export type TeardownTargets = { previews: string[]; longLived: string[]; dataVol
  * The app's Previews' projects, `<app>-pr-<N>` and `<app>-slug-<slug>`,
  * by name, and its installations', `<app>-<env>`, by the environment label
  * of their containers or data volumes, and its data volumes, `<app>-<env>-data`
- * with that label. Never a project of any other name: the agent's own,
- * `banki-preview`, starts like banki's. Pure, so it is unit-tested.
+ * with that label. Never a project of any other name, such as `banki-preview`,
+ * which banki's own agent was, and starts like banki's. Pure, so it is
+ * unit-tested.
  */
 export function teardownTargets(app: string, listed: TeardownListed): TeardownTargets {
   const preview = new RegExp(`^${app}-(?:pr-[1-9][0-9]*|slug-[a-z0-9-]+)$`);

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AGENT_IMAGE, CLONE_VOLUME } from "./agent/helper";
 import { isRecord } from "./agent/parse";
 
 // Renders agent.compose.yaml with `docker compose config`, the way Compose
@@ -16,9 +17,9 @@ const hasDocker = Bun.which("docker") !== null;
 // A runner's first `docker compose` can take seconds to start, past bun's 5s default.
 setDefaultTimeout(30_000);
 
-const SECRET_FILES = ["github-app-key", "pangolin-api-key"];
+const SECRET_FILES = ["github-app-key", "pangolin-api-key", "age-key"];
 
-const secrets = mkdtempSync(join(tmpdir(), "banki-preview-secrets-"));
+const secrets = mkdtempSync(join(tmpdir(), "dockolin-secrets-"));
 for (const file of SECRET_FILES) {
   writeFileSync(join(secrets, file), "dummy\n", { mode: 0o600 });
 }
@@ -26,7 +27,6 @@ writeFileSync(
   join(secrets, "agent.env"),
   "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\nNEWT_ENDPOINT=https://pangolin.example.com\n",
 );
-mkdirSync(join(secrets, "app-secrets", "banki"), { recursive: true, mode: 0o700 });
 mkdirSync(join(secrets, "newts"), { mode: 0o700 });
 afterAll(() => rmSync(secrets, { recursive: true, force: true }));
 
@@ -37,6 +37,7 @@ type Service = Record<string, unknown> & {
   volumes?: { type: string; source: string; target: string }[];
 };
 type Rendered = {
+  name?: string;
   services: Record<string, Service>;
   networks: Record<string, Record<string, unknown>>;
   volumes?: Record<string, { name?: string; labels?: Record<string, string> }>;
@@ -78,21 +79,14 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(networks.default).not.toHaveProperty("internal");
   });
 
-  test("gives the agent the socket, its clone, its secrets as files, each app's secrets read-only, and its Newts' settings read-write", async () => {
+  test("gives the agent the socket, its clone, its secrets as files, and its Newts' settings read-write", async () => {
     const { services } = await render();
     const agent = services.agent;
 
     expect(agent).toMatchObject({ read_only: true, restart: "unless-stopped" });
     expect(agent?.volumes).toEqual([
       expect.objectContaining({ source: "/var/run/docker.sock", target: "/var/run/docker.sock" }),
-      expect.objectContaining({ type: "volume", source: "banki-preview-src", target: "/src" }),
-      expect.objectContaining({
-        type: "bind",
-        source: join(secrets, "app-secrets"),
-        target: "/run/secrets/app-secrets",
-        read_only: true,
-        bind: expect.objectContaining({ create_host_path: false }),
-      }),
+      expect.objectContaining({ type: "volume", source: "dockolin-src", target: "/src" }),
       expect.objectContaining({
         type: "bind",
         source: join(secrets, "newts"),
@@ -101,12 +95,12 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
       }),
     ]);
     // The agent writes each app's Newts' settings; no app's phase reads them.
-    expect(agent?.volumes?.[3]).not.toHaveProperty("read_only");
+    expect(agent?.volumes?.[2]).not.toHaveProperty("read_only");
     // Root, kept to reading and writing files it doesn't own.
     expect(agent?.cap_drop).toEqual(["ALL"]);
     expect(agent?.cap_add).toEqual(["DAC_READ_SEARCH", "DAC_OVERRIDE"]);
-    // The agent's own at /run/secrets; each app's in a directory of its own
-    // under app-secrets, which holds none of the agent's.
+    // The agent's own at /run/secrets, its age key among them. No app's
+    // secrets are on the server: each comes from its app's secrets lock.
     expect(agent?.secrets).toEqual(
       SECRET_FILES.map((name) => ({ source: name, target: `/run/secrets/${name}` })),
     );
@@ -142,7 +136,14 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
   test("names the clone's volume outside the project, so the helper can mount it", async () => {
     const { volumes } = await render();
 
-    expect(volumes?.["banki-preview-src"]).toMatchObject({ name: "banki-preview-src" });
+    expect(volumes?.[CLONE_VOLUME]).toMatchObject({ name: CLONE_VOLUME });
+  });
+
+  test("is the project dockolin, its agent's image the one the helper runs", async () => {
+    const rendered = await render();
+
+    expect(rendered.name).toBe("dockolin");
+    expect(rendered.services.agent?.image).toBe(AGENT_IMAGE);
   });
 
   test("publishes no host port", async () => {
@@ -153,7 +154,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
 });
 
 describe("the agent's image", () => {
-  test("holds only the agent's code: no app's template, which comes from the app's main", async () => {
+  test("holds only the agent's code and its locked dependencies: no app's template, which comes from the app's main", async () => {
     const ignore = await Bun.file(join(import.meta.dir, ".dockerignore")).text();
     const dockerfile = await Bun.file(join(import.meta.dir, "agent", "Dockerfile")).text();
     const allowed = ignore
@@ -161,8 +162,12 @@ describe("the agent's image", () => {
       .filter((line) => line.startsWith("!"))
       .map((line) => line.slice(1).trim());
 
-    expect(allowed).toEqual(["agent/*.ts"]);
+    expect(allowed).toEqual(["package.json", "bun.lock", "agent/*.ts"]);
     expect(dockerfile).not.toMatch(/compose\.yaml/);
     expect(dockerfile).toMatch(/^COPY agent\/\*\.ts \.\/agent\/$/m);
+    expect(dockerfile).toMatch(/^COPY package\.json bun\.lock \.\/$/m);
+    expect(dockerfile).toMatch(
+      /^RUN bun install --frozen-lockfile --production --ignore-scripts$/m,
+    );
   });
 });

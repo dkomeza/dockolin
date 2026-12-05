@@ -7,7 +7,6 @@ import {
   domainsOverlap,
   parseDeployConfig,
 } from "./app-config";
-import { appSecretsDir } from "./config";
 import { GitHubError } from "./github";
 import type { InstalledRepo } from "./github-app";
 import type { AppSource } from "./load";
@@ -341,7 +340,6 @@ export function installedApps(deps: InstalledDeps) {
             name: read.name,
             repo: installed.repo,
             repoId: installed.id,
-            secretsDir: appSecretsDir(read.name),
           },
           commit: read.commit,
           config: read.config,

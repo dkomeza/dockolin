@@ -16,6 +16,7 @@ export type Step = {
   run?: string;
   uses?: string;
   if?: string;
+  "working-directory"?: string;
   env?: Record<string, string>;
   with?: Record<string, unknown>;
 };
@@ -26,6 +27,7 @@ export type Job = {
   "runs-on"?: string;
   uses?: string;
   with?: Record<string, unknown>;
+  secrets?: string | Record<string, string>;
   concurrency?: { group: string; "cancel-in-progress": boolean };
   permissions?: Record<string, string>;
   env?: Record<string, string>;

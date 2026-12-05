@@ -21,11 +21,17 @@ COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY --from=docker /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 
+WORKDIR /preview
+
+# Its one npm dependency, age-encryption, which decrypts each app's secrets
+# lock (BAN-122): installed from the lockfile, without the dev tools or any
+# package's install scripts.
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production --ignore-scripts
+
 # Only the agent's code: each app's templates come from that app's main,
 # read on every loop (BAN-109). The Snapshot script (agent/snapshot.ts) runs
-# from this image too.
-WORKDIR /preview
+# from this image too. Bun runs the source.
 COPY agent/*.ts ./agent/
 
-# No npm dependencies, so there is nothing to install: Bun runs the source.
 CMD ["bun", "agent/main.ts"]

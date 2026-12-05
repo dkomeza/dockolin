@@ -298,19 +298,21 @@ describe("what the agent sets in a Preview's template", () => {
 });
 
 describe("a lifecycle phase's command", () => {
+  // What the secret reads as: a made-up value, which must reach stdin only.
+  const piped = "stdin-only-value";
   const secrets: Record<string, string> = {
-    "preview-email": "preview@banki.dkomeza.com",
-    "preview-password": "abcd-efgh",
+    BANKI_PREVIEW_EMAIL: "preview@banki.dkomeza.com",
+    BANKI_PREVIEW_PASSWORD: piped,
   };
   const read = (name: string) => {
     const value = secrets[name];
-    if (value === undefined) throw new Error(`no ${name}`);
-    return value;
+    if (value === undefined) return Promise.reject(new Error(`no ${name}`));
+    return Promise.resolve(value);
   };
 
-  test("runs in a one-off container of its service, a secret in stdin going nowhere else", () => {
+  test("runs in a one-off container of its service, a secret in stdin going nowhere else", async () => {
     const [setup] = APP.config.previews?.firstBoot ?? [];
-    const invocation = commandInvocation(setup!, read, "banki-pr-5-firstboot-1-0");
+    const invocation = await commandInvocation(setup!, read, "banki-pr-5-firstboot-1-0");
 
     expect(invocation).toEqual({
       container: "banki-pr-5-firstboot-1-0",
@@ -329,14 +331,14 @@ describe("a lifecycle phase's command", () => {
         "preview@banki.dkomeza.com",
         "--password-stdin",
       ],
-      stdin: "abcd-efgh\n",
+      stdin: `${piped}\n`,
     });
-    expect(invocation.args.join(" ")).not.toContain("abcd-efgh");
+    expect(invocation.args.join(" ")).not.toContain(piped);
   });
 
-  test("with no stdin, gets none", () => {
+  test("with no stdin, gets none", async () => {
     const seed = APP.config.previews?.firstBoot[1];
-    expect(commandInvocation(seed!, read, "banki-pr-5-firstboot-2-0")).toEqual({
+    expect(await commandInvocation(seed!, read, "banki-pr-5-firstboot-2-0")).toEqual({
       container: "banki-pr-5-firstboot-2-0",
       args: [
         "run",

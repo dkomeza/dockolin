@@ -1,27 +1,25 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AppEntry } from "./app-config";
+import { IDENTITY } from "./secrets-lock";
 
 // What the agent reads from the server: compose secrets under /run/secrets
-// (the GitHub App's private key and the Pangolin key), so neither is in its
-// environment in `docker inspect`, and the GitHub App's ID
-// and the Pangolin org, which aren't secret, from its environment. All of it
-// is written by `bootstrap`, outside the clone. Each app's own secrets (its
-// firstBoot's Email and Password, say) are files in its own directory,
-// `app-secrets/<name>`, and its Newts' settings are `newts/<name>-….env`,
-// which the agent writes itself (sites.ts, BAN-121) and no app's lifecycle
-// phase can read (BAN-113). Which apps there are is the GitHub App's
-// installation (installed.ts, BAN-119), and everything else about an app
-// comes from its deploy config, on its `main` (app-config.ts).
+// (the GitHub App's private key, the Pangolin key and the server's age
+// identity), so none is in its environment in `docker inspect`, and the
+// GitHub App's ID and the Pangolin org, which aren't secret, from its
+// environment. All of it is written by `bootstrap`, outside the clone. Each
+// app's Newts' settings are `newts/<name>-….env`, which the agent writes
+// itself (sites.ts, BAN-121). An app's own secrets aren't on the server: they
+// are its GitHub Actions secrets, which its secrets workflow encrypts to the
+// server's age key into the secrets lock on its `main` (secrets-lock.ts,
+// BAN-122). Which apps there are is the GitHub App's installation
+// (installed.ts, BAN-119), and everything else about an app comes from its
+// deploy config, on its `main` (app-config.ts).
 
 const SECRETS_DIR = (process.env.SECRETS_DIR ?? "/run/secrets").replace(/\/+$/, "");
 
-/** Each app's secrets directory is a directory of its own under this one. */
-export const APP_SECRETS_DIR = join(SECRETS_DIR, "app-secrets");
-
 /**
  * The env files of every app's Newts, which the agent writes: see sites.ts
- * and newts.ts. Never under an app's secrets directory.
+ * and newts.ts. No app's lifecycle phase can read them.
  */
 export const NEWTS_DIR = join(SECRETS_DIR, "newts");
 
@@ -49,37 +47,25 @@ function readFileIn(dir: string, name: string, what: string): string {
  */
 export const readSecret = (name: string): string => readFileIn(SECRETS_DIR, name, "the secret");
 
-/**
- * One of an app's secret files, from its secrets directory, read on every
- * use like {@link readSecret}. A name with a path in it is refused, so a
- * deploy config can only name its own app's files.
- */
-export function readAppSecret(app: Pick<AppEntry, "name" | "secretsDir">, name: string): string {
-  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
-    throw new ConfigError(`${app.name}: ${JSON.stringify(name)} isn't a secret's file name`);
-  }
-  // An app's directory is never the agent's own, nor above it: this is a second lock.
-  if (holdsAgentSecrets(app.secretsDir) || AGENT_SECRETS.has(name)) {
-    throw new ConfigError(`${app.name}: ${name} is one of the agent's own secrets, never an app's`);
-  }
-  return readFileIn(app.secretsDir, name, `${app.name}'s secret`);
-}
-
 export const SECRETS = {
   githubAppKey: "github-app-key",
   pangolinApiKey: "pangolin-api-key",
+  ageKey: "age-key",
 } as const;
 
-const AGENT_SECRETS: ReadonlySet<string> = new Set(Object.values(SECRETS));
-
-/** Whether `dir` is the agent's own secrets directory, or holds it. */
-const holdsAgentSecrets = (dir: string) => {
-  const own = SECRETS_DIR.replace(/\/+$/, "");
-  return own === dir || own.startsWith(`${dir}/`) || dir === "/";
-};
-
-/** An app's secrets directory: its own, under {@link APP_SECRETS_DIR}, which holds none of the agent's own secrets. */
-export const appSecretsDir = (name: string) => join(APP_SECRETS_DIR, name);
+/**
+ * The server's age identity, `AGE-SECRET-KEY-1…`, which decrypts each app's
+ * secrets lock. Read on every use, like the other secrets.
+ */
+export function ageIdentity(read: (name: string) => string = readSecret): string {
+  const identity = read(SECRETS.ageKey);
+  if (!IDENTITY.test(identity)) {
+    throw new ConfigError(
+      `${SECRETS.ageKey} isn't an age identity, AGE-SECRET-KEY-1…. Run bootstrap.`,
+    );
+  }
+  return identity;
+}
 
 function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();

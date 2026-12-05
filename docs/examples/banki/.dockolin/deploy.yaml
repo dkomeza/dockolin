@@ -37,12 +37,14 @@ previews:
       service: api
       command: [bun, run, banki, migrate]
   # On every fresh Preview: the Preview's User, then the sample data. The
-  # Password reaches `banki setup` on stdin only.
+  # Password reaches `banki setup` on stdin only. Both are GitHub Actions
+  # secrets of dkomeza/banki, which its secrets workflow encrypts into
+  # .dockolin/secrets.lock.yaml (docs/secrets-workflow.md).
   firstBoot:
     - name: setup
       service: api
-      command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
-      stdin: { secret: preview-password }
+      command: [bun, run, banki, setup, --email, { secret: BANKI_PREVIEW_EMAIL }, --password-stdin]
+      stdin: { secret: BANKI_PREVIEW_PASSWORD }
     - name: seed
       service: api
       command: [bun, run, banki, seed]
@@ -88,8 +90,8 @@ longLived:
       firstBoot:
         - name: setup
           service: api
-          command: [bun, run, banki, setup, --email, { secret: edge-email }, --password-stdin]
-          stdin: { secret: edge-password }
+          command: [bun, run, banki, setup, --email, { secret: BANKI_EDGE_EMAIL }, --password-stdin]
+          stdin: { secret: BANKI_EDGE_PASSWORD }
         - name: seed
           service: api
           command: [bun, run, banki, seed]

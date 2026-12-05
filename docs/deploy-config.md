@@ -22,9 +22,10 @@ On every loop (every 30 s):
    itself, isn't, and the agent says so once.
 2. For each app, it asks GitHub where the app's `main` is, using the GitHub
    App's installation token for that repo.
-3. It reads `.dockolin/deploy.yaml` and the templates it names through the
-   Contents API, at that one commit, so a loop never mixes two versions. It
-   reads them again only when `main` moves.
+3. It reads `.dockolin/deploy.yaml`, the templates it names and, when the
+   config names a secret, the secrets lock `.dockolin/secrets.lock.yaml`,
+   through the Contents API, at that one commit, so a loop never mixes two
+   versions. It reads them again only when `main` moves.
 4. It checks the config and renders each template once with sample values (see
    [Templates](#templates)).
 
@@ -56,13 +57,15 @@ The app's name is its config's `name`, or else its repo's name, lowercased:
 `dkomeza/banki` is `banki`, with no `name` needed. A name is 1 to 30
 lowercase letters and digits, starting with a letter, with no hyphen. A repo
 whose name isn't one, such as `dkomeza/my-app`, needs `name` in its config,
-or its config is refused.
+or its config is refused. No app may be named `dockolin`, from its config or
+its repo: that is the agent's own name, which its Compose project and its
+volume `dockolin-src` start with.
 
 Every name of the app's objects starts with it: `banki-pr-5`,
 `banki-edge-data`, `banki-previews`, `banki.preview.sha`, its two Pangolin
-sites, `banki-previews` and `banki-long-lived`, and its secrets directory,
-`app-secrets/banki`. It has no hyphen, so one app's `<name>-` prefix is never
-the start of another's.
+sites, `banki-previews` and `banki-long-lived`, and its Newts' settings,
+`newts/banki-previews.env`. It has no hyphen, so one app's `<name>-` prefix is
+never the start of another's.
 
 So one repo can't take over another app's containers by naming itself after
 it:
@@ -105,9 +108,9 @@ its own of everything (BAN-113):
 | Its Previews network   | `<app>-previews`                                         | Internal, on a `/26` of its own. Each Preview's routed container joins it, and the app's Previews Newt is on it at `.2`.          |
 | Its long-lived network | `<app>-long-lived`                                       | Internal, on a `/28` of its own. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`.   |
 | Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin. |
-| Its secrets directory  | `app-secrets/<app>`                                      | The files its lifecycle phases' commands read: see [Lifecycle phases](#lifecycle-phases).                                         |
+| Its secrets            | `.dockolin/secrets.lock.yaml`, on its `main`             | Its GitHub Actions secrets, encrypted to the server's key, bound to its repo: see [Secrets](#secrets).                            |
 | Its Pangolin sites     | `<app>-previews`, `<app>-long-lived`                     | Newt sites, by niceId and name. The agent makes them: see [Each app's Pangolin sites](#each-apps-pangolin-sites).                 |
-| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by the agent. Never in the app's secrets directory.         |
+| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by the agent. No lifecycle phase can read them.             |
 
 The agent keeps each app's `<app>-newts` project up itself, on every loop,
 before it looks at the app, once it has found or made the app's sites: it is
@@ -251,8 +254,8 @@ What keeps the apps apart:
   on its long-lived network. Of the org's sites it touches only its apps'
   own, by their niceIds.
 - The agent joins none of them: it runs `docker compose exec` instead.
-- An app's lifecycle phases read only its own directory, `app-secrets/<app>`,
-  which holds none of the agent's secrets and no Newt's.
+- An app's lifecycle phases get only the secrets of its own secrets lock,
+  each bound to its repo's ID, never the agent's own secrets nor a Newt's.
 
 `agent/isolation.test.ts` starts two apps' networks, Newts, Previews and
 installations, the way the agent does, and checks that a Preview of either
@@ -429,8 +432,8 @@ previews:
   firstBoot:
     - name: setup
       service: api
-      command: [bun, run, banki, setup, --email, { secret: preview-email }, --password-stdin]
-      stdin: { secret: preview-password }
+      command: [bun, run, banki, setup, --email, { secret: BANKI_PREVIEW_EMAIL }, --password-stdin]
+      stdin: { secret: BANKI_PREVIEW_PASSWORD }
 longLived:
   environments:
     - name: edge
@@ -470,18 +473,39 @@ The Snapshot is never a phase: it stays the agent's own. A restore must work
 even when the app's new image is the one that failed, so it never runs in an
 app's container.
 
-`{ secret: <file> }` is replaced by that file of the app's secrets directory,
-`app-secrets/<app>` in the agent's, when the command runs. It can name only a
-file of the app's own directory: never another app's, the agent's own secrets,
-or a Newt's settings. A secret in `stdin` goes nowhere else. Put real secrets
-there, never in `command`, which shows in `docker inspect` and `ps`. Without a
-name, a command is named by its phase and place: `firstBoot 1`,
-`beforeStart 2`, `afterHealthy 1` and so on.
+`{ secret: NAME }` is replaced by the app's GitHub Actions secret `NAME`
+when the command runs: see [Secrets](#secrets). A secret in `stdin` goes
+nowhere else. Put real secrets there, never in `command`, which shows in
+`docker inspect` and `ps`. Without a name, a command is named by its phase
+and place: `firstBoot 1`, `beforeStart 2`, `afterHealthy 1` and so on.
 
 `seed` is what `firstBoot` was called before. A config that still has it is
 refused, with `previews.seed: seed is now firstBoot` or
 `longLived.environments[0].seed: seed is now firstBoot`, and the app is
 skipped until `main` fixes it.
+
+### Secrets
+
+A secret is a GitHub Actions secret of the app's repo, by its name:
+`{ secret: BANKI_PREVIEW_PASSWORD }`. The name is GitHub's: uppercase
+letters, digits and `_`, not from a digit, and never starting with
+`GITHUB_`. A file name from before secrets came from GitHub, such as
+`preview-password`, is refused, saying to use the GitHub secret's name:
+
+```text
+previews.firstBoot[0].stdin.secret: "preview-password" isn't a GitHub Actions secret's name: use the name of the app repo's secret, uppercase letters, digits and _, not from a digit
+```
+
+The agent's GitHub App can't read a secret's value, so the app's secrets
+workflow relays it: it encrypts each secret the config names to the
+server's age key into `.dockolin/secrets.lock.yaml`, in a pull request you
+merge. The agent reads the lock from `main`, at the commit it read the
+config at, and decrypts a value in memory only when a command that names it
+runs. A command whose secret isn't in the lock fails its deploy with
+`<NAME> isn't in .dockolin/secrets.lock.yaml: run the secrets workflow`. No
+app's secret is ever on the server's disk. See
+[secrets-workflow.md](secrets-workflow.md): calling the workflow, the lock,
+and rotating a secret or the server's key.
 
 ## The health check
 

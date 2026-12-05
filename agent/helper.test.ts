@@ -6,7 +6,7 @@ import { helperInvocation } from "./helper";
 // which commit it is.
 
 const MAIN = "b".repeat(40);
-const SECRETS = "/home/dawid/.config/banki-preview";
+const SECRETS = "/home/dawid/.config/dockolin";
 
 const valuesOf = (argv: string[], flag: string) =>
   argv.flatMap((value, index) => (argv[index - 1] === flag ? [value] : []));
@@ -15,12 +15,12 @@ describe("the helper's invocation", () => {
   const argv = helperInvocation(MAIN, SECRETS);
 
   test("runs Compose on the clone's agent.compose.yaml from the agent's own image", () => {
-    const image = argv.indexOf("banki-preview-agent");
+    const image = argv.indexOf("dockolin-agent");
 
     expect(argv.slice(0, 3)).toEqual(["docker", "run", "--detach"]);
-    expect(valuesOf(argv, "--name")).toEqual(["banki-preview-updater"]);
+    expect(valuesOf(argv, "--name")).toEqual(["dockolin-updater"]);
     expect(argv.slice(image)).toEqual([
-      "banki-preview-agent",
+      "dockolin-agent",
       "docker",
       "compose",
       "--file",
@@ -44,7 +44,7 @@ describe("the helper's invocation", () => {
   test("mounts the socket, the clone read-only, and the secrets read-only at their host path", () => {
     expect(valuesOf(argv, "--mount")).toEqual([
       "type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock",
-      "type=volume,source=banki-preview-src,target=/src,readonly",
+      "type=volume,source=dockolin-src,target=/src,readonly",
       `type=bind,source=${SECRETS},target=${SECRETS},readonly`,
     ]);
   });

@@ -148,7 +148,6 @@ describe("the installed apps", () => {
           name: "banki",
           repo: "dkomeza/banki",
           repoId: 101,
-          secretsDir: "/run/secrets/app-secrets/banki",
         },
         commit: COMMIT_A,
       },
@@ -189,6 +188,15 @@ describe("the installed apps", () => {
     expect(agent.reads).toEqual([`${DEPLOY_CONFIG_PATH}@a`, `${DEPLOY_CONFIG_PATH}@b`]);
     expect(logged(logs)).toEqual([
       `dkomeza/dockolin: no ${DEPLOY_CONFIG_PATH} on main, so it isn't an app`,
+    ]);
+  });
+
+  test("refuse a repo named dockolin with a config, since the agent's own project has that name", async () => {
+    const fake = world({ "someone/dockolin": withConfig(3, { domain: "x.example.com" }) });
+
+    expect(await fake.loop()).toEqual([]);
+    expect(logged(errors)).toEqual([
+      `someone/dockolin: the deploy config at main aaaaaaa is refused, so nothing of it is deployed until main fixes it: the repo's name "dockolin" is the agent's own name, which its Compose project and its volume dockolin-src start with: set another name in ${DEPLOY_CONFIG_PATH}`,
     ]);
   });
 

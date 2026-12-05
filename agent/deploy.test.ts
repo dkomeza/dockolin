@@ -14,6 +14,7 @@ import type { Action, DeploymentStatus, DockerProject } from "./planner";
 import type { App } from "./app";
 import type { Phases } from "./app-config";
 import type { RunResult } from "./run";
+import { SecretsLockError } from "./secrets-lock";
 import type { SlugProject } from "./slug-planner";
 import { exampleApp } from "./test-app";
 
@@ -141,7 +142,8 @@ function fakes(results: Partial<Record<Step, RunResult | RunResult[]>> = {}) {
         return Promise.resolve();
       },
     },
-    readSecret: (name: string) => (name === "preview-password" ? PASSWORD : EMAIL),
+    readSecret: (name: string) =>
+      Promise.resolve(name === "BANKI_PREVIEW_PASSWORD" ? PASSWORD : EMAIL),
     sleep: () => {
       sleeps++;
       return Promise.resolve();
@@ -492,14 +494,25 @@ describe("deploy", () => {
 
   test("a missing secret fails the command that needs it, its path only in the agent's log", async () => {
     const fake = fakes();
-    fake.services.readSecret = () => {
-      throw new ConfigError("Can't read banki's secret preview-password in /run/secrets");
-    };
+    fake.services.readSecret = () =>
+      Promise.reject(new ConfigError("Can't read the secret age-key in /run/secrets"));
 
     await deploy(deployAction(), fake.services);
 
     expect(fake.log).toContain("status 7 failure setup: a secret is missing, see the agent's log");
     expect(fake.log.join("\n")).not.toContain("/run/secrets");
+    expect(fake.log).not.toContain("docker up aaaaaaa");
+  });
+
+  test("a secret its lock can't give fails the command that needs it, saying why in its status", async () => {
+    const fake = fakes();
+    const why =
+      "BANKI_PREVIEW_PASSWORD isn't in .dockolin/secrets.lock.yaml: run the secrets workflow";
+    fake.services.readSecret = () => Promise.reject(new SecretsLockError(why));
+
+    await deploy(deployAction(), fake.services);
+
+    expect(fake.log).toContain(`status 7 failure setup: ${why}`);
     expect(fake.log).not.toContain("docker up aaaaaaa");
   });
 
@@ -515,9 +528,8 @@ describe("deploy", () => {
 
   test("an unexpected error gives a fixed reason, and its text stays in the agent's log", async () => {
     const fake = fakes();
-    fake.services.readSecret = () => {
-      throw new Error("Can't read the secret preview-password in /run/secrets");
-    };
+    fake.services.readSecret = () =>
+      Promise.reject(new Error("Can't read the secret age-key in /run/secrets"));
 
     await deploy(deployAction(), fake.services);
 

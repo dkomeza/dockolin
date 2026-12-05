@@ -1,28 +1,37 @@
 #!/usr/bin/env bash
-# Writes the pull agent's settings and secrets (ADR-0008), asking for each
-# one. Re-runnable: every value it already has is the default, so Enter
+# Writes the pull agent's own settings and secrets (ADR-0008), asking for
+# each one. Re-runnable: every value it already has is the default, so Enter
 # keeps it. The GitHub App's private key is copied in from the .pem file
-# GitHub downloads (docs/github-app.md). banki's Preview Password is
-# generated, and replaced only when you answer yes to rotating it.
+# GitHub downloads (docs/github-app.md).
 #
-# There is no list of apps to write: the apps are the repos the GitHub App is
-# installed on (BAN-119). It makes app-secrets/, with banki's own secrets
-# directory, app-secrets/banki; another app's is made by hand
-# (docs/adding-an-app.md). It makes newts/ too, but writes nothing in it: the
-# agent makes each app's Pangolin sites and writes their Newts' settings
-# there itself (BAN-121), with the NEWT_ENDPOINT asked for here.
+# It sets up the agent alone, and nothing of any app's: the apps are the
+# repos the GitHub App is installed on (BAN-119), the agent makes each one's
+# Pangolin sites and writes their Newts' settings in newts/ itself (BAN-121),
+# and an app's secrets are its own GitHub Actions secrets, which its secrets
+# workflow encrypts to this server's age key (BAN-122). So it asks only for
+# the App, Pangolin and the Newts' endpoint. It makes newts/ if it's missing,
+# and writes nothing in it: the agent fills it.
 #
-# Everything goes to $DOCKOLIN_SECRETS (default ~/.config/banki-preview),
-# outside the clone: every directory is 0700 and every file 0600. GitHub
-# never holds any of it. agent.compose.yaml hands the agent's files to it as
-# compose secrets, agent.env as its environment, app-secrets/ read-only and
-# newts/ read-write; the agent hands each app's Newts their env files.
+# It makes the server's age key pair once, keeps the private key as the
+# compose secret age-key, and prints the public key, the recipient that each
+# app's secrets workflow takes. A re-run keeps the key, and prints its
+# recipient again. To rotate it, see docs/secrets-workflow.md. The key is
+# made by age-keygen.ts, beside this script, in a digest-pinned Bun image
+# with no network, so the host needs nothing but bash, coreutils and Docker.
+#
+# Everything goes to $DOCKOLIN_SECRETS (default ~/.config/dockolin), outside
+# the clone: every directory is 0700 and every file 0600. GitHub never holds
+# any of it. agent.compose.yaml hands the agent's files to it as compose
+# secrets, agent.env as its environment and newts/ read-write; the agent
+# hands each app's Newts their env files.
 #
 # Usage: ./bootstrap
 set -euo pipefail
 
-dir="${DOCKOLIN_SECRETS:-$HOME/.config/banki-preview}"
-default_email="preview@banki.dkomeza.com"
+dir="${DOCKOLIN_SECRETS:-$HOME/.config/dockolin}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The Bun image agent/Dockerfile builds the agent on, by the same digest.
+bun_image="oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288"
 
 die() {
   printf 'bootstrap: %s\n' "$1" >&2
@@ -35,6 +44,7 @@ while [ ! -d "$probe" ]; do probe="$(dirname "$probe")"; done
 if command -v git >/dev/null 2>&1 && git -C "$probe" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   die "$dir is inside a git work tree. Keep the secrets outside the clone (set DOCKOLIN_SECRETS)."
 fi
+command -v docker >/dev/null 2>&1 || die "it needs Docker, to make the age key"
 
 umask 077
 mkdir -p "$dir"
@@ -47,8 +57,7 @@ current_file() {
   fi
 }
 
-# KEY's value in an env file, or nothing. A Newt's env file the agent wrote
-# is root's, which this user may not read.
+# KEY's value in an env file, or nothing.
 current_env() {
   local file="$dir/$1" key="$2" line
   [ -f "$file" ] && [ -r "$file" ] || return 0
@@ -129,15 +138,19 @@ write() {
   chmod 600 "$dir/$1"
 }
 
-# 20 lowercase letters and digits in groups of 4 (abcd-efgh-…): about 103
-# bits, and easy to type on a phone. tr drops every other byte, so each
-# character is uniform.
-generate_password() {
-  local raw
-  raw="$(LC_ALL=C tr -dc 'a-z0-9' < <(head -c 4096 /dev/urandom))"
-  [ "${#raw}" -ge 20 ] || die "couldn't read enough randomness from /dev/urandom"
-  printf '%s-%s-%s-%s-%s' "${raw:0:4}" "${raw:4:4}" "${raw:8:4}" "${raw:12:4}" "${raw:16:4}"
+# Runs age-keygen.ts MODE in the pinned Bun image, as this user, with no
+# network and nothing of the host but the script, read-only. Its stdin is
+# this function's.
+age_keygen() {
+  docker run --rm --interactive --network none --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --user "$(id -u):$(id -g)" --env HOME=/tmp \
+    --mount "type=bind,source=$here/age-keygen.ts,target=/age-keygen.ts,readonly" \
+    "$bun_image" bun /age-keygen.ts "$1"
 }
+
+identity_shape='^AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}$'
+recipient_shape='^age1[02-9ac-hj-np-z]{58}$'
 
 printf 'Writing the agent settings to %s\n\n' "$dir" >&2
 
@@ -146,90 +159,42 @@ github_app_key_path="$(ask_key_path)"
 pangolin_api_url="$(ask "Pangolin Integration API URL (e.g. https://api.pangolin.example.com/v1)" "$(current_env agent.env PANGOLIN_API_URL)" env)"
 pangolin_api_key="$(ask "Pangolin org API key" "$(current_file pangolin-api-key)" secret)"
 pangolin_org_id="$(ask "Pangolin org ID" "$(current_env agent.env PANGOLIN_ORG_ID)" env)"
-# Every app's Newts reach the same Pangolin. Before BAN-121 each Newt's env
-# file held it, so it defaults to the first one this user can still read.
-endpoint_default="$(current_env agent.env NEWT_ENDPOINT)"
-for path in "$dir"/newts/*.env "$dir/newt.env"; do
-  if [ -z "$endpoint_default" ]; then
-    endpoint_default="$(current_env "${path#"$dir"/}" PANGOLIN_ENDPOINT)"
-  fi
-done
-newt_endpoint="$(ask "Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pangolin.example.com)" "$endpoint_default" env)"
-# The Preview limits that used to be set by hand in agent.env: each app's
-# deploy config holds its own now, so they are dropped, and named below.
-dropped=""
-for key in PREVIEW_CAP PREVIEW_IDLE_DAYS SLUG_PREVIEW_CAP SLUG_PREVIEW_API_MEMORY \
-  SLUG_PREVIEW_API_CPUS SLUG_PREVIEW_WEB_MEMORY SLUG_PREVIEW_WEB_CPUS; do
-  if [ -n "$(current_env agent.env "$key")" ]; then dropped+=" $key"; fi
-done
-# The one Previews site every app once shared, made by hand: the agent
-# makes each app's own now, so it is dropped.
-old_site="$(current_env agent.env PANGOLIN_SITE)"
+newt_endpoint="$(ask "Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pangolin.example.com)" "$(current_env agent.env NEWT_ENDPOINT)" env)"
 
-# banki's own secrets: its Previews' User. Before BAN-113 they sat beside the
-# agent's; they live in banki's own directory now, and are copied in from
-# there on the first run that has it. banki is always here, until its
-# secrets move out of bootstrap (BAN-122).
-banki_dir="app-secrets/banki"
-new_password=""
-current_email="$(current_file "$banki_dir/preview-email")"
-current_email="${current_email:-$(current_file preview-email)}"
-preview_email="$(ask "banki's Preview Email" "${current_email:-$default_email}")"
-password="$(current_file "$banki_dir/preview-password")"
-password="${password:-$(current_file preview-password)}"
-if [ -z "$password" ]; then
-  new_password="$(generate_password)"
+# The age key: kept when there is one, made when there isn't, before anything
+# is written, so a failure leaves nothing half done.
+identity="$(current_file age-key)"
+made_key=""
+if [ -n "$identity" ]; then
+  [[ "$identity" =~ $identity_shape ]] ||
+    die "$dir/age-key isn't an age identity, AGE-SECRET-KEY-1…. Move it aside, and run bootstrap again to make a new one."
+  recipient="$(printf '%s\n' "$identity" | age_keygen recipient)" ||
+    die "couldn't read the age key's recipient"
 else
-  read -r -p "Rotate banki's Preview Password? Each Preview takes the new one from its next deploy. [y/N]: " rotate || rotate=""
-  case "$rotate" in
-    y | Y | yes | YES | Yes) new_password="$(generate_password)" ;;
-  esac
+  pair="$(age_keygen generate </dev/null)" || die "couldn't make the age key"
+  identity="${pair%%$'\n'*}"
+  recipient="${pair#*$'\n'}"
+  [[ "$identity" =~ $identity_shape ]] || die "the age key it made isn't an age identity"
+  made_key=1
 fi
+[[ "$recipient" =~ $recipient_shape ]] || die "the age key's recipient isn't an age recipient"
 
 # Asked for everything: now it writes.
-for sub in app-secrets newts; do
-  mkdir -p "$dir/$sub"
-  chmod 700 "$dir/$sub"
-done
-mkdir -p "$dir/$banki_dir"
-chmod 700 "$dir/$banki_dir"
+mkdir -p "$dir/newts"
+chmod 700 "$dir/newts"
 if [ -n "$github_app_key_path" ]; then write github-app-key "$(<"$github_app_key_path")"; fi
 write pangolin-api-key "$pangolin_api_key"
+if [ -n "$made_key" ]; then write age-key "$identity"; fi
 write agent.env "GITHUB_APP_ID=$github_app_id
 PANGOLIN_API_URL=$pangolin_api_url
 PANGOLIN_ORG_ID=$pangolin_org_id
 NEWT_ENDPOINT=$newt_endpoint"
-copied=""
-# Copied, not moved: whatever still reads them where they were keeps working.
-for file in preview-password edge-email edge-password; do
-  if [ -s "$dir/$file" ] && [ ! -e "$dir/$banki_dir/$file" ]; then
-    write "$banki_dir/$file" "$(<"$dir/$file")"
-    copied+=" $file"
-  fi
-done
-write "$banki_dir/preview-email" "$preview_email"
-if [ -n "$new_password" ]; then write "$banki_dir/preview-password" "$new_password"; fi
 
 printf '\nSaved to %s.\n' "$dir" >&2
-if [ -n "$dropped" ]; then
-  printf '\nDropped from agent.env:%s. Each app sets its own limits in its .dockolin/deploy.yaml now.\n' "$dropped" >&2
+if [ -n "$made_key" ]; then
+  printf '\nMade the age key, %s.' "$dir/age-key" >&2
+else
+  printf '\nKept the age key, %s.' "$dir/age-key" >&2
 fi
-if [ -n "$old_site" ]; then
-  printf "\nDropped PANGOLIN_SITE from agent.env: the agent makes each app's Pangolin sites now.\n" >&2
-fi
-if [ -n "$copied" ]; then
-  printf "\nCopied into banki's own secrets directory, %s:%s.\n" "$dir/$banki_dir" "$copied" >&2
-fi
-if [ -n "$new_password" ]; then
-  printf "\nbanki's Previews sign in with:\n  Email:    %s\n  Password: %s\n\nIt is shown only now.\n" "$preview_email" "$new_password" >&2
-fi
-if [ -e "$dir/github-token" ]; then
-  printf '\nThe agent no longer reads %s: delete it, and revoke that token on GitHub.\n' "$dir/github-token" >&2
-fi
-if [ -e "$dir/apps" ]; then
-  printf "\nThe agent no longer reads %s: the apps are the repos the GitHub App is installed on. Delete it.\n" "$dir/apps" >&2
-fi
-if [ -e "$dir/newt.env" ]; then
-  printf "\nThe agent no longer reads %s: it writes each app's Newts' settings in %s itself. Delete it once nothing else does.\n" "$dir/newt.env" "$dir/newts" >&2
-fi
+printf " Each app's secrets workflow encrypts to its recipient:\n  %s\n" "$recipient" >&2
 printf '\nStart or update the agent with:\n  docker compose -f agent.compose.yaml up -d --build\n' >&2

@@ -59,7 +59,7 @@ describe("release-please's config", () => {
 
   test("leaves bun.lock alone, since it records no version for the root package", () => {
     const lock = readFileSync(join(import.meta.dir, "bun.lock"), "utf8");
-    const root = /"": \{[^}]*?"devDependencies"/s.exec(lock)?.[0] ?? "";
+    const root = /"": \{.*?"devDependencies"/s.exec(lock)?.[0] ?? "";
     expect(root).toContain('"name": "dockolin"');
     expect(root).not.toContain('"version"');
   });

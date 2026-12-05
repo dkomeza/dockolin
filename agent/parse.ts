@@ -1,7 +1,8 @@
 // Small hand-written readers for the JSON the agent gets back from GitHub,
-// GHCR, Pangolin and the Preview's /api/health. The agent has no npm
-// dependencies, so these stand in for a schema library: each one checks only
-// the fields the agent reads, and names where a wrong one was found.
+// GHCR, Pangolin and the Preview's /api/health. The agent's only npm
+// dependency is age-encryption (secrets-lock.ts), so these stand in for a
+// schema library: each one checks only the fields the agent reads, and names
+// where a wrong one was found.
 
 export class ParseError extends Error {
   override name = "ParseError";

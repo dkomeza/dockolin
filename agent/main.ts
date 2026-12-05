@@ -1,3 +1,4 @@
+import { identityToRecipient } from "age-encryption";
 import {
   type AnyAction,
   type AppAction,
@@ -12,12 +13,12 @@ import {
 import { type App, builtServices, imagesOf } from "./app";
 import * as clone from "./clone";
 import {
+  ageIdentity,
   ConfigError,
   gitHubAppId,
   NEWTS_DIR,
   newtEndpoint,
   pangolinSettings,
-  readAppSecret,
   readSecret,
   SECRETS,
 } from "./config";
@@ -46,6 +47,7 @@ import {
   type PlanParts,
   planParts,
 } from "./planner";
+import { lockSecrets } from "./secrets-lock";
 import { updateDecision } from "./self-update";
 import { ensureSites, type EnsuredSites } from "./sites";
 import {
@@ -101,6 +103,11 @@ async function start(): Promise<Settings> {
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
     const endpoint = newtEndpoint();
+    // Read on every use, like the App's key: an identity that can't be read stops the start.
+    const recipient = await identityToRecipient(ageIdentity());
+    console.log(
+      `This server's age recipient, which each app's secrets workflow encrypts to: ${recipient}`,
+    );
     // The helper whose `up` started this agent may still be finishing it.
     const leftover = await removeFinishedHelper(START_WAIT_MS).catch((error: unknown) => {
       console.error(`Couldn't remove the old ${HELPER}: ${errorText(error)}`);
@@ -547,7 +554,7 @@ async function executeLongLived(action: LongLivedAction, { app, github }: Contex
         app,
         github,
         docker: longLivedDocker,
-        readSecret: (name) => readAppSecret(app, name),
+        readSecret: appSecrets(app),
         sleep: (ms) => Bun.sleep(ms),
       });
     case "mark-inactive":
@@ -563,12 +570,16 @@ async function teardown(project: DockerProject | SlugProject, context: Context):
   if (result.exitCode !== 0) throw new Error(`down ${docker.failure(result)}`);
 }
 
+/** The app's secrets, from its secrets lock at the commit its config was read at. */
+const appSecrets = (app: App) =>
+  lockSecrets({ repoId: app.repoId, lock: app.secretsLock, identity: () => ageIdentity() });
+
 const services = (context: Context): Services => ({
   app: context.app,
   github: context.github,
   pangolin: { createOrKeep: (key) => context.pangolin.createOrKeep(routedOf(context), key) },
   docker,
-  readSecret: (name) => readAppSecret(context.app, name),
+  readSecret: appSecrets(context.app),
   sleep: (ms) => Bun.sleep(ms),
 });
 

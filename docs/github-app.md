@@ -73,10 +73,6 @@ key into the secrets directory as `github-app-key`, and writes the App ID to
 `agent.env` as `GITHUB_APP_ID`. Delete the `.pem` file afterwards: the
 secrets directory holds the only copy you need.
 
-If the secrets directory still has `github-token` from before the App, the
-bootstrap tells you. The agent no longer reads it, so delete the file and
-revoke that PAT on GitHub.
-
 Then start or update the agent:
 
 ```sh
