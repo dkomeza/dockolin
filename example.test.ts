@@ -144,7 +144,7 @@ describe.skipIf(!hasDocker)("banki's Preview template, for a PR Preview", () => 
     expect(services.api?.environment).toEqual({ ORIGIN: "https://pr-5.banki.dkomeza.com" });
     expect(services.web?.environment).toEqual({
       BANKI_ORIGIN: "https://pr-5.banki.dkomeza.com",
-      BANKI_TRUSTED_PROXIES: "172.31.255.2",
+      BANKI_TRUSTED_PROXIES: "172.31.255.194",
     });
   });
 
@@ -224,7 +224,7 @@ describe.skipIf(!hasDocker)("banki's Preview template, for a Slug Preview", () =
     expect(services.api?.environment).toEqual({ ORIGIN: "https://blue.banki.dkomeza.com" });
     expect(services.web?.environment).toEqual({
       BANKI_ORIGIN: "https://blue.banki.dkomeza.com",
-      BANKI_TRUSTED_PROXIES: "172.31.255.2",
+      BANKI_TRUSTED_PROXIES: "172.31.255.194",
     });
   });
 
@@ -292,7 +292,7 @@ describe.skipIf(!hasDocker)("banki's long-lived template", () => {
     });
     expect(edge.services.web?.environment).toEqual({
       BANKI_ORIGIN: "https://edge.banki.dkomeza.com",
-      BANKI_TRUSTED_PROXIES: "172.31.254.2",
+      BANKI_TRUSTED_PROXIES: "172.31.255.178",
     });
     expect(production.services.api?.environment).toEqual({
       ORIGIN: "https://banki.dkomeza.com",

@@ -65,9 +65,7 @@ describe("an app's secrets", () => {
 describe("the list of apps", () => {
   // SECRETS_DIR is read on import, so the agent's own directory is /run/secrets here.
   test("gives each app its own secrets directory under app-secrets, which holds none of the agent's", () => {
-    const apps = readAppsFrom(
-      "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24\npop dkomeza/pop pop-previews 10.0.1.0/24 10.0.2.0/24",
-    );
+    const apps = readAppsFrom("banki dkomeza/banki banki-previews\npop dkomeza/pop pop-previews");
     expect(apps.map((app) => app.secretsDir)).toEqual([
       "/run/secrets/app-secrets/banki",
       "/run/secrets/app-secrets/pop",

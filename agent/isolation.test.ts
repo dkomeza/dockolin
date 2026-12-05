@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newtsNames } from "./naming";
-import { NEWTS, newtsCompose } from "./newts";
+import { NEWTS, newtsCompose, networksOnServer } from "./newts";
 import { run } from "./run";
+import { newtAddress, subnetsFor } from "./subnets";
 import { checkTemplateSource, render, type TemplateKind, writeRendered } from "./template";
 
 // Two apps on one Docker daemon, as the agent runs them (BAN-113): each
@@ -36,11 +37,12 @@ const HARDENED = {
 };
 
 const id = `${process.pid}${Date.now().toString(36)}`;
-// Subnets no other network on the daemon is likely to hold.
+// Subnets no other network on the daemon is likely to hold, of the sizes the
+// agent picks: a /26 and a /28 (subnets.ts).
 const octet = 200 + (Number.parseInt(id.slice(-4), 36) % 50);
 const appOf = (letter: string, first: number) => ({
   name: `t${id}${letter}`,
-  subnets: { previews: `10.${octet}.${first}.0/24`, longLived: `10.${octet}.${first + 1}.0/24` },
+  subnets: { previews: `10.${octet}.${first}.192/26`, longLived: `10.${octet}.${first}.176/28` },
 });
 const A = appOf("a", 11);
 const B = appOf("b", 21);
@@ -239,11 +241,18 @@ describe.skipIf(!hasDocker)("two apps on one daemon", () => {
     }
   });
 
+  test("each keep their subnets: the agent reads them back from their networks", async () => {
+    const networks = await networksOnServer();
+    for (const app of [A, B]) {
+      expect(subnetsFor(app.name, networks, [])).toEqual({ subnets: app.subnets, picked: [] });
+    }
+  });
+
   test("each reach their own Previews and installations through their own Newts, at .2", async () => {
     for (const app of [A, B]) {
       const { newtsProject } = newtsNames(app.name);
       expect(await addresses(container(newtsProject, "previews"))).toContain(
-        app.subnets.previews.replace(/0\/24$/, "2"),
+        newtAddress(app.subnets.previews),
       );
       expect(await reaches(container(newtsProject, "previews"), container(preview(app)), 20)).toBe(
         true,

@@ -226,6 +226,20 @@ export function checkHardening(rendered: Rendered, path: string, networks: strin
         refuse(`it sets ${key}`);
       }
     }
+    // The agent routes to, snapshots and runs commands in `<service>-1` only,
+    // and a network's room counts one container per service.
+    const deploy = isRecord(service.deploy) ? service.deploy : {};
+    for (const [key, value] of [
+      ["deploy.replicas", deploy.replicas],
+      ["scale", service.scale],
+    ] as const) {
+      const containers = typeof value === "number" || typeof value === "string" ? Number(value) : 1;
+      if (containers > 1) {
+        refuse(
+          `it runs ${containers} containers (${key}): a service runs one, the only one the agent routes to and runs commands in`,
+        );
+      }
+    }
     for (const mount of listOf(service.volumes)) {
       const type = isRecord(mount) ? mount.type : undefined;
       if (type !== "volume" && type !== "tmpfs") {
@@ -317,6 +331,27 @@ export function postgresServiceMount(
     );
   }
   return target.replace(/\/+$/, "");
+}
+
+/**
+ * How many of a rendered template's services join the network named
+ * `network`: each one is a container on it, per project. A service names the
+ * network by its key in the template's `networks`, whose `name` is the
+ * network's, or by the name itself when it has no entry there. Nothing that
+ * isn't a rendered template has any.
+ */
+export function servicesJoining(rendered: unknown, network: string): number {
+  if (!isRecord(rendered) || !isRecord(rendered.services)) return 0;
+  const declared = isRecord(rendered.networks) ? rendered.networks : {};
+  const nameOf = (key: string) => {
+    const found = declared[key];
+    return isRecord(found) && typeof found.name === "string" ? found.name : key;
+  };
+  return Object.values(rendered.services).filter((service) => {
+    const joined = isRecord(service) ? service.networks : undefined;
+    const keys = isRecord(joined) ? Object.keys(joined) : listOf(joined).map(String);
+    return keys.some((key) => nameOf(key) === network);
+  }).length;
 }
 
 /** Every service has a memory and a CPU limit, from its template or the deploy config. */

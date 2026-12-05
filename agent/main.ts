@@ -33,7 +33,7 @@ import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts } from "./long-lived-planner";
 import { keyOf, shortSha } from "./naming";
-import { ensureNewts } from "./newts";
+import { ensureNewts, loopNetworks, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
@@ -185,20 +185,24 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   const loaded: Context[] = [];
   const refused = new Set<string>();
   const now = new Date();
+  // Every app's subnets come from the networks on the server (BAN-120): its
+  // own, read back, or a new block clear of all of them and of the blocks
+  // picked for the apps before it this loop.
+  const networksOf = await loopNetworks({
+    listNetworks: networksOnServer,
+    ensureNewts: (entry) => ensureNewts(entry, NEWTS_DIR),
+    log: (line) => console.log(line),
+  });
   for (const { entry, github, siteId } of settings.apps) {
     // The app's networks and Newts first: its Previews and installations
     // join those networks, and Pangolin routes to them through those Newts.
-    const newts = await ensureNewts(entry, NEWTS_DIR).then(
-      () => undefined,
-      (error: unknown) => errorText(error),
-    );
-    if (newts !== undefined) {
-      const message = `${entry.name}: couldn't bring up its networks and Newts, so its deploys wait: ${newts}`;
-      refused.add(message);
-      if (!refusedBefore.has(message)) console.error(message);
+    const networks = await networksOf(entry.name);
+    if ("waits" in networks) {
+      refused.add(networks.waits);
+      if (!refusedBefore.has(networks.waits)) console.error(networks.waits);
       continue;
     }
-    const app = await loader.load(entry, github);
+    const app = await loader.load({ ...entry, subnets: networks.subnets }, github);
     if (app === undefined) continue;
     // Two apps whose domains overlap would each own the other's Pangolin
     // resources: the one later in the list waits until one of them moves.

@@ -1,11 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   AppConfigError,
-  assignableRange,
   checkDeployConfig,
   DEFAULT_TEMPLATES,
   domainsOverlap,
-  newtAddress,
   parseAppList,
   parseDeployConfig,
 } from "./app-config";
@@ -62,32 +60,30 @@ const refusal = (value: unknown) => {
 };
 
 /** A line of the server's list of apps. */
-const appLine = (...fields: [string, string, string, string, string]) => fields.join(" ");
+const appLine = (...fields: [string, string, string]) => fields.join(" ");
 
 describe("the server's list of apps", () => {
-  const BANKI = "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24";
-  const POP = "pop dkomeza/Pop pop-previews 10.20.1.0/24 10.20.2.0/24";
+  const BANKI = "banki dkomeza/banki banki-previews";
+  const POP = "pop dkomeza/Pop pop-previews";
 
-  test("is one app per line: its name, repo, Previews site and two subnets, with comments", () => {
+  test("is one app per line: its name, repo and Previews site, with comments", () => {
     expect(
-      parseAppList(`# name repo site previews long-lived
+      parseAppList(`# name repo site
 ${BANKI}
 
-pop   dkomeza/Pop   pop-previews   10.20.1.0/24   10.20.2.0/24   # a second app
+pop   dkomeza/Pop   pop-previews   # a second app
 `),
     ).toEqual([
       {
         name: "banki",
         repo: "dkomeza/banki",
         previewsSite: "banki-previews",
-        subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
         secretsDir: "/run/secrets/app-secrets/banki",
       },
       {
         name: "pop",
         repo: "dkomeza/Pop",
         previewsSite: "pop-previews",
-        subnets: { previews: "10.20.1.0/24", longLived: "10.20.2.0/24" },
         secretsDir: "/run/secrets/app-secrets/pop",
       },
     ]);
@@ -103,58 +99,40 @@ pop   dkomeza/Pop   pop-previews   10.20.1.0/24   10.20.2.0/24   # a second app
     expect(() =>
       parseAppList("banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived"),
     ).toThrow("aren't listed any more, since each app has its own");
+    expect(() => parseAppList("banki dkomeza/banki /run/secrets/apps/banki")).toThrow(
+      "aren't listed any more, since each app has its own",
+    );
+  });
+
+  test("says how to fix a line from before the agent picked each app's subnets", () => {
+    expect(() =>
+      parseAppList("banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24"),
+    ).toThrow("an app's subnets aren't listed any more, since the agent picks them");
   });
 
   for (const [line, why] of [
     ["banki dkomeza/banki", "expected"],
-    ["Banki dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase"],
-    ["my-app dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase letters and digits"],
-    ["my.app dkomeza/banki s 10.0.1.0/24 10.0.2.0/24", "isn't lowercase letters and digits"],
-    ["banki banki s 10.0.1.0/24 10.0.2.0/24", "isn't an owner/name repo"],
-    ["banki dkomeza/banki -s 10.0.1.0/24 10.0.2.0/24", "isn't a Pangolin site's niceId"],
-    ["banki dkomeza/banki s 10.0.1.0/16 10.0.2.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 10.0.1.5/24 10.0.2.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 10.0.1.0/24 10.0.256.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 10.0.01.0/24 10.0.2.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 8.8.8.0/24 10.0.2.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 172.32.0.0/24 10.0.2.0/24", "isn't a private /24"],
-    ["banki dkomeza/banki s 10.0.1.0/24 10.0.1.0/24", "two networks can't share"],
-    ["banki dkomeza/banki s 10.0.1.0/24 10.0.2.0/24 extra", "expected"],
+    ["Banki dkomeza/banki s", "isn't lowercase"],
+    ["my-app dkomeza/banki s", "isn't lowercase letters and digits"],
+    ["my.app dkomeza/banki s", "isn't lowercase letters and digits"],
+    ["banki banki s", "isn't an owner/name repo"],
+    ["banki dkomeza/banki -s", "isn't a Pangolin site's niceId"],
+    ["banki dkomeza/banki s extra", "expected"],
   ]) {
     test(`refuses ${JSON.stringify(line)}`, () => {
       expect(() => parseAppList(line ?? "")).toThrow(why);
     });
   }
 
-  test("takes a /24 from any private range", () => {
-    for (const subnet of ["10.0.0.0/24", "172.16.4.0/24", "172.31.255.0/24", "192.168.7.0/24"]) {
-      expect(parseAppList(`a o/a s ${subnet} 10.9.9.0/24`)[0]?.subnets.previews).toBe(subnet);
-    }
-  });
-
-  test("refuses a name, repo, Previews site or subnet listed twice", () => {
-    const first = appLine("a", "o/a", "a-site", "10.0.1.0/24", "10.0.2.0/24");
-    expect(() =>
-      parseAppList(`${first}\n${appLine("a", "o/b", "b-site", "10.0.3.0/24", "10.0.4.0/24")}`),
-    ).toThrow("is taken");
-    expect(() =>
-      parseAppList(`${first}\n${appLine("b", "O/A", "b-site", "10.0.3.0/24", "10.0.4.0/24")}`),
-    ).toThrow("listed twice");
-    expect(() =>
-      parseAppList(`${first}\n${appLine("b", "o/b", "a-site", "10.0.3.0/24", "10.0.4.0/24")}`),
-    ).toThrow("the Pangolin site a-site is a's");
-    expect(() =>
-      parseAppList(`${first}\n${appLine("b", "o/b", "b-site", "10.0.3.0/24", "10.0.1.0/24")}`),
-    ).toThrow("the subnet 10.0.1.0/24 is a's");
-    expect(() =>
-      parseAppList(`${first}\n${appLine("b", "o/b", "b-site", "10.0.2.0/24", "10.0.3.0/24")}`),
-    ).toThrow("the subnet 10.0.2.0/24 is a's");
-  });
-
-  test("puts each app's Newt at .2 of its subnet, outside the upper half Docker hands out", () => {
-    expect(newtAddress("172.31.255.0/24")).toBe("172.31.255.2");
-    expect(assignableRange("172.31.255.0/24")).toBe("172.31.255.128/25");
-    expect(newtAddress("10.0.0.0/24")).toBe("10.0.0.2");
+  test("refuses a name, repo or Previews site listed twice", () => {
+    const first = appLine("a", "o/a", "a-site");
+    expect(() => parseAppList(`${first}\n${appLine("a", "o/b", "b-site")}`)).toThrow("is taken");
+    expect(() => parseAppList(`${first}\n${appLine("b", "O/A", "b-site")}`)).toThrow(
+      "listed twice",
+    );
+    expect(() => parseAppList(`${first}\n${appLine("b", "o/b", "a-site")}`)).toThrow(
+      "the Pangolin site a-site is a's",
+    );
   });
 });
 

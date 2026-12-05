@@ -6,6 +6,7 @@ import {
   inject,
   postgresServiceMount,
   render,
+  servicesJoining,
   type Template,
   writeRendered,
 } from "./template";
@@ -236,6 +237,15 @@ describe("after rendering, the hardening", () => {
     expect(networked([])).toContain("isn't one this template may join");
   });
 
+  test("refuses a service scaled past one container, by deploy.replicas or scale", () => {
+    expect(hardening({ deploy: { replicas: 2 } })).toContain(
+      "services.api is refused: it runs 2 containers (deploy.replicas): a service runs one",
+    );
+    expect(hardening({ scale: 3 })).toContain("it runs 3 containers (scale)");
+    expect(hardening({ deploy: { replicas: 1 } })).toBe("accepted");
+    expect(hardening({ scale: 1 })).toBe("accepted");
+  });
+
   test("refuses any mount but the project's volumes and tmpfs", () => {
     expect(
       hardening({ volumes: [{ type: "bind", source: "/var/run/docker.sock", target: "/s" }] }),
@@ -353,6 +363,34 @@ describe.skipIf(!hasDocker)("rendering a template", () => {
     expect(allowed).toBe("rendered");
   });
 
+  test("counts the services that join the app's network, in either of Compose's forms", async () => {
+    const text = template(
+      `${api("\n    networks: [default, edge]")}\n  web:${HARDENED}\n    image: nginx\n    networks:\n      edge: { aliases: [site] }\n  db:${HARDENED}\n    image: postgres:17`,
+      "networks:\n  edge: { external: true, name: app-previews }\n",
+    );
+    const resources = { ...injection.resources, web: { memory: "64m", cpus: "0.5" } };
+    const all = { ...resources, db: { memory: "64m", cpus: "0.5" } };
+    const result = await render(
+      { ...of(text, ["app-previews"]), services: ["api", "web", "db"] },
+      "app-pr-5",
+      {},
+      { ...injection, resources: all },
+    );
+
+    expect(servicesJoining(result, "app-previews")).toBe(2);
+    expect(servicesJoining(result, "app-long-lived")).toBe(0);
+  });
+
+  test("refuses a service scaled past one, however Compose renders it", async () => {
+    expect(await outcome(template(api("\n    scale: 3")))).toContain(
+      "it runs 3 containers (scale)",
+    );
+    expect(
+      await outcome(template(api("\n    deploy: { replicas: '${N}' }")), { N: "2" }),
+    ).toContain("it runs 2 containers (deploy.replicas)");
+    expect(await outcome(template(api("\n    deploy: { replicas: 1 }")))).toBe("rendered");
+  });
+
   test("refuses a host path mount", async () => {
     expect(
       await outcome(template(api("\n    volumes: ['/var/run/docker.sock:/var/run/docker.sock']"))),
@@ -390,6 +428,32 @@ const rendered = (digest: string) => ({ services: { api: { image: `x@${digest}` 
 
 /** A rendered long-lived template with a Postgres service `db`. */
 const withDb = (db: Record<string, unknown>) => ({ services: { api: {}, db } });
+
+describe("the services that join a network, as rendered", () => {
+  test("are those that list the key it goes by in the template", () => {
+    const project = {
+      services: {
+        api: { networks: { default: null } },
+        web: { networks: { default: null, edge: { aliases: ["site"] } } },
+        worker: { networks: { edge: null } },
+        cron: {},
+      },
+      networks: {
+        default: { name: "app-pr-5_default" },
+        edge: { name: "app-previews", external: true },
+      },
+    };
+
+    expect(servicesJoining(project, "app-previews")).toBe(2);
+    expect(servicesJoining(project, "app-pr-5_default")).toBe(2);
+    expect(servicesJoining(project, "app-long-lived")).toBe(0);
+  });
+
+  test("are none in anything that isn't a rendered template", () => {
+    expect(servicesJoining(undefined, "app-previews")).toBe(0);
+    expect(servicesJoining({ networks: { x: {} } }, "x")).toBe(0);
+  });
+});
 
 describe("a postgres strategy's service, as rendered", () => {
   const HEALTHY = { healthcheck: { test: ["CMD", "pg_isready"] } };

@@ -114,7 +114,7 @@ const tree = (dir: string): string[] =>
 
 const AGENT_ENV =
   "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\n";
-const BANKI_LINE = "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24";
+const BANKI_LINE = "banki dkomeza/banki banki-previews";
 const BANKI_PASSWORD = "app-secrets/banki/preview-password";
 
 describe("bootstrap", () => {
@@ -176,7 +176,6 @@ describe("bootstrap", () => {
         name: "banki",
         repo: "dkomeza/banki",
         previewsSite: "banki-previews",
-        subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
         secretsDir: "/run/secrets/app-secrets/banki",
       },
     ]);
@@ -185,7 +184,7 @@ describe("bootstrap", () => {
   test("keeps a list of apps edited by hand, and gives each app its own directory and Newts", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    const apps = `${BANKI_LINE}\npop dkomeza/Pop pop-previews 10.20.1.0/24 10.20.2.0/24 # a second app\n`;
+    const apps = `${BANKI_LINE}\npop dkomeza/Pop pop-previews # a second app\n`;
     writeFileSync(join(dir, "apps"), apps, { mode: 0o600 });
     const answers = keepAll("n");
     // pop's two Newts, after banki's and before banki's Email.
@@ -208,7 +207,7 @@ describe("bootstrap", () => {
   test("asks for banki's Preview User only when banki is in the list", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    writeFileSync(join(dir, "apps"), "pop dkomeza/Pop pop-previews 10.20.1.0/24 10.20.2.0/24\n");
+    writeFileSync(join(dir, "apps"), "pop dkomeza/Pop pop-previews\n");
     const answers = [...FIRST_ANSWERS.slice(0, 5).map(() => ""), "", "p", "s", "l", "t"];
 
     const result = await bootstrap(dir, answers);
@@ -236,7 +235,7 @@ describe("bootstrap", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
-      `apps line 1 isn't "<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>": fix it`,
+      `apps line 1 isn't "<name> <owner/repo> <previews site>": fix it`,
     );
     expect(
       Object.fromEntries(
@@ -245,6 +244,21 @@ describe("bootstrap", () => {
           .map((path) => [path, read(dir, path)]),
       ),
     ).toEqual(before);
+  });
+
+  test("refuses a list from before the agent picked each app's subnets, writing nothing", async () => {
+    const dir = secretsDir();
+    await bootstrap(dir, FIRST_ANSWERS);
+    const line = "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24\n";
+    writeFileSync(join(dir, "apps"), line);
+
+    const result = await bootstrap(dir, keepAll("n"));
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(
+      `apps line 1 lists two subnets, which the agent picks now: drop them, to "<name> <owner/repo> <previews site>"`,
+    );
+    expect(read(dir, "apps")).toBe(line);
   });
 
   test("takes over from the agent before BAN-113: its site, its Newt and banki's secrets", async () => {
@@ -281,9 +295,7 @@ describe("bootstrap", () => {
     const result = await bootstrap(dir, answers);
 
     expect(result.exitCode).toBe(0);
-    expect(read(dir, "apps")).toContain(
-      "banki dkomeza/banki old-site 172.31.255.0/24 172.31.254.0/24",
-    );
+    expect(read(dir, "apps")).toContain("banki dkomeza/banki old-site\n");
     expect(read(dir, "agent.env")).not.toContain("PANGOLIN_SITE");
     expect(result.stderr).toContain("Dropped PANGOLIN_SITE from agent.env");
     expect(read(dir, "newts/banki-previews.env")).toBe(old["newt.env"]);

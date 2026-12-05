@@ -1,9 +1,10 @@
 import { type App, builtServices, imagesOf, previewResources, type ReadSecret } from "./app";
-import { type Command, newtAddress, type Phase } from "./app-config";
+import type { Command, Phase } from "./app-config";
 import { keyOf, poolOf, type PreviewKey } from "./naming";
 import type { DockerProject, ImageDigests, ServiceState } from "./planner";
 import { run, type RunOptions, type RunResult } from "./run";
 import type { SlugProject } from "./slug-planner";
+import { newtAddress } from "./subnets";
 import { type Injection, render, writeRendered } from "./template";
 
 // The Docker adapter of the Previews: finds an app's Previews' Compose

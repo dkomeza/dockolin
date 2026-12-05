@@ -13,7 +13,12 @@ The steps below are for `pop`. Swap in your app's name.
 
 Do this once, when the server doesn't run the agent yet:
 
-- **Docker** with Compose v2 on the home server.
+- **Docker** with Compose v2 on the home server, with default address pools
+  that leave out `172.31.0.0/16`, which is kept for apps' networks. Docker's
+  own defaults end with it, so a Preview's default network could take it
+  whole. Set `default-address-pools` in `/etc/docker/daemon.json` as
+  [Each app's subnets](deploy-config.md#each-apps-subnets) shows, then restart
+  Docker. The pools apply only to networks made after the restart.
 - **Pangolin** (Community edition) on a VPS, with its Integration API on:
   `flags.enable_integration_api: true` in Pangolin's `config/config.yml`, and a
   Traefik route from a host of your choice (such as
@@ -104,25 +109,25 @@ Never reuse a site or a Newt of another app's, or the homelab's.
 
 ## 4. The list of apps
 
-Pick the app's two subnets: a private `/24` for its Previews network and one
-for its long-lived network. Neither may be any other app's, nor in use on the
-server. To list the subnets the server's networks already use:
-
-```sh
-docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
-```
-
-Then add the app's line to `apps` in the secrets directory:
+Add the app's line to `apps` in the secrets directory:
 
 ```text
-# <name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>
-banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24
-pop dkomeza/pop pop-previews 172.31.253.0/24 172.31.252.0/24
+# <name> <owner/repo> <previews site>
+banki dkomeza/banki banki-previews
+pop dkomeza/pop pop-previews
 ```
 
 The name is lowercase letters and digits, starting with a letter, with no
 hyphen. Every Docker object of the app starts with it. See
 [deploy-config.md](deploy-config.md#the-servers-list-of-apps) for each field.
+
+There are no subnets to pick: the agent picks the app's own, a `/26` for
+`pop-previews` and a `/28` for `pop-long-lived`, from `172.31.0.0/16`, which
+is kept for apps' networks. Keep every other network on the server out of
+that range. A `/26` has room for 30 of the app's Previews' routed containers
+and a `/28` for 6 of its installations', and the agent refuses a deploy config
+that needs more: see
+[Each app's subnets](deploy-config.md#each-apps-subnets).
 
 ## 5. Its Newts
 
@@ -171,11 +176,23 @@ pop: watching dkomeza/pop, routing its Previews through Pangolin site pop-previe
 ```
 
 It stops instead, saying why, when a line of the list is refused, or the
-Previews site isn't in the org. On its first loop it brings up `pop-newts`
-(the app's two networks and Newts), then reads the app's deploy config:
+Previews site isn't in the org. On its first loop it picks the app's two
+subnets, brings up `pop-newts` (the app's two networks and Newts) on them, then
+reads the app's deploy config:
 
 ```sh
 docker compose -f agent.compose.yaml logs agent | grep pop
+```
+
+```text
+pop: made pop-previews on 172.31.255.64/26, a block of its own
+pop: made pop-long-lived on 172.31.255.160/28, a block of its own
+```
+
+To see the app's subnets later, inspect its networks:
+
+```sh
+docker network inspect pop-previews pop-long-lived --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}'
 ```
 
 From then on, a pull request on the app's repo gets a Preview, and its

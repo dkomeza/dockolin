@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { App } from "./app";
-import { type AppEntry, DEPLOY_CONFIG_PATH, parseDeployConfig } from "./app-config";
+import type { App, EntryWithSubnets } from "./app";
+import { DEPLOY_CONFIG_PATH, parseDeployConfig } from "./app-config";
 import { names } from "./naming";
 import { checkTemplateSource } from "./template";
 
@@ -19,14 +19,14 @@ export const exampleFile = (path: string) => readFileSync(join(EXAMPLE_REPO, pat
 export const EXAMPLE_COMMIT = "c".repeat(40);
 
 /**
- * banki's line in the server's list of apps: the subnets its own agent's
- * networks had, so its Newts keep their addresses.
+ * banki's line in the server's list of apps, with the subnets the agent
+ * picks for the first app on a server: the top /26 and the /28 below it.
  */
-export const BANKI_ENTRY: AppEntry = {
+export const BANKI_ENTRY: EntryWithSubnets = {
   name: "banki",
   repo: "dkomeza/banki",
   previewsSite: "banki-previews",
-  subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
+  subnets: { previews: "172.31.255.192/26", longLived: "172.31.255.176/28" },
   secretsDir: "/run/secrets/app-secrets/banki",
 };
 
