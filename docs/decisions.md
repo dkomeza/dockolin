@@ -20,7 +20,7 @@ Each still holds, with these changes from the Shared pull agent project. Where
 an ADR and this repo's docs disagree, the docs say how the agent works now.
 
 - **One agent for many apps.** What the ADRs say of banki, the agent now does
-  for each app in the server's list. Each app has its own names, networks,
+  for each app the GitHub App is installed on. Each app has its own names, networks,
   Newts, Pangolin sites and secrets, so no app reaches another's containers
   ([deploy-config.md](deploy-config.md#each-apps-own-networks-newts-and-secrets)).
   Where ADR-0008 has one shared `banki-previews` network, each app has
@@ -53,8 +53,8 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   ([deploy-config.md](deploy-config.md#lifecycle-phases)).
 - **The agent picks each app's subnets.** ADR-0008's `banki-previews` was on
   a `/24` chosen by hand, and so, for a while, were each app's two networks,
-  in its line of the server's list of apps. The agent now picks them itself,
-  from `172.31.0.0/16`, from the top down: a `/26` for an app's Previews
+  in its line of the server's list of apps, since gone (see below). The
+  agent now picks them itself, from `172.31.0.0/16`, from the top down: a `/26` for an app's Previews
   network and a `/28` for its long-lived network, clear of every Docker
   network on the server. The networks are the record: once one exists, the
   agent reads its subnet back from Docker, and there is no state file. A
@@ -73,6 +73,20 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   besides `DAC_READ_SEARCH`: the Docker socket already gives it the host's
   root power, and every other mount is read-only or root's own, so it
   reaches nothing more.
+- **The GitHub App's installation is the list of apps.** After ADR-0008's
+  single app, the apps were a file on the server, `apps`, with a line per
+  app, read once on start, so adding one also took a restart. The agent now
+  lists the repos its GitHub App is installed on, on every loop, and a repo
+  with a deploy config on its `main` is an app. The App is private, so only
+  dkomeza can install it on a repo, which makes the installation as safe an
+  allowlist as the file was. Repos are known by their numeric IDs, so a
+  rename is safe. An app's name is its config's `name`, or else its repo's:
+  an app on the server keeps its name while its repo is installed, and two
+  installed repos that claim a name nobody holds, or overlapping domains, are
+  both refused. Removing a repo from the installation, or changing its app's
+  name, stops the old app's deploys at once, and tears it down after 24
+  hours, keeping its installations' data volumes
+  ([adding-an-app.md](adding-an-app.md#removing-an-app)).
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

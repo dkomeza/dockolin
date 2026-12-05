@@ -345,6 +345,19 @@ describe("a deployed Preview", () => {
     expect(plan(input(observed))).toEqual([]);
   });
 
+  test("is kept when its repo is renamed, its PRs' head repo and the app's both the new name", () => {
+    const renamed = "dkomeza/banki-renamed";
+    const observed = {
+      app: { repo: renamed, names: BANKI_NAMES, routed: "web" },
+      pullRequests: [pr(5, SHA_A, { headRepo: renamed })],
+      projects: [project(5, { sha: SHA_A })],
+      deployments: [deployment(5, SHA_A, "success")],
+      resources: [resource(40, "pr-5.banki.dkomeza.com")],
+    };
+
+    expect(plan(input(observed))).toEqual([]);
+  });
+
   test("that failed is left alone until the next push, though its images exist", () => {
     const observed = {
       pullRequests: [pr(5, SHA_A)],

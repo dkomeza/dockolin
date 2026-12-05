@@ -10,7 +10,6 @@ import {
   runActions,
 } from "./act";
 import { type App, builtServices, imagesOf } from "./app";
-import { type AppEntry, domainsOverlap } from "./app-config";
 import * as clone from "./clone";
 import {
   ConfigError,
@@ -19,7 +18,6 @@ import {
   newtEndpoint,
   pangolinSettings,
   readAppSecret,
-  readApps,
   readSecret,
   SECRETS,
 } from "./config";
@@ -27,15 +25,16 @@ import { confirm, deploy, type Services } from "./deploy";
 import * as docker from "./docker";
 import { lookUp } from "./ghcr";
 import { gitHub, type GitHub } from "./github";
-import { appJwt, installationTokens } from "./github-app";
+import { appJwt, installationTokens, type InstallationTokens } from "./github-app";
 import { HELPER, removeFinishedHelper, runHelper, START_WAIT_MS } from "./helper";
+import { installedApps } from "./installed";
 import { appLoader } from "./load";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts, withoutWaiting } from "./long-lived-planner";
 import { LogOnce, placeLongLivedResources } from "./long-lived-resources";
 import { keyOf, shortSha } from "./naming";
-import { ensureNewts, loopNetworks, networksOnServer } from "./newts";
+import { appsOnServer, ensureNewts, loopNetworks, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
@@ -56,21 +55,28 @@ import {
   type SlugProject,
   slugImagesToCheck,
 } from "./slug-planner";
+import { tearDown, teardownDocker } from "./teardown";
 
 // The pull agent (ADR-0008, ADR-0011, ADR-0017, BAN-109): every 30 s it first
 // moves itself onto the agent repo's `main` when that moved (ADR-0009,
-// BAN-111), then, for every app in the server's list, reads the app's deploy
-// config from the app's `main`, observes its open PRs, Docker projects,
-// Deployments, images and Pangolin resources, asks each pool's planner what to
-// do, and does it, one action at a time. An app whose config is refused, or
-// whose repo can't be read, waits; the others go on.
+// BAN-111), then lists the repos its GitHub App is installed on, which are
+// the apps when their `main` has a deploy config (installed.ts, BAN-119), and
+// tears down an app whose repo has left the installation, or named it
+// otherwise, for 24 hours (teardown.ts). For every app, it reads the app's deploy config from the
+// app's `main`, observes its open PRs, Docker projects, Deployments, images
+// and Pangolin resources, asks each pool's planner what to do, and does it,
+// one action at a time. An app whose config is refused, or whose repo can't
+// be read, waits; the others go on.
 
 const SLEEP_MS = 30_000;
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
-  apps: { entry: AppEntry; github: GitHub }[];
+  /** The GitHub App's tokens, and the repos it is installed on. */
+  tokens: InstallationTokens;
+  /** The apps: see installed.ts. */
+  apps: ReturnType<typeof installedApps>;
   /** The org's Pangolin: each app's sites, and its Previews' and installations' resources. */
   pangolin: Pangolin;
   /** The PANGOLIN_ENDPOINT every app's Newts reach Pangolin at. */
@@ -81,8 +87,6 @@ type Settings = {
 
 async function start(): Promise<Settings> {
   try {
-    const entries = readApps();
-    if (entries.length === 0) throw new ConfigError("The list of apps is empty. Run bootstrap.");
     const appId = gitHubAppId();
     // The key is read on every mint, so one `bootstrap` rewrites applies
     // without a restart; the App ID only on start. A key that can't sign
@@ -97,13 +101,6 @@ async function start(): Promise<Settings> {
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
     const endpoint = newtEndpoint();
-    // Each app's sites are found or made on every loop (sites.ts), so one
-    // deleted by hand comes back.
-    const apps: Settings["apps"] = [];
-    for (const entry of entries) {
-      apps.push({ entry, github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)) });
-      console.log(`${entry.name}: watching ${entry.repo}, with its secrets in ${entry.secretsDir}`);
-    }
     // The helper whose `up` started this agent may still be finishing it.
     const leftover = await removeFinishedHelper(START_WAIT_MS).catch((error: unknown) => {
       console.error(`Couldn't remove the old ${HELPER}: ${errorText(error)}`);
@@ -113,12 +110,13 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return {
-      apps,
+    const settings = {
+      tokens,
       pangolin: org,
       newtEndpoint: endpoint,
       agentToken: () => tokens.tokenFor(clone.AGENT_REPO),
     };
+    return { ...settings, apps: appsOf(settings) };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -178,6 +176,35 @@ let appTurn = 0;
 /** The refusals, each logged once while it lasts. */
 const refusals = new LogOnce((line) => console.error(line));
 
+/** Each repo's GitHub adapter, with its installation token. */
+const gitHubs = new Map<string, GitHub>();
+
+function gitHubOf(repo: string, tokens: InstallationTokens): GitHub {
+  let found = gitHubs.get(repo);
+  if (found === undefined) {
+    found = gitHub(repo, () => tokens.tokenFor(repo));
+    gitHubs.set(repo, found);
+  }
+  return found;
+}
+
+/**
+ * The apps, found on every loop from the GitHub App's installation, with
+ * each app that leaves it, or is named otherwise, counted down and torn down
+ * (installed.ts, teardown.ts).
+ */
+function appsOf(settings: Omit<Settings, "apps">) {
+  return installedApps({
+    installedRepos: () => settings.tokens.installedRepos(),
+    appsOnServer,
+    tearDown: (app) =>
+      tearDown(app, { docker: teardownDocker, pangolin: settings.pangolin, newtsDir: NEWTS_DIR }),
+    sourceOf: (repo) => gitHubOf(repo, settings.tokens),
+    log: (line) => console.log(line),
+    note: (line) => refusals.note(line),
+  });
+}
+
 /** One app this loop: its config, its GitHub adapter, and what its actions act through. */
 type Context = {
   app: App;
@@ -194,6 +221,9 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   // What the last loop refused is what this loop's refusals are checked against.
   refusals.next();
   const now = new Date();
+  // The apps, after any teardown that is due: a name is free in the loop
+  // its teardown ends.
+  const found = await settings.apps.find(now);
   // Every app's subnets come from the networks on the server (BAN-120): its
   // own, read back, or a new block clear of all of them and of the blocks
   // picked for the apps before it this loop.
@@ -202,7 +232,8 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     ensureNewts: (entry) => ensureNewts(entry, NEWTS_DIR),
     log: (line) => console.log(line),
   });
-  for (const { entry, github } of settings.apps) {
+  for (const { entry, commit, config } of found) {
+    const github = gitHubOf(entry.repo, settings.tokens);
     // The app's sites, then its networks and Newts: its Previews and
     // installations join those networks, and Pangolin routes to them through
     // those Newts, each of which serves one of the sites with the settings
@@ -218,36 +249,30 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
       continue;
     }
     for (const line of sites.done) console.log(`${entry.name}: ${line}`);
-    const networks = await networksOf(entry.name);
+    const networks = await networksOf(entry);
     if ("waits" in networks) {
       refusals.note(networks.waits);
       continue;
     }
-    const app = await loader.load({ ...entry, subnets: networks.subnets }, github);
-    if (app === undefined) continue;
-    // Two apps whose domains overlap would each own the other's Pangolin
-    // resources: the one later in the list waits until one of them moves.
-    const clash = loaded.find((other) =>
-      domainsOverlap(other.app.config.domain, app.config.domain),
+    const app = await loader.load(
+      { ...entry, subnets: networks.subnets },
+      { commit, config },
+      github,
     );
-    let why: string | undefined;
-    if (clash !== undefined) {
-      why = `its domain ${app.config.domain} overlaps ${clash.app.name}'s ${clash.app.config.domain}`;
-    } else {
-      // Every Preview's and installation's resource is at a host of the app's domain.
-      const domain = await org.domainId(app.config.domain).catch((error: unknown) => {
-        // Pangolin's, not the config's: the app waits this loop only.
-        console.error(
-          `${app.name}: couldn't ask Pangolin for its domain, so its deploys wait: ${errorText(error)}`,
-        );
-        return null;
-      });
-      if (domain === null) continue;
-      if (domain === undefined) why = `Pangolin has no domain ${app.config.domain}`;
-    }
-    if (why !== undefined) {
-      const message = `${app.name}: the deploy config at main ${shortSha(app.commit)} can't be deployed, so nothing of ${app.repo} is: ${why}`;
-      refusals.note(message);
+    if (app === undefined) continue;
+    // Every Preview's and installation's resource is at a host of the app's domain.
+    const domain = await org.domainId(app.config.domain).catch((error: unknown) => {
+      // Pangolin's, not the config's: the app waits this loop only.
+      console.error(
+        `${app.name}: couldn't ask Pangolin for its domain, so its deploys wait: ${errorText(error)}`,
+      );
+      return null;
+    });
+    if (domain === null) continue;
+    if (domain === undefined) {
+      refusals.note(
+        `${app.name}: the deploy config at main ${shortSha(app.commit)} can't be deployed, so nothing of ${app.repo} is: Pangolin has no domain ${app.config.domain}`,
+      );
       continue;
     }
     loaded.push({ app, github, pangolin: org, siteIds: sites.siteIds, now });

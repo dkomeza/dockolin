@@ -1,18 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
   AppConfigError,
+  appNameOf,
   checkDeployConfig,
   DEFAULT_TEMPLATES,
   domainsOverlap,
-  parseAppList,
   parseDeployConfig,
 } from "./app-config";
 import { exampleFile } from "./test-app";
 
-// An app's deploy config is written by the app's own developers, and the
-// server's list of apps by whoever runs the server. Either one wrong stops
-// only what it describes, with a message that says where and why, never a
-// guess.
+// An app's deploy config is written by the app's own developers. A wrong one
+// stops only its app, with a message that says where and why, never a guess.
+// The app's name comes from it, or from the app's repo (BAN-119).
 
 /** A small config that is valid; each test changes one thing. */
 const minimal = () => ({
@@ -59,68 +58,44 @@ const refusal = (value: unknown) => {
   return "accepted";
 };
 
-describe("the server's list of apps", () => {
-  const BANKI = "banki dkomeza/banki";
-  const POP = "pop dkomeza/Pop";
+describe("an app's name", () => {
+  test("is its config's name when it has one", () => {
+    const config = checkDeployConfig({ ...minimal(), name: "pop" });
 
-  test("is one app per line: its name and repo, with comments", () => {
-    expect(
-      parseAppList(`# name repo
-${BANKI}
-
-pop   dkomeza/Pop   # a second app
-`),
-    ).toEqual([
-      { name: "banki", repo: "dkomeza/banki", secretsDir: "/run/secrets/app-secrets/banki" },
-      { name: "pop", repo: "dkomeza/Pop", secretsDir: "/run/secrets/app-secrets/pop" },
-    ]);
+    expect(config.name).toBe("pop");
+    expect(appNameOf(config, "dkomeza/something-else")).toBe("pop");
   });
 
-  test("gives each app a secrets directory of its own, named after it, so no two share one", () => {
-    expect(
-      parseAppList(`${BANKI}\n${POP}`, "/s/app-secrets/").map((app) => app.secretsDir),
-    ).toEqual(["/s/app-secrets/banki", "/s/app-secrets/pop"]);
+  test("is its repo's name, lowercased, when its config has none", () => {
+    const config = checkDeployConfig(minimal());
+
+    expect(config.name).toBeUndefined();
+    expect(appNameOf(config, "dkomeza/banki")).toBe("banki");
+    expect(appNameOf(config, "dkomeza/Pop")).toBe("pop");
   });
 
-  test("says how to fix a line from before each app had its own secrets and networks", () => {
-    expect(() =>
-      parseAppList("banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived"),
-    ).toThrow("aren't listed any more, since each app has its own");
-    expect(() => parseAppList("banki dkomeza/banki /run/secrets/apps/banki")).toThrow(
-      "aren't listed any more, since each app has its own",
-    );
-  });
-
-  test("says how to fix a line from before the agent made each app's sites", () => {
-    expect(() => parseAppList("banki dkomeza/banki banki-previews")).toThrow(
-      `an app's Previews site isn't listed any more, since the agent makes its sites: drop the last field, to "<name> <owner/repo>"`,
-    );
-  });
-
-  test("says how to fix a line from before the agent picked each app's subnets", () => {
-    expect(() =>
-      parseAppList("banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24"),
-    ).toThrow(
-      "an app's Previews site and subnets aren't listed any more, since the agent makes them: drop the last three fields",
-    );
-  });
-
-  for (const [line, why] of [
-    ["banki", "expected"],
-    ["Banki dkomeza/banki", "isn't lowercase"],
-    ["my-app dkomeza/banki", "isn't lowercase letters and digits"],
-    ["my.app dkomeza/banki", "isn't lowercase letters and digits"],
-    ["banki banki", "isn't an owner/name repo"],
-    ["banki dkomeza/banki s extra", "expected"],
+  for (const repo of [
+    "dkomeza/my-app",
+    "dkomeza/my.app",
+    "dkomeza/1app",
+    `dkomeza/${"a".repeat(31)}`,
   ]) {
-    test(`refuses ${JSON.stringify(line)}`, () => {
-      expect(() => parseAppList(line ?? "")).toThrow(why);
+    test(`refuses the repo ${repo}'s name, which isn't one, and says to set name`, () => {
+      expect(() => appNameOf(checkDeployConfig(minimal()), repo)).toThrow(AppConfigError);
+      expect(() => appNameOf(checkDeployConfig(minimal()), repo)).toThrow(
+        "set name in .dockolin/deploy.yaml",
+      );
     });
   }
 
-  test("refuses a name or repo listed twice", () => {
-    expect(() => parseAppList("a o/a\na o/b")).toThrow("is taken");
-    expect(() => parseAppList("a o/a\nb O/A")).toThrow("listed twice");
+  for (const name of ["Pop", "my-app", "my.app", "1app", "a".repeat(31), ""]) {
+    test(`refuses name: ${JSON.stringify(name)}`, () => {
+      expect(refusal({ ...minimal(), name })).toContain("name:");
+    });
+  }
+
+  test("takes 30 characters, from a letter", () => {
+    expect(checkDeployConfig({ ...minimal(), name: `a${"1".repeat(29)}` }).name).toHaveLength(30);
   });
 });
 

@@ -185,3 +185,148 @@ describe("installationTokens", () => {
     expect(await tokens.tokenFor("dkomeza/banki")).toBe("ghs_token1");
   });
 });
+
+/** A made-up numeric ID for a repo, from its name, as GitHub keeps one per repo. */
+const idOf = (repo: string) => {
+  let id = 7;
+  for (let index = 0; index < repo.length; index++) id = (id * 31 + repo.charCodeAt(index)) % 1e9;
+  return id;
+};
+
+/** The page of `items` that `url` asks for, by its `page` and `per_page`. */
+const page = <T>(items: T[], url: URL) => {
+  const number = Number(url.searchParams.get("page") ?? "1");
+  const perPage = Number(url.searchParams.get("per_page") ?? "30");
+  return items.slice((number - 1) * perPage, number * perPage);
+};
+
+/**
+ * A fake GitHub with the App installed `installations`, by ID, each on its
+ * repos. Lists are paged as asked; `failing` URLs answer 502.
+ */
+function fakeInstallations(
+  installations: Record<number, string[]>,
+  options: { failing?: RegExp } = {},
+) {
+  const calls: Call[] = [];
+  let clock = NOW;
+  let minted = 0;
+  const tokenOf = new Map<string, number>();
+  const fetchFn = async (url: string, init: RequestInit) => {
+    const method = init.method ?? "GET";
+    const authorization = new Headers(init.headers).get("authorization") ?? "";
+    calls.push({
+      method,
+      url,
+      authorization,
+      body: typeof init.body === "string" ? parseJson(init.body, "request body") : undefined,
+    });
+    if (options.failing?.test(url) === true) return new Response("Bad Gateway", { status: 502 });
+    const parsed = new URL(url);
+    if (method === "GET" && parsed.pathname === "/app/installations") {
+      return Response.json(
+        page(Object.keys(installations), parsed).map((id) => ({ id: Number(id) })),
+      );
+    }
+    const minting = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(parsed.pathname)?.[1];
+    if (method === "POST" && minting !== undefined) {
+      minted++;
+      tokenOf.set(`ghs_list${minted}`, Number(minting));
+      return Response.json(
+        {
+          token: `ghs_list${minted}`,
+          expires_at: new Date(clock.getTime() + HOUR_MS).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (method === "GET" && parsed.pathname === "/installation/repositories") {
+      const id = tokenOf.get(authorization.replace(/^Bearer /, "")) ?? 0;
+      const repos = installations[id] ?? [];
+      return Response.json({
+        total_count: repos.length,
+        repositories: page(repos, parsed).map((full_name) => ({
+          id: idOf(full_name),
+          full_name,
+          name: full_name.split("/")[1],
+          owner: { login: full_name.split("/")[0] },
+          archived: false,
+        })),
+      });
+    }
+    return Response.json({ message: "unexpected" }, { status: 500 });
+  };
+  return {
+    calls,
+    tokens: () =>
+      installationTokens(
+        { appId: "12345", privateKey: () => privateKey },
+        { fetch: fetchFn, now: () => clock },
+      ),
+    advance: (ms: number) => {
+      clock = new Date(clock.getTime() + ms);
+    },
+  };
+}
+
+describe("installedRepos", () => {
+  test("lists every repo of every installation, page by page", async () => {
+    const many = Array.from({ length: 150 }, (_, index) => `dkomeza/app${index}`);
+    const github = fakeInstallations({ 1: ["dkomeza/banki", ...many], 2: ["someone/app"] });
+
+    expect(await github.tokens().installedRepos()).toEqual(
+      ["dkomeza/banki", ...many, "someone/app"].map((repo) => ({ id: idOf(repo), repo })),
+    );
+    expect(github.calls.map(({ url }) => url)).toContain(
+      "https://api.github.com/installation/repositories?per_page=100&page=2",
+    );
+  });
+
+  test("finds the installations with the App's JWT, and lists each one's repos with its own token, of only Metadata", async () => {
+    const github = fakeInstallations({ 1: ["dkomeza/banki"] });
+
+    await github.tokens().installedRepos();
+
+    expect(github.calls.map(({ method, url }) => `${method} ${url}`)).toEqual([
+      "GET https://api.github.com/app/installations?per_page=100&page=1",
+      "POST https://api.github.com/app/installations/1/access_tokens",
+      "GET https://api.github.com/installation/repositories?per_page=100&page=1",
+    ]);
+    for (const call of github.calls.slice(0, 2)) {
+      const jwt = call.authorization.replace(/^Bearer /, "");
+      expect(decode(jwt.split(".")[1] ?? "")).toMatchObject({ iss: "12345" });
+    }
+    expect(github.calls[1]?.body).toEqual({ permissions: { metadata: "read" } });
+    expect(github.calls[2]?.authorization).toBe("Bearer ghs_list1");
+  });
+
+  test("keeps an installation's token for the next listing while it has time left", async () => {
+    const github = fakeInstallations({ 1: ["dkomeza/banki"] });
+    const tokens = github.tokens();
+
+    await tokens.installedRepos();
+    github.advance(HOUR_MS - REFRESH_MARGIN_MS - 1000);
+    await tokens.installedRepos();
+    github.advance(2000);
+    await tokens.installedRepos();
+
+    expect(github.calls.filter((call) => call.method === "POST")).toHaveLength(2);
+  });
+
+  test("is an empty list when the App is installed nowhere", async () => {
+    expect(await fakeInstallations({}).tokens().installedRepos()).toEqual([]);
+  });
+
+  for (const [what, failing] of [
+    ["the installations", /\/app\/installations\?/],
+    ["a token", /access_tokens/],
+    ["a later page of repos", /repositories\?per_page=100&page=2/],
+  ] as const) {
+    test(`fails, rather than give part of the list, when ${what} can't be read`, async () => {
+      const repos = Array.from({ length: 101 }, (_, index) => `dkomeza/app${index}`);
+      const github = fakeInstallations({ 1: repos }, { failing });
+
+      expect(await rejection(github.tokens().installedRepos())).toContain("HTTP 502");
+    });
+  }
+});

@@ -19,12 +19,13 @@ export const exampleFile = (path: string) => readFileSync(join(EXAMPLE_REPO, pat
 export const EXAMPLE_COMMIT = "c".repeat(40);
 
 /**
- * banki's line in the server's list of apps, with the subnets the agent
+ * banki as the agent finds it installed, with the subnets the agent
  * picks for the first app on a server: the top /26 and the /28 below it.
  */
 export const BANKI_ENTRY: EntryWithSubnets = {
   name: "banki",
   repo: "dkomeza/banki",
+  repoId: 101,
   subnets: { previews: "172.31.255.192/26", longLived: "172.31.255.176/28" },
   secretsDir: "/run/secrets/app-secrets/banki",
 };

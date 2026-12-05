@@ -57,6 +57,15 @@ function fakeOrg(options: { resourceTaken?: boolean; targetFails?: boolean } = {
     if (method === "PUT" && /^\/public-resource\/\d+\/target$/.test(path) && options.targetFails) {
       return new Response("Site not found", { status: 404 });
     }
+    const deleted = /^\/site\/(\d+)$/.exec(path)?.[1];
+    if (method === "DELETE" && deleted !== undefined) {
+      return [...sites.values()].some((found) => found.siteId === Number(deleted))
+        ? ok(null)
+        : Response.json(
+            { data: null, success: false, error: true, message: "Site not found", status: 404 },
+            { status: 404 },
+          );
+    }
     if (path.startsWith("/org/org/public-resources")) {
       return ok({ resources: [], pagination: { total: 0, pageSize: 100 } });
     }
@@ -149,6 +158,21 @@ describe("each app's sites", () => {
       path: "/re-key/7/regenerate-site-secret",
       body: { type: "newt", secret: "a-new-secret", disconnect: true },
     });
+  });
+
+  test("are deleted by their ID alone, leaving their resources to be deleted first (BAN-119)", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.deleteSite(7);
+
+    // `deleteResources=true` is refused to an API key.
+    expect(calls.at(-1)).toEqual({ method: "DELETE", path: "/site/7", body: undefined });
+  });
+
+  test("are already deleted, not an error, when Pangolin has no such site", async () => {
+    const { client } = fakeOrg();
+
+    expect(await rejection(client.deleteSite(99))).toBeUndefined();
   });
 });
 

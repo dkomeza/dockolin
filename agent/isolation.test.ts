@@ -42,6 +42,8 @@ const id = `${process.pid}${Date.now().toString(36)}`;
 const octet = 200 + (Number.parseInt(id.slice(-4), 36) % 50);
 const appOf = (letter: string, first: number) => ({
   name: `t${id}${letter}`,
+  repo: `dkomeza/t${id}${letter}`,
+  repoId: first,
   subnets: { previews: `10.${octet}.${first}.192/26`, longLived: `10.${octet}.${first}.176/28` },
 });
 const A = appOf("a", 11);

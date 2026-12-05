@@ -1,7 +1,7 @@
 // The names an app's Previews and long-lived installations go by, in Docker,
 // GHCR, Pangolin and GitHub (BAN-109). Each one is built here from the app's
-// name, from the server's list of apps, and its domain, from its deploy
-// config, and parsed back here, so the two can't drift apart. They are the
+// name (its config's `name` or its repo's, installed.ts) and its domain,
+// from its deploy config, and parsed back here, so the two can't drift apart. They are the
 // names an app's own agent used before the move (`<app>-pr-5`,
 // `<app>.preview.sha`, `<app>-edge-data`), so its running containers carry
 // on under the shared one.
@@ -82,7 +82,7 @@ export type Names = ReturnType<typeof names>;
 
 /** Every name of one app's objects. */
 export function names(options: {
-  /** The app's name, from the server's list of apps. */
+  /** The app's name: its config's `name`, or its repo's (installed.ts). */
   name: string;
   domain: string;
   /** More names no Slug may take. */

@@ -1,17 +1,18 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AppEntry, AppConfigError, parseAppList } from "./app-config";
+import type { AppEntry } from "./app-config";
 
 // What the agent reads from the server: compose secrets under /run/secrets
-// (the GitHub App's private key, the Pangolin key, the list of apps), so none
-// of them is in its environment in `docker inspect`, and the GitHub App's ID
+// (the GitHub App's private key and the Pangolin key), so neither is in its
+// environment in `docker inspect`, and the GitHub App's ID
 // and the Pangolin org, which aren't secret, from its environment. All of it
 // is written by `bootstrap`, outside the clone. Each app's own secrets (its
 // firstBoot's Email and Password, say) are files in its own directory,
 // `app-secrets/<name>`, and its Newts' settings are `newts/<name>-….env`,
 // which the agent writes itself (sites.ts, BAN-121) and no app's lifecycle
-// phase can read (BAN-113). Everything else about an app comes from its
-// deploy config, on its `main` (app-config.ts).
+// phase can read (BAN-113). Which apps there are is the GitHub App's
+// installation (installed.ts, BAN-119), and everything else about an app
+// comes from its deploy config, on its `main` (app-config.ts).
 
 const SECRETS_DIR = (process.env.SECRETS_DIR ?? "/run/secrets").replace(/\/+$/, "");
 
@@ -67,8 +68,6 @@ export function readAppSecret(app: Pick<AppEntry, "name" | "secretsDir">, name: 
 export const SECRETS = {
   githubAppKey: "github-app-key",
   pangolinApiKey: "pangolin-api-key",
-  /** The server's list of apps: see app-config.ts's parseAppList. */
-  apps: "apps",
 } as const;
 
 const AGENT_SECRETS: ReadonlySet<string> = new Set(Object.values(SECRETS));
@@ -79,24 +78,8 @@ const holdsAgentSecrets = (dir: string) => {
   return own === dir || own.startsWith(`${dir}/`) || dir === "/";
 };
 
-/**
- * The server's list of apps, read on start. A list that doesn't parse stops
- * the agent. Each app's secrets directory is its own, under
- * {@link APP_SECRETS_DIR}, which holds none of the agent's own secrets.
- */
-export const readApps = (): AppEntry[] =>
-  appsFrom(readFileIn(SECRETS_DIR, SECRETS.apps, "the list of apps"));
-
-/** The list of apps in `text`, checked as {@link readApps} does. */
-export function appsFrom(text: string): AppEntry[] {
-  try {
-    return parseAppList(text, APP_SECRETS_DIR);
-  } catch (error) {
-    if (error instanceof AppConfigError)
-      throw new ConfigError(`${error.message}. Fix it, or run bootstrap.`);
-    throw error;
-  }
-}
+/** An app's secrets directory: its own, under {@link APP_SECRETS_DIR}, which holds none of the agent's own secrets. */
+export const appSecretsDir = (name: string) => join(APP_SECRETS_DIR, name);
 
 function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();

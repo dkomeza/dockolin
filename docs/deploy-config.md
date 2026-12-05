@@ -14,14 +14,18 @@ under the shared agent.
 
 ## How the agent reads it
 
-On every loop (every 30 s), for each app:
+On every loop (every 30 s):
 
-1. It asks GitHub where the app's `main` is, using the GitHub App's installation
-   token for that repo ([github-app.md](github-app.md)).
-2. It reads `.dockolin/deploy.yaml` and the templates it names through the
+1. It lists the repos the GitHub App is installed on
+   ([github-app.md](github-app.md)). A repo whose `main` has
+   `.dockolin/deploy.yaml` is an app. Any other, such as `dkomeza/dockolin`
+   itself, isn't, and the agent says so once.
+2. For each app, it asks GitHub where the app's `main` is, using the GitHub
+   App's installation token for that repo.
+3. It reads `.dockolin/deploy.yaml` and the templates it names through the
    Contents API, at that one commit, so a loop never mixes two versions. It
    reads them again only when `main` moves.
-3. It checks the config and renders each template once with sample values (see
+4. It checks the config and renders each template once with sample values (see
    [Templates](#templates)).
 
 If the config or a template is refused, that app is skipped until `main`
@@ -35,43 +39,60 @@ Nothing of that app is deployed, torn down or marked meanwhile. Its running
 containers keep running. Every other app carries on. If GitHub can't be read,
 the agent logs that too, and tries again on the next loop.
 
-## The server's list of apps
+## Which apps the agent deploys
 
-Which apps the agent deploys is the server's decision, not any app repo's. The
-list is the file `apps` in the agent's secrets directory. `bootstrap` writes it
-on its first run with banki's entry. To add an app, add its line, run
-`bootstrap` again for the app's secrets directory, and restart the agent
-(`docker compose -f agent.compose.yaml up -d --force-recreate`).
+The apps are the repos the agent's GitHub App is installed on, with a deploy
+config on their `main` (BAN-119). The App is private, so only dkomeza can
+install it on a repo: its installation is as safe a list as a file on the
+server, and there is nothing to write on the server, nor any restart. See
+[adding-an-app.md](adding-an-app.md) for adding and removing one.
+
+If the agent can't list the installation's repos, it logs why, keeps the last
+list it had, and tears nothing down.
+
+### The app's name
+
+The app's name is its config's `name`, or else its repo's name, lowercased:
+`dkomeza/banki` is `banki`, with no `name` needed. A name is 1 to 30
+lowercase letters and digits, starting with a letter, with no hyphen. A repo
+whose name isn't one, such as `dkomeza/my-app`, needs `name` in its config,
+or its config is refused.
+
+Every name of the app's objects starts with it: `banki-pr-5`,
+`banki-edge-data`, `banki-previews`, `banki.preview.sha`, its two Pangolin
+sites, `banki-previews` and `banki-long-lived`, and its secrets directory,
+`app-secrets/banki`. It has no hyphen, so one app's `<name>-` prefix is never
+the start of another's.
+
+So one repo can't take over another app's containers by naming itself after
+it:
+
+- **An app on the server holds its name.** While its repo is installed, no
+  other repo gets the name, even while that repo's config is refused,
+  deleted or can't be read, and its own repo always gets it back. The agent
+  knows a repo by its numeric ID, so a rename or a transfer within the
+  installation keeps it. An app being torn down holds its name too, until
+  the teardown ends (see [Removing an app](adding-an-app.md#removing-an-app)).
+- **Two installed repos that claim a name nobody holds are both refused,**
+  and so are two whose domains are the same, or one under the other, since
+  each would own the other's Pangolin resources.
+
+The agent logs one line for each refusal while it lasts, saying which repo
+holds the name or claims it too, and the refused apps wait until one of them
+moves:
 
 ```text
-# <name> <owner/repo>
-banki dkomeza/banki
+banki: nothing of someone/fork is deployed while dkomeza/banki holds the name banki
+banki: nothing of dkomeza/banki is deployed while someone/fork claims the name banki too
 ```
 
-- **name**: lowercase letters and digits, starting with a letter. Every name
-  of the app's objects starts with it: `banki-pr-5`, `banki-edge-data`,
-  `banki-previews`, `banki.preview.sha`, and its two Pangolin sites,
-  `banki-previews` and `banki-long-lived`. It has no hyphen, so one app's
-  `<name>-` prefix is never the start of another's. It sits in the server's
-  list and not in the app's config, so one app's repo can't name itself after
-  another and take over its containers.
-- **owner/repo**: the app's GitHub repo. The GitHub App must be installed on it.
+Nothing else remembers who had a name. A repo that changes its app's name
+waits until the old name's app is torn down: see
+[Renaming a repo, or an app](adding-an-app.md#renaming-a-repo-or-an-app).
 
-An app's networks' subnets aren't in the list, nor are its Pangolin sites:
-the agent picks the subnets (see [Each app's subnets](#each-apps-subnets)) and
+An app's networks' subnets and its Pangolin sites aren't set anywhere: the
+agent picks the subnets (see [Each app's subnets](#each-apps-subnets)) and
 makes the sites (see [Each app's Pangolin sites](#each-apps-pangolin-sites)).
-
-The agent stops on start, with the line and what is wrong, if any line is
-refused. A line from before each app had its own networks
-(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too, as is
-one from before the agent picked the subnets
-(`<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>`),
-and one from before it made the sites (`<name> <owner/repo> <previews site>`):
-rewrite it in the format above.
-
-The agent also refuses an app whose domain is the same as an earlier app's, or
-is under it or above it. Two such apps would each own the other's Pangolin
-resources.
 
 ## Each app's own networks, Newts and secrets
 
@@ -90,10 +111,14 @@ its own of everything (BAN-113):
 
 The agent keeps each app's `<app>-newts` project up itself, on every loop,
 before it looks at the app, once it has found or made the app's sites: it is
-rendered from the app's line in the list and the subnets the agent picked for
-it, never from the app's repo. If it can't be brought up, the agent logs why
-once and that app's deploys wait. A Newt is recreated when its settings
-change, so a re-keyed site's new secret takes effect on the same loop.
+rendered from the app's name and repo and the subnets the agent picked for
+it, never from the app's repo's files. Its Newts carry the labels
+`dockolin.app`, `dockolin.repo-id` (the repo's numeric ID on GitHub, the
+key) and `dockolin.repo` (its full name, for people): they are how the agent
+finds an app whose repo has left the installation, even after a restart. If
+it can't be brought up, the agent logs why once and that app's deploys wait.
+A Newt is recreated when its settings change, so a re-keyed site's new
+secret takes effect on the same loop.
 
 ### Each app's Pangolin sites
 
@@ -244,6 +269,7 @@ agent never ignores it.
 
 | Field       | Required         | What it says                                                                                     |
 | ----------- | ---------------- | ------------------------------------------------------------------------------------------------ |
+| `name`      | no               | The app's name, when it isn't its repo's: see [The app's name](#the-apps-name).                  |
 | `domain`    | yes              | Previews live at `pr-<N>.<domain>` and `<slug>.<domain>`.                                        |
 | `services`  | yes              | The images CI builds, one per service: `<name>: { image: ghcr.io/<owner>/<name> }`, with no tag. |
 | `route`     | yes              | `{ service, port }`: the container and port that Pangolin routes a Preview's host to.            |

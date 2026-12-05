@@ -57,7 +57,8 @@ You do this once, on github.com, signed in as dkomeza.
    bot, which creates the agent's Deployments and their statuses.
 
 To deploy another app repo later, add it to the installation under
-**Settings → Applications → Installed GitHub Apps → Configure**.
+**Settings → Applications → Installed GitHub Apps → Configure**. The
+installation is the list of apps: see [adding-an-app.md](adding-an-app.md).
 
 ## On the server
 
@@ -97,6 +98,13 @@ For each GitHub call, the agent asks for a token for the repo:
 
 Each call takes its token from the cache. A deploy that runs for many minutes
 never holds a token that expires partway through it.
+
+On every loop the agent also lists the repos the App is installed on, which
+are the apps when their `main` has a deploy config (BAN-119). With the JWT,
+it lists the App's installations, then lists each installation's repos with
+a token of that installation's that has only the Metadata permission, kept
+until it is close to expiring like the others. A listing that fails partway
+counts as failed: the agent keeps the last list it had.
 
 ## Self-update
 

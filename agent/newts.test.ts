@@ -1,15 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { loopNetworks, NEWT_IMAGE, newtEnvFile, newtsCompose, type NetworksDeps } from "./newts";
+import {
+  appsFromNewts,
+  loopNetworks,
+  NEWT_IMAGE,
+  newtEnvFile,
+  newtsCompose,
+  type NetworksDeps,
+} from "./newts";
 import type { DockerNetwork } from "./subnets";
 import { BANKI_ENTRY } from "./test-app";
 
-// Each app's two networks and two Newts, as the agent brings them up from
-// the app's line in the server's list of apps (BAN-113), on the subnets it
-// picked for the app (BAN-120). isolation.test.ts starts two apps' and
-// checks that neither reaches the other's.
+// Each app's two networks and two Newts, as the agent brings them up for
+// each app (BAN-113), on the subnets it picked for the app (BAN-120),
+// labelled with the app and its repo, so the agent finds an app it no longer
+// has from them (BAN-119). isolation.test.ts starts two apps' and checks that
+// neither reaches the other's.
 
 const POP = {
   name: "pop",
+  repo: "dkomeza/pop",
+  repoId: 202,
   subnets: { previews: "10.20.1.0/24", longLived: "10.20.2.0/24" },
 };
 const DIR = "/run/secrets/newts";
@@ -71,6 +81,16 @@ describe("an app's Newts", () => {
     expect(NEWT_IMAGE).toMatch(/^fosrl\/newt:[0-9.]+@sha256:[0-9a-f]{64}$/);
   });
 
+  test("are labelled with the app and its repo, which is how the agent finds an app it no longer has", () => {
+    for (const kind of ["previews", "long-lived"] as const) {
+      expect(compose.services[kind]?.labels).toEqual({
+        "dockolin.app": "banki",
+        "dockolin.repo-id": "101",
+        "dockolin.repo": "dkomeza/banki",
+      });
+    }
+  });
+
   test("of two apps share no network, subnet or env file", () => {
     const pop = newtsCompose(POP, DIR);
 
@@ -83,7 +103,12 @@ describe("an app's Newts", () => {
 
   test("render a /24 an app's network already has unchanged, with the Newt at .2 and the upper half", () => {
     const old = newtsCompose(
-      { name: "banki", subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" } },
+      {
+        name: "banki",
+        repo: "dkomeza/banki",
+        repoId: 101,
+        subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
+      },
       DIR,
     );
 
@@ -93,6 +118,25 @@ describe("an app's Newts", () => {
     expect(old.services.previews?.networks).toMatchObject({
       previews: { ipv4_address: "172.31.255.2" },
     });
+  });
+});
+
+describe("the apps on the server", () => {
+  test("are each app with a Newt, by its labels, once each", () => {
+    expect(
+      appsFromNewts(
+        "banki\t101\tdkomeza/banki\nbanki\t101\tdkomeza/banki\npop\t202\tdkomeza/Pop\n",
+      ),
+    ).toEqual([
+      { name: "banki", repo: "dkomeza/banki", repoId: 101 },
+      { name: "pop", repo: "dkomeza/Pop", repoId: 202 },
+    ]);
+  });
+
+  test("leave out a label that isn't an app's name, a repo's ID or a repo", () => {
+    expect(appsFromNewts("Bad\t1\tdkomeza/x\npop\t\tdkomeza/pop\nshop\t3\tnot-a-repo\n\n")).toEqual(
+      [],
+    );
   });
 });
 
@@ -110,7 +154,8 @@ function fakes(
       options.networks instanceof Error
         ? Promise.reject(options.networks)
         : Promise.resolve(options.networks ?? SERVER),
-    ensureNewts: ({ name, subnets }) => {
+    ensureNewts: ({ name, repo, subnets }) => {
+      expect(repo).toBe(`dkomeza/${name}`);
       calls.push(`up ${name} ${subnets.previews} ${subnets.longLived}`);
       return options.failing?.includes(name) === true
         ? Promise.reject(new Error(`${name}-newts up exited 1: no`))
@@ -122,15 +167,18 @@ function fakes(
   };
 }
 
+/** An app, as a loop hands it over: its name and repo. */
+const entry = (name: string) => ({ name, repo: `dkomeza/${name}`, repoId: 1 });
+
 describe("a loop's networks", () => {
   test("give two new apps different blocks, and bring each up on its own", async () => {
     const deps = fakes();
     const networksOf = await loopNetworks(deps);
 
-    expect(await networksOf("pop")).toEqual({
+    expect(await networksOf(entry("pop"))).toEqual({
       subnets: { previews: "172.31.255.192/26", longLived: "172.31.255.176/28" },
     });
-    expect(await networksOf("shop")).toEqual({
+    expect(await networksOf(entry("shop"))).toEqual({
       subnets: { previews: "172.31.255.64/26", longLived: "172.31.255.160/28" },
     });
     expect(deps.calls.filter((call) => call.startsWith("up"))).toEqual([
@@ -143,11 +191,11 @@ describe("a loop's networks", () => {
     const deps = fakes({ failing: ["pop"] });
     const networksOf = await loopNetworks(deps);
 
-    expect(await networksOf("pop")).toEqual({
+    expect(await networksOf(entry("pop"))).toEqual({
       waits:
         "pop: couldn't bring up its networks and Newts, so its deploys wait: pop-newts up exited 1: no",
     });
-    expect(await networksOf("shop")).toEqual({
+    expect(await networksOf(entry("shop"))).toEqual({
       subnets: { previews: "172.31.255.64/26", longLived: "172.31.255.160/28" },
     });
   });
@@ -159,8 +207,8 @@ describe("a loop's networks", () => {
     });
     const networksOf = await loopNetworks(deps);
 
-    await networksOf("pop");
-    await networksOf("shop");
+    await networksOf(entry("pop"));
+    await networksOf(entry("shop"));
 
     expect(deps.calls).toEqual([
       "up pop 172.31.255.192/26 172.31.255.176/28",
@@ -178,7 +226,7 @@ describe("a loop's networks", () => {
       ],
     });
 
-    expect(await (await loopNetworks(deps))("banki")).toEqual({
+    expect(await (await loopNetworks(deps))(entry("banki"))).toEqual({
       subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
     });
     expect(deps.calls).toEqual(["up banki 172.31.255.0/24 172.31.254.0/24"]);
@@ -189,7 +237,7 @@ describe("a loop's networks", () => {
     const networksOf = await loopNetworks(deps);
 
     for (const app of ["pop", "shop"]) {
-      expect(await networksOf(app)).toEqual({
+      expect(await networksOf(entry(app))).toEqual({
         waits: `${app}: couldn't bring up its networks and Newts, so its deploys wait: couldn't list Docker's networks: docker network ls exited 1: daemon down`,
       });
     }

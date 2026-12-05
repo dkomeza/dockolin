@@ -1,13 +1,18 @@
 # Adding an app
 
-How to have the agent deploy one more app repo, such as `dkomeza/pop`. The
-app's repo fills in its side (its deploy config, templates and workflows), and
-the server fills in the rest: the GitHub App's installation, the app's domain
-in Pangolin, DNS and certificates, its secrets, and its line in the list of
-apps. The agent makes the rest itself: the app's networks, its Pangolin sites
-and their Newts, and its long-lived installations' resources. Nothing in the
-app's repo can name its own sites, networks or secrets: those come from the
-server, so one app can't take over another's.
+How to have the agent deploy one more app repo, such as `dkomeza/pop`. It
+takes two steps: put a deploy config on the app's `main`, then install the
+GitHub App on its repo. The App is private, so only dkomeza can install it on
+a repo, and its installation is the list of apps: there is no file to edit on
+the server, and no restart (BAN-119).
+
+The agent makes the rest itself: the app's networks, its Pangolin sites and
+their Newts, and its long-lived installations' resources. Nothing in the
+app's repo can name its own sites, networks or secrets directory: those come
+from the app's name. Two installed repos can't share a name, and an app on
+the server keeps its name while its repo is installed, even while that
+repo's config is broken, so one app can't take over another's. What stays manual is the app's domain in Pangolin, DNS,
+certificates and the app's secrets: see [3. What stays manual](#3-what-stays-manual).
 
 The steps below are for `pop`. Swap in your app's name.
 
@@ -29,11 +34,13 @@ Do this once, when the server doesn't run the agent yet:
 - **A Pangolin org API key** with these actions, and no others: `createSite`,
   `listSites`, `getSite`, `reGenerateSecret`, `listOrgDomains`,
   `listResources`, `getResource`, `createResource`, `updateResource`,
-  `deleteResource`, `createTarget`, `listTargets` and `deleteTarget`. The key
-  reaches the whole org, so the agent's code is the guard: it only touches its
-  apps' own sites, `<app>-previews` and `<app>-long-lived`, their Previews'
-  resources, on their Previews sites, and their long-lived installations'
-  resources, on their long-lived sites.
+  `deleteResource`, `createTarget`, `listTargets`, `deleteTarget` and
+  `deleteSite`. The key reaches the whole org, so the agent's code is the
+  guard: it only touches its apps' own sites, `<app>-previews` and
+  `<app>-long-lived`, their Previews' resources, on their Previews sites, and
+  their long-lived installations' resources, on their long-lived sites. It
+  deletes a site only when it tears its app down (see
+  [Removing an app](#removing-an-app)).
 - **The Newts' endpoint**: the URL every app's Newts reach Pangolin at, such
   as `https://pangolin.example.com`. `bootstrap` asks for it, and writes it to
   `agent.env` as `NEWT_ENDPOINT`.
@@ -57,7 +64,11 @@ On the app's `main`:
 
 - **Its deploy config**, `.dockolin/deploy.yaml`, and its templates beside it.
   See [deploy-config.md](deploy-config.md). The agent reads them only once the
-  app is in the server's list, so they can be merged first.
+  GitHub App is installed on the repo, so they can be merged first. The app's
+  name is its repo's, lowercased, here `pop`; a repo whose name isn't 1 to 30
+  lowercase letters and digits from a letter, with no hyphen, such as
+  `dkomeza/pop-app`, sets `name: pop` in its config. See
+  [The app's name](deploy-config.md#the-apps-name).
 - **Its images**: a workflow that calls the shared one. See
   [images-workflow.md](images-workflow.md). After its first build, make each
   image's GHCR package public (the package's **Package settings → Change
@@ -81,20 +92,25 @@ Applications → Installed GitHub Apps → dockolin → Configure**, then under
 **Repository access**, add `dkomeza/pop`. See
 [github-app.md](github-app.md#registering-the-app).
 
+That is all the agent needs: on its next loop, it finds the repo, reads its
+config and starts on the app. The agent sleeps 30 seconds between loops, and a
+loop may run a deploy before it gets to the new app (see
+[4. What the agent does](#4-what-the-agent-does)).
+
 The App's permissions are the same for every repo, so nothing else changes.
 The app's repo can call the shared images workflow already, since this repo
 allows every repo of dkomeza's (see
 [images-workflow.md](images-workflow.md#access-from-app-repos)).
 
-## 3. Pangolin and DNS
+## 3. What stays manual
 
-What stays manual:
+In Pangolin and DNS:
 
 - **The app's domain** in Pangolin, the `domain` of its deploy config, such as
   `pop.dkomeza.com`, under **Domains**. Until Pangolin has it, the agent logs
   `Pangolin has no domain pop.dkomeza.com`, and the app's deploys wait. It must
   not be the same as another app's domain, nor under or above it: the agent
-  refuses the app then.
+  refuses both apps then.
 - **DNS**: `*.pop.dkomeza.com` must point at the VPS, along with any
   installation's host that the wildcard doesn't cover, such as
   `pop.dkomeza.com` itself.
@@ -118,79 +134,34 @@ The agent makes everything else in Pangolin (BAN-121):
 
 Never reuse a site or a Newt of another app's, or the homelab's.
 
-## 4. The list of apps
-
-Add the app's line to `apps` in the secrets directory:
-
-```text
-# <name> <owner/repo>
-banki dkomeza/banki
-pop dkomeza/pop
-```
-
-The name is lowercase letters and digits, starting with a letter, with no
-hyphen. Every Docker object of the app starts with it. See
-[deploy-config.md](deploy-config.md#the-servers-list-of-apps) for each field.
-
-There are no subnets to pick: the agent picks the app's own, a `/26` for
-`pop-previews` and a `/28` for `pop-long-lived`, from `172.31.0.0/16`, which
-is kept for apps' networks. Keep every other network on the server out of
-that range. A `/26` has room for 30 of the app's Previews' routed containers
-and a `/28` for 6 of its installations', and the agent refuses a deploy config
-that needs more: see
-[Each app's subnets](deploy-config.md#each-apps-subnets).
-
-## 5. Its secrets directory
-
-Run `bootstrap` again:
-
-```sh
-./bootstrap
-```
-
-Press Enter for every value it already has. For the new app, it makes
-`app-secrets/pop`. It asks nothing about the app's Newts: the agent makes the
-app's sites and writes their Newts' settings to `newts/pop-previews.env` and
-`newts/pop-long-lived.env` itself, where none of the app's lifecycle phases
-can read them.
-
-## 6. Its secrets
-
-The files that the app's lifecycle phases name as `{ secret: <file> }`, such as a
-Preview User's Email and Password, go in `app-secrets/pop`. `bootstrap` writes
-only banki's. Write the app's by hand, as the user who owns the secrets
-directory, without echoing the value:
+And the app's secrets: the files that its lifecycle phases name as
+`{ secret: <file> }`, such as a Preview User's Email and Password, in its own
+directory, `app-secrets/pop`. `bootstrap` makes and writes only banki's. Make
+the app's, and write its files, by hand, as the user who owns the secrets
+directory, without echoing a value:
 
 ```sh
 dir="${DOCKOLIN_SECRETS:-$HOME/.config/banki-preview}/app-secrets/pop"
+mkdir -m 700 -p "$dir"
 read -r -s -p "preview-password: " value && echo
 (umask 077 && printf '%s\n' "$value" >"$dir/preview-password")
 unset value
 ```
 
 Keep the file `0600`. The agent reads an app's secret each time a command
-that names it runs, so a changed file applies from the next deploy, without a restart. Put only
-files there that the app's containers may see: any of its lifecycle phases'
-commands can name any of them.
+that names it runs, so a changed file applies from the next deploy, without a
+restart. Put only files there that the app's containers may see: any of its
+lifecycle phases' commands can name any of them. Nothing else of the app's
+goes in the secrets directory: the agent writes its Newts' settings to
+`newts/pop-previews.env` and `newts/pop-long-lived.env` itself, where none of
+the app's lifecycle phases can read them.
 
-## 7. Restart the agent
+## 4. What the agent does
 
-The agent reads the list of apps only on start:
-
-```sh
-docker compose -f agent.compose.yaml up -d --force-recreate
-```
-
-On start, it logs a line for each app:
-
-```text
-pop: watching dkomeza/pop, with its secrets in /run/secrets/app-secrets/pop
-```
-
-It stops instead, saying why, when a line of the list is refused. On its first
-loop it makes the app's two Pangolin sites and writes their Newts' settings,
-picks the app's two subnets, brings up `pop-newts` (the app's two networks and
-Newts) on them, then reads the app's deploy config, and makes each long-lived
+On its first loop with the App installed on the repo, the agent reads the
+app's deploy config, makes the app's two Pangolin sites and writes their
+Newts' settings, picks the app's two subnets, brings up `pop-newts` (the
+app's two networks and Newts) on them, and makes each long-lived
 installation's resource:
 
 ```sh
@@ -202,8 +173,17 @@ pop: made its Pangolin site pop-previews (12), and wrote its Newt's settings
 pop: made its Pangolin site pop-long-lived (13), and wrote its Newt's settings
 pop: made pop-previews on 172.31.255.64/26, a block of its own
 pop: made pop-long-lived on 172.31.255.160/28, a block of its own
+pop: deploying dkomeza/pop by its config at main 1a2b3c4
 pop-edge: made its Pangolin resource at edge.pop.dkomeza.com, on site pop-long-lived
 ```
+
+There are no subnets to pick: the agent picks the app's own, a `/26` for
+`pop-previews` and a `/28` for `pop-long-lived`, from `172.31.0.0/16`, which
+is kept for apps' networks. Keep every other network on the server out of
+that range. A `/26` has room for 30 of the app's Previews' routed containers
+and a `/28` for 6 of its installations', and the agent refuses a deploy config
+that needs more: see
+[Each app's subnets](deploy-config.md#each-apps-subnets).
 
 To see the app's subnets later, inspect its networks:
 
@@ -213,3 +193,87 @@ docker network inspect pop-previews pop-long-lived --format '{{.Name}} {{range .
 
 From then on, a pull request on the app's repo gets a Preview, and its
 `preview` Deployment says how it went.
+
+When the agent can't deploy the app, it says why once, while it lasts: its
+config is refused, Pangolin has no domain for it yet, or another installed
+repo claims its name or a domain that overlaps its own, in which case both
+wait until one of them moves:
+
+```text
+pop: nothing of dkomeza/pop is deployed while someone/pop claims the name pop too
+```
+
+## Removing an app
+
+Remove the app's repo from the App's installation: **Settings → Applications
+→ Installed GitHub Apps → dockolin → Configure**, then under **Repository
+access**, remove `dkomeza/pop`. Its deploys stop on the agent's next loop,
+and it says when it will tear the app down:
+
+```text
+pop: dkomeza/pop left the GitHub App's installation, so its deploys stopped. It is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, unless the repo is added back before then
+```
+
+It says how long is left once an hour. Adding the repo back before then
+cancels the teardown. Only a successful listing of the installation counts:
+when GitHub can't be reached, nothing is torn down. The countdown lives in
+the agent's memory, so a restart starts it again from 24 hours, which only
+delays the teardown. The agent finds an app whose repo left from its Newts'
+labels, so it finds it even after a restart.
+
+Once the repo has been missing for 24 hours, the agent tears the app down. It
+removes:
+
+- the app's PR and Slug Previews, with their volumes;
+- its long-lived installations' containers;
+- its resources on its two Pangolin sites, and both sites;
+- its Newts' settings, `newts/pop-previews.env` and `newts/pop-long-lived.env`;
+- `pop-newts`: its Newts and its two networks.
+
+It keeps each installation's data volume, `pop-<environment>-data`, with its
+Snapshots, and names them for you to delete by hand once you no longer need
+them:
+
+```text
+pop: torn down, since dkomeza/pop left the GitHub App's installation. Kept its data volumes, with their Snapshots: delete them by hand once you no longer need them: docker volume rm pop-edge-data pop-production-data
+```
+
+It leaves the app's GHCR images and its GitHub Deployments alone, as it does
+the app's domain in Pangolin, DNS, certificates and `app-secrets/pop`: remove
+those by hand. If a step fails, such as Pangolin being down, the agent says
+so and tries the whole teardown again on the next loop. Until the teardown
+ends, no other repo can take the name `pop`.
+
+Only removing the repo from the installation, or renaming the app (below),
+tears an app down. Deleting its deploy config from `main`, or a config the
+agent refuses, only stops its deploys: its Previews and installations keep
+running as they are, and the app keeps its name.
+
+## Renaming a repo, or an app
+
+The agent knows each repo by its numeric ID on GitHub, so renaming the repo,
+or transferring it to another owner within the installation, is safe: the
+app carries on, and the agent shows the repo's new name from the next loop.
+The app's name doesn't change with it when the config sets `name`. When it
+doesn't, the app's name is the repo's name, so renaming the repo renames the
+app too, as below.
+
+Changing the app's name, its config's `name` or the repo's name it comes
+from, tears the old name's app down, as removing the repo does: its deploys
+stop at once, and its objects are torn down after 24 hours, keeping its data
+volumes. The new name starts only then, so one repo never runs two apps.
+Meanwhile the agent says so:
+
+```text
+pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then
+shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: shop starts once pop is torn down
+```
+
+Changing the name back before then, by a config that reads fine, cancels it.
+Only a config that reads fine starts it, too: a refused or missing one never
+does. A config that breaks, or goes missing, while the name moves pauses the
+move rather than cancelling it: nothing is torn down, and nothing starts,
+until a config that reads fine says which name it is. If that is still the
+new name, the old one is torn down when it was first due. The countdown says
+how long is left once an hour. The new name's data volumes start empty: copy
+the old ones' data across by hand if you need it.

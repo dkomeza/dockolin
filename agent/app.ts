@@ -4,11 +4,11 @@ import type { PreviewKey } from "./naming";
 import type { Subnets } from "./subnets";
 import type { Template } from "./template";
 
-// One app as a loop deploys it (BAN-109): its line in the server's list of
-// apps, its networks' subnets, and its deploy config and templates as `main`
-// had them at `commit`.
+// One app as a loop deploys it (BAN-109): its name and repo (installed.ts,
+// BAN-119), its networks' subnets, and its deploy config and templates as
+// `main` had them at `commit`.
 
-/** An app's line in the server's list, with its networks' subnets as the agent found or picked them (BAN-120). */
+/** An app, with its networks' subnets as the agent found or picked them (BAN-120). */
 export type EntryWithSubnets = AppEntry & { subnets: Subnets };
 
 export type App = EntryWithSubnets & {

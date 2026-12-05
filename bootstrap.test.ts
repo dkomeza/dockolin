@@ -11,7 +11,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseAppList } from "./agent/app-config";
 
 // Runs the real bootstrap script against a temporary directory, answering
 // its questions on stdin, in the order it asks them.
@@ -134,7 +133,6 @@ describe("bootstrap", () => {
       "app-secrets/banki/",
       "app-secrets/banki/preview-email",
       "app-secrets/banki/preview-password",
-      "apps",
       "github-app-key",
       // Empty: the agent writes each app's Newts' settings.
       "newts/",
@@ -151,103 +149,19 @@ describe("bootstrap", () => {
     expect(read(dir, "app-secrets/banki/preview-email")).toBe("preview@banki.dkomeza.com\n");
   });
 
-  test("writes the list of apps on its first run, with banki's entry, which the agent parses", async () => {
-    const dir = secretsDir();
-
-    const result = await bootstrap(dir, FIRST_ANSWERS);
-
-    expect(result.stderr).toContain(`The agent deploys the apps in ${join(dir, "apps")}`);
-    expect(parseAppList(read(dir, "apps"))).toEqual([
-      { name: "banki", repo: "dkomeza/banki", secretsDir: "/run/secrets/app-secrets/banki" },
-    ]);
-  });
-
-  test("keeps a list of apps edited by hand, and gives each app its own directory, asking nothing of its Newts", async () => {
+  test("writes no list of apps: says to delete one left from before, and leaves it", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    const apps = `${BANKI_LINE}\npop dkomeza/Pop # a second app\n`;
-    writeFileSync(join(dir, "apps"), apps, { mode: 0o600 });
+    expect(existsSync(join(dir, "apps"))).toBe(false);
+    writeFileSync(join(dir, "apps"), `${BANKI_LINE}\n`, { mode: 0o600 });
 
     const result = await bootstrap(dir, keepAll("n"));
 
     expect(result.exitCode).toBe(0);
-    expect(read(dir, "apps")).toBe(apps);
-    expect(result.stderr).not.toContain("The agent deploys the apps in");
-    expect(mode(join(dir, "app-secrets/pop"))).toBe(0o700);
-    expect(readdirSync(join(dir, "app-secrets/pop"))).toEqual([]);
+    expect(result.stderr).toContain(`The agent no longer reads ${join(dir, "apps")}`);
+    expect(read(dir, "apps")).toBe(`${BANKI_LINE}\n`);
+    expect(readdirSync(join(dir, "app-secrets"))).toEqual(["banki"]);
     expect(readdirSync(join(dir, "newts"))).toEqual([]);
-  });
-
-  test("asks for banki's Preview User only when banki is in the list", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    writeFileSync(join(dir, "apps"), "pop dkomeza/Pop\n");
-    const answers = FIRST_ANSWERS.slice(0, ENDPOINT_AT + 1).map(() => "");
-
-    const result = await bootstrap(dir, answers);
-
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr).not.toContain("Preview Email");
-    expect(result.stderr).not.toContain("Rotate");
-  });
-
-  test("refuses a list from before each app had its own secrets and networks, writing nothing", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    const before = Object.fromEntries(
-      tree(dir)
-        .filter((path) => !path.endsWith("/"))
-        .map((path) => [path, read(dir, path)]),
-    );
-    writeFileSync(
-      join(dir, "apps"),
-      "banki dkomeza/banki /run/secrets/apps/banki banki-previews,banki-long-lived\n",
-    );
-    before.apps = read(dir, "apps");
-
-    const result = await bootstrap(dir, keepAll("n"));
-
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(`apps line 1 isn't "<name> <owner/repo>": fix it`);
-    expect(
-      Object.fromEntries(
-        tree(dir)
-          .filter((path) => !path.endsWith("/"))
-          .map((path) => [path, read(dir, path)]),
-      ),
-    ).toEqual(before);
-  });
-
-  test("refuses a list from before the agent made each app's sites, writing nothing", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    const line = "banki dkomeza/banki banki-previews\n";
-    writeFileSync(join(dir, "apps"), line);
-    const env = read(dir, "agent.env");
-
-    const result = await bootstrap(dir, keepAll("n"));
-
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(
-      `apps line 1 lists a Previews site, which the agent makes now: drop it, to "<name> <owner/repo>"`,
-    );
-    expect(read(dir, "apps")).toBe(line);
-    expect(read(dir, "agent.env")).toBe(env);
-  });
-
-  test("refuses a list from before the agent picked each app's subnets, writing nothing", async () => {
-    const dir = secretsDir();
-    await bootstrap(dir, FIRST_ANSWERS);
-    const line = "banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24\n";
-    writeFileSync(join(dir, "apps"), line);
-
-    const result = await bootstrap(dir, keepAll("n"));
-
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(
-      `apps line 1 lists a Previews site and two subnets, which the agent makes now: drop them, to "<name> <owner/repo>"`,
-    );
-    expect(read(dir, "apps")).toBe(line);
   });
 
   test("takes over from the agent before BAN-113: its site, its Newt and banki's secrets", async () => {
@@ -270,7 +184,6 @@ describe("bootstrap", () => {
     const result = await bootstrap(dir, answers);
 
     expect(result.exitCode).toBe(0);
-    expect(read(dir, "apps")).toBe("# <name> <owner/repo>\nbanki dkomeza/banki\n");
     expect(read(dir, "agent.env")).not.toContain("PANGOLIN_SITE");
     expect(read(dir, "agent.env")).toContain("NEWT_ENDPOINT=https://old.example.com\n");
     expect(result.stderr).toContain("Dropped PANGOLIN_SITE from agent.env");

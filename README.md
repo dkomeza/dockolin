@@ -59,16 +59,18 @@ banki's config is the worked example, in [docs/examples/banki](docs/examples/ban
 
 ## On the server
 
-Which apps the agent deploys is the server's decision, not any app repo's. To
-add one, install the GitHub App on its repo, add its domain to Pangolin, write
-its secrets, and add it to the list of apps: the agent makes its Pangolin sites
-and Newts itself. See
+Which apps the agent deploys is the GitHub App's installation, which only
+dkomeza can change: an app is a repo it is installed on, with a deploy config
+on its `main`. To add one, merge its config, install the GitHub App on its
+repo, add its domain to Pangolin and write its secrets: the agent makes its
+Pangolin sites and Newts itself, with no restart. Removing the repo from the
+installation tears the app down a day later, keeping its data. See
 [docs/adding-an-app.md](docs/adding-an-app.md).
 
 ## Docs
 
 - [docs/adding-an-app.md](docs/adding-an-app.md): setting up the server, and
-  adding an app to it.
+  adding an app to it, or removing one.
 - [docs/deploy-config.md](docs/deploy-config.md): the deploy config, the
   templates and their rules, lifecycle phases, the health check, Snapshots, and how apps
   are kept apart.
