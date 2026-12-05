@@ -66,7 +66,7 @@ The whole picture, with the loop step by step, is in
   registered on that account: see
   [Registering the App](docs/github-app.md#registering-the-app).
 - For each app: a repo whose branch is named `main`, a containerized app,
-  and its images as public packages on GHCR. See
+  and its images as packages on GHCR, public, or private with a GHCR token. See
   [Adding an app](docs/adding-an-app.md#before-you-start).
 
 ## Getting started

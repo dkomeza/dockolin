@@ -4,6 +4,7 @@ import {
   agentRepo,
   ConfigError,
   DEFAULT_AGENT_REPO,
+  ghcrToken,
   gitHubAppId,
   newtEndpoint,
 } from "./config";
@@ -87,4 +88,25 @@ describe("the server's age identity", () => {
       );
     });
   }
+});
+
+/** A reader of the agent's secrets that has `content` in ghcr-token. */
+const reading = (content: string) => (name: string) => {
+  expect(name).toBe("ghcr-token");
+  return content;
+};
+
+describe("the GHCR token", () => {
+  test("is the file's token, read without surrounding whitespace", () => {
+    expect(ghcrToken(reading("ghp_abc123"))).toBe("ghp_abc123");
+  });
+
+  test("is undefined when the file is empty: GHCR is then read anonymously", () => {
+    expect(ghcrToken(reading(""))).toBeUndefined();
+  });
+
+  test("refuses a value with a space inside, without showing it", () => {
+    expect(() => ghcrToken(reading("ghp_abc def"))).toThrow(ConfigError);
+    expect(() => ghcrToken(reading("ghp_abc def"))).not.toThrow("ghp_abc");
+  });
 });

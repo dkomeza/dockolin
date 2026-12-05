@@ -83,6 +83,8 @@ const FIRST_ANSWERS = [
   "my-org",
   ENDPOINT,
   "you/dockolin",
+  // No GHCR token: Enter.
+  "",
 ];
 
 /** The index of the Newts' endpoint in {@link FIRST_ANSWERS}. */
@@ -173,6 +175,8 @@ describe("bootstrap", () => {
     expect(tree(dir)).toEqual([
       "age-key",
       "agent.env",
+      // Empty: no GHCR token.
+      "ghcr-token",
       "github-app-key",
       // Empty: the agent writes each app's Newts' settings.
       "newts/",
@@ -185,6 +189,28 @@ describe("bootstrap", () => {
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
     expect(read(dir, "pangolin-api-key")).toBe(`${PANGOLIN_KEY}\n`);
     expect(read(dir, "agent.env")).toBe(AGENT_ENV);
+    expect(read(dir, "ghcr-token")).toBe("");
+  });
+
+  test("keeps a GHCR token, never echoing it, keeps it on Enter, and removes it on -", async () => {
+    const dir = secretsDir();
+    const answers = [...FIRST_ANSWERS];
+    answers[answers.length - 1] = "ghp_private";
+
+    const first = await bootstrap(dir, answers);
+
+    expect(first.exitCode).toBe(0);
+    expect(read(dir, "ghcr-token")).toBe("ghp_private\n");
+    expect(mode(join(dir, "ghcr-token"))).toBe(0o600);
+    expect(first.stdout + first.stderr).not.toContain("ghp_private");
+
+    await bootstrap(dir, KEEP_ALL);
+    expect(read(dir, "ghcr-token")).toBe("ghp_private\n");
+
+    const removing = [...KEEP_ALL];
+    removing[removing.length - 1] = "-";
+    await bootstrap(dir, removing);
+    expect(read(dir, "ghcr-token")).toBe("");
   });
 
   test("makes the age key pair, keeps the identity, and prints only its recipient", async () => {

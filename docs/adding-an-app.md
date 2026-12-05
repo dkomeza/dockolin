@@ -25,8 +25,9 @@ The steps below use the repo `you/shop`, the app `shop`, at
 - **The app runs in containers**, from images built by CI. The agent never
   builds: it pulls prebuilt images, and only from GHCR
   (`ghcr.io/<owner>/<name>`).
-- **Its images must be public** GHCR packages. The agent and Docker read them
-  anonymously, so a private package never deploys.
+- **Its images are GHCR packages, public or private.** The agent reads
+  public ones anonymously. For private ones, the server needs a GHCR token:
+  see [Private images](server-setup.md#private-images).
 - **The repo has a branch named `main`.** The agent reads the deploy config,
   the templates and the secrets lock from `main` only, and the shared
   workflows act only on `main`. A repo without one is logged once as
@@ -228,12 +229,14 @@ push to `main` builds `sha-<sha>` and gives each service's digest as the
 `digests` output. See [Calling it](images-workflow.md#calling-it) and
 [Pinning a Release](images-workflow.md#pinning-a-release).
 
-After its first build, make each image's GHCR package public: on the
-package's page, **Package settings → Change visibility**. Until then, the
-agent logs, for example:
+The first build creates each image's GHCR package, private. Either make it
+public, on the package's page, **Package settings → Change visibility**, or
+give the server a GHCR token that can read it (see
+[Private images](server-setup.md#private-images)). Until then, the agent
+logs, for example:
 
 ```text
-shop-pr-12: couldn't look up the images of 1a2b3c4, so they count as not ready: GHCR you/shop:pr-12-1a2b3c4…: HTTP 401. Is the package public?
+shop-pr-12: couldn't look up the images of 1a2b3c4, so they count as not ready: GHCR token for you/shop: HTTP 401. Is the package public? For a private one, set ghcr-token with bootstrap
 ```
 
 ## 3. Create the other Deployments

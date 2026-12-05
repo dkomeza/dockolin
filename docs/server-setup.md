@@ -230,19 +230,20 @@ bootstrap: /home/you/dockolin/secrets is inside a git work tree. Keep the secret
 
 Its prompts, in order:
 
-| Prompt                                                                        | Checked                                                                                                                 | Written to                      |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `GitHub App ID`                                                               | Digits only.                                                                                                            | `agent.env`, `GITHUB_APP_ID`    |
-| `Path to the GitHub App's private key (.pem)`                                 | A readable file holding `-----BEGIN PRIVATE KEY-----` or `-----BEGIN RSA PRIVATE KEY-----`. A leading `~` is your home. | `github-app-key`, a copy        |
-| `Pangolin Integration API URL (e.g. https://api.pangolin.example.com/v1)`     | Not checked as a URL.                                                                                                   | `agent.env`, `PANGOLIN_API_URL` |
-| `Pangolin org API key`                                                        | Read without echo; never shown. May contain `$`.                                                                        | `pangolin-api-key`              |
-| `Pangolin org ID`                                                             | Nothing more than the rules below.                                                                                      | `agent.env`, `PANGOLIN_ORG_ID`  |
-| `Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pangolin.example.com)` | Not checked as a URL by `bootstrap`; the agent checks it on start.                                                      | `agent.env`, `NEWT_ENDPOINT`    |
-| `Agent repo it updates itself from, owner/name (your fork of dockolin)`       | `owner/name`, such as `you/dockolin`, not ending in `.git`. Defaults to `dkomeza/dockolin`: change it.                  | `agent.env`, `DOCKOLIN_REPO`    |
+| Prompt                                                                                  | Checked                                                                                                                                        | Written to                      |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `GitHub App ID`                                                                         | Digits only.                                                                                                                                   | `agent.env`, `GITHUB_APP_ID`    |
+| `Path to the GitHub App's private key (.pem)`                                           | A readable file holding `-----BEGIN PRIVATE KEY-----` or `-----BEGIN RSA PRIVATE KEY-----`. A leading `~` is your home.                        | `github-app-key`, a copy        |
+| `Pangolin Integration API URL (e.g. https://api.pangolin.example.com/v1)`               | Not checked as a URL.                                                                                                                          | `agent.env`, `PANGOLIN_API_URL` |
+| `Pangolin org API key`                                                                  | Read without echo; never shown. May contain `$`.                                                                                               | `pangolin-api-key`              |
+| `Pangolin org ID`                                                                       | Nothing more than the rules below.                                                                                                             | `agent.env`, `PANGOLIN_ORG_ID`  |
+| `Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pangolin.example.com)`           | Not checked as a URL by `bootstrap`; the agent checks it on start.                                                                             | `agent.env`, `NEWT_ENDPOINT`    |
+| `Agent repo it updates itself from, owner/name (your fork of dockolin)`                 | `owner/name`, such as `you/dockolin`, not ending in `.git`. Defaults to `dkomeza/dockolin`: change it.                                         | `agent.env`, `DOCKOLIN_REPO`    |
+| `GHCR token for private packages, a personal access token (classic) with read:packages` | Optional: Enter skips it, or keeps the current one, and `-` removes it. Read without echo; never shown. See [Private images](#private-images). | `ghcr-token`, empty when none   |
 
 Every answer:
 
-- may not be empty (`A value is needed.`), nor, except the `.pem` path, hold
+- may not be empty (`A value is needed.`), except the GHCR token, nor, except the `.pem` path, hold
   a space or a quote (`No spaces or quotes, please.`);
 - may not hold `$` when it goes to `agent.env`, since Compose would read it
   as a variable (`No $, please: Compose would read it as a variable.`);
@@ -274,6 +275,26 @@ recipient. Note the recipient: each app's secrets workflow takes it (see
 start.
 
 Then delete the `.pem` file you copied: the secrets directory holds the key.
+
+### Private images
+
+The agent reads each app's images from GHCR anonymously, which reaches only
+public packages. For private ones it needs a GHCR token: the GitHub App's
+own token can't read a private package (see
+[github-app.md](github-app.md#permissions)).
+
+1. As a user who can read every app's packages, create a
+   [personal access token (classic)](https://github.com/settings/tokens/new)
+   with only the `read:packages` scope. A fine-grained token won't do: GitHub
+   Packages takes only classic ones. Give it an expiry you'll remember to
+   renew.
+2. Run `./bootstrap` and paste it at the GHCR token prompt.
+
+The agent then sends it on its own lookups of each image's digest, and on
+`docker compose pull`, through a Docker config it writes on its tmpfs, never
+into an app's container or Compose file. GHCR ignores the user name, so the
+token alone is enough. It is read on every lookup and pull: a new token
+applies without a restart. With a token set, public packages still work.
 
 **Run `bootstrap` and `docker compose` as the same user, with the same
 `DOCKOLIN_SECRETS`.** Both default to `$HOME/.config/dockolin`, so a run
@@ -355,15 +376,16 @@ with mode `0600`, in place, so a file the agent has mounted sees the new
 value. The agent runs as root with `DAC_READ_SEARCH` and `DAC_OVERRIDE` to
 read and write them. Nothing in it is on GitHub.
 
-| File                         | What it is                                                                                             | Written by                                     | In the container                 | Read                                                    |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------- | -------------------------------- | ------------------------------------------------------- |
-| `agent.env`                  | The settings: `GITHUB_APP_ID`, `PANGOLIN_API_URL`, `PANGOLIN_ORG_ID`, `NEWT_ENDPOINT`, `DOCKOLIN_REPO` | `bootstrap`, on every run                      | Its environment (`env_file`)     | On start                                                |
-| `github-app-key`             | The GitHub App's private key                                                                           | `bootstrap`, when given a `.pem` path          | `/run/secrets/github-app-key`    | On start, and on every token it mints                   |
-| `pangolin-api-key`           | The Pangolin org API key                                                                               | `bootstrap`, on every run                      | `/run/secrets/pangolin-api-key`  | On start only                                           |
-| `age-key`                    | The server's age identity, `AGE-SECRET-KEY-1…`                                                         | `bootstrap`, once, when there is none          | `/run/secrets/age-key`           | On start, and on every decrypt of an app's secrets lock |
-| `newts/`                     | Each app's Newts' settings                                                                             | `bootstrap` makes it empty; the agent fills it | `/run/secrets/newts`, read-write | Must exist, or `up` fails                               |
-| `newts/<app>-previews.env`   | `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET` of the app's Previews Newt                            | The agent, when it makes or re-keys the site   | Its Newt's `env_file`            | When the agent brings up `<app>-newts`, every loop      |
-| `newts/<app>-long-lived.env` | The same, for the app's long-lived Newt                                                                | The agent                                      | Its Newt's `env_file`            | The same                                                |
+| File                         | What it is                                                                                             | Written by                                     | In the container                 | Read                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------- | -------------------------------- | --------------------------------------------------------- |
+| `agent.env`                  | The settings: `GITHUB_APP_ID`, `PANGOLIN_API_URL`, `PANGOLIN_ORG_ID`, `NEWT_ENDPOINT`, `DOCKOLIN_REPO` | `bootstrap`, on every run                      | Its environment (`env_file`)     | On start                                                  |
+| `github-app-key`             | The GitHub App's private key                                                                           | `bootstrap`, when given a `.pem` path          | `/run/secrets/github-app-key`    | On start, and on every token it mints                     |
+| `pangolin-api-key`           | The Pangolin org API key                                                                               | `bootstrap`, on every run                      | `/run/secrets/pangolin-api-key`  | On start only                                             |
+| `age-key`                    | The server's age identity, `AGE-SECRET-KEY-1…`                                                         | `bootstrap`, once, when there is none          | `/run/secrets/age-key`           | On start, and on every decrypt of an app's secrets lock   |
+| `ghcr-token`                 | A GHCR personal access token (classic), or empty: see [Private images](#private-images)                | `bootstrap`, on every run, empty when none     | `/run/secrets/ghcr-token`        | On every image lookup and pull. Must exist, or `up` fails |
+| `newts/`                     | Each app's Newts' settings                                                                             | `bootstrap` makes it empty; the agent fills it | `/run/secrets/newts`, read-write | Must exist, or `up` fails                                 |
+| `newts/<app>-previews.env`   | `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET` of the app's Previews Newt                            | The agent, when it makes or re-keys the site   | Its Newt's `env_file`            | When the agent brings up `<app>-newts`, every loop        |
+| `newts/<app>-long-lived.env` | The same, for the app's long-lived Newt                                                                | The agent                                      | Its Newt's `env_file`            | The same                                                  |
 
 Delete an app's file in `newts/`, and the agent re-keys that site on its
 next loop and writes a new one.
@@ -394,6 +416,10 @@ From the secret files:
 | `github-app-key`   | `Can't read the secret github-app-key in /run/secrets: …. Run bootstrap.` / `the secret github-app-key in /run/secrets is empty. Run bootstrap.`, or the key-parsing error of a file that isn't a private key |
 | `pangolin-api-key` | The same two, for `pangolin-api-key`                                                                                                                                                                          |
 | `age-key`          | The same two, for `age-key`, or `age-key isn't an age identity, AGE-SECRET-KEY-1…. Run bootstrap.`                                                                                                            |
+
+`ghcr-token` isn't read on start. A value with a space inside fails each
+lookup with `ghcr-token isn't a token: it has spaces or other characters no
+token has. Run bootstrap.`
 
 Set by `agent.compose.yaml`, not by you:
 
@@ -433,6 +459,13 @@ checkout. To run a change, merge it to the fork's `main`.
 **From upstream.** Sync the fork, as in [1. Fork dockolin](#1-fork-dockolin).
 The agent rebuilds on the fork's new `main` by itself.
 
+**A version that adds a secret file**, such as `ghcr-token`, needs
+`./bootstrap` run again first, from a clone at that version: Compose won't
+make the agent's container while a secret file is missing, so self-update
+fails, and the agent that was running keeps running. Run `git pull` and
+`./bootstrap` in your clone, pressing Enter to keep each value, then
+`docker compose -f agent.compose.yaml up -d --build`.
+
 ## Changing a setting or rotating a key
 
 Run `bootstrap` again from the clone: Enter keeps each value you don't
@@ -444,6 +477,7 @@ change. Then:
 | The Pangolin org API key                                                               | Recreate the agent: it reads the key once, on start.                                                           |
 | Anything in `agent.env`: App ID, Pangolin URL or org, `NEWT_ENDPOINT`, `DOCKOLIN_REPO` | Recreate the agent: its environment is set when the container is made.                                         |
 | The age key                                                                            | See [secrets-workflow.md](secrets-workflow.md#the-servers-key).                                                |
+| The GHCR token                                                                         | Nothing: the agent reads it on every lookup and pull.                                                          |
 
 To recreate the agent, from the clone:
 

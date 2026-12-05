@@ -200,7 +200,8 @@ On start the agent checks its settings and secrets, and exits with
 non-numeric `GITHUB_APP_ID`, an empty `PANGOLIN_API_URL` or `PANGOLIN_ORG_ID`,
 a bad `NEWT_ENDPOINT` or `DOCKOLIN_REPO`, a missing, empty or unreadable
 `github-app-key`, `pangolin-api-key` or `age-key`, or a GitHub App key that
-can't sign. Run `./bootstrap` again, then
+can't sign. A missing `ghcr-token` file stops the container from being made
+at all: Compose fails with `bind source path does not exist: …/ghcr-token`. Run `./bootstrap` again, then
 `docker compose -f agent.compose.yaml up -d --force-recreate`. See
 [The agent's settings](server-setup.md#the-agents-settings) for each setting's
 rule.
@@ -413,12 +414,23 @@ starts again.
 ### Images
 
 ```text
-shop-pr-12: couldn't look up the images of 9f8e7d6, so they count as not ready: GHCR you/shop-api:pr-12-9f8e7d6…: HTTP 401. Is the package public?
+shop-pr-12: couldn't look up the images of 9f8e7d6, so they count as not ready: GHCR token for you/shop-api: HTTP 401. Is the package public? For a private one, set ghcr-token with bootstrap
 ```
 
-The agent reads GHCR anonymously, so every image in `services` must be a
-public package. Make it public in the package's **Package settings → Change
-visibility**.
+Without a GHCR token, the agent reads GHCR anonymously, so every image in
+`services` must be a public package. Make it public in the package's
+**Package settings → Change visibility**, or set a GHCR token (see
+[Private images](server-setup.md#private-images)).
+
+```text
+shop-pr-12: couldn't look up the images of 9f8e7d6, so they count as not ready: GHCR you/shop-api:pr-12-9f8e7d6…: HTTP 403. Can ghcr-token read the package? It needs read:packages, and its user access to the package
+```
+
+The server has a GHCR token, but it can't read this package: it lacks the
+`read:packages` scope, or its user can't read the package. A `HTTP 401` with
+`Is ghcr-token a valid personal access token (classic)?` instead means GHCR
+didn't take the token at all: it expired, was revoked, or isn't a classic
+one. Run `./bootstrap` again with a new one.
 
 **A Deployment stays `queued`, "waiting for images of …".** Not every image
 in `services` has the tag the agent looks for: `pr-<N>-<full sha>` for a PR

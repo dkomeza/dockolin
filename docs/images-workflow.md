@@ -163,9 +163,9 @@ it may use, allow your fork's.
 To check it works, push a branch and open a pull request. The run's `plan` job
 logs `This run: pr`, and each `build (<service>)` job pushes
 `ghcr.io/you/shop:pr-<N>-<sha>`. The first push creates each package on GHCR,
-private: make each one public, since the agent pulls anonymously (see
-[Adding an app](adding-an-app.md#2-build-the-images)). Until then the agent
-logs `GHCR <repository>:<tag>: HTTP 401. Is the package public?` (or 403).
+private: make each one public, or give the server a GHCR token that can read
+it (see [Private images](server-setup.md#private-images)). Until then the
+agent logs `GHCR token for <repository>: HTTP 401. Is the package public? For a private one, set ghcr-token with bootstrap`.
 
 ## Pinning a Release
 

@@ -13,6 +13,12 @@
 # the fork of dockolin the agent updates itself from. It makes newts/ if
 # it's missing, and writes nothing in it: the agent fills it.
 #
+# It also asks for an optional GHCR token, a personal access token (classic)
+# with read:packages, which the agent reads private GHCR packages with; Enter
+# leaves it out, and the agent then reads only public ones. ghcr-token is
+# written either way, empty when there is none, since Compose won't start the
+# agent without the file.
+#
 # It makes the server's age key pair once, keeps the private key as the
 # compose secret age-key, and prints the public key, the recipient that each
 # app's secrets workflow takes. A re-run keeps the key, and prints its
@@ -136,6 +142,29 @@ ask_key_path() {
   done
 }
 
+# Asks for the optional GHCR token and prints it: the current one on Enter,
+# none on Enter when there is none, and none for `-`. Read without echo.
+ask_ghcr_token() {
+  local prompt="GHCR token for private packages, a personal access token (classic) with read:packages" current="$1" hint answer
+  if [ -n "$current" ]; then hint=" [set, Enter keeps it, - removes it]"; else hint=" [none, Enter skips it]"; fi
+  while :; do
+    answer=""
+    read -r -s -p "$prompt$hint: " answer || true
+    printf '\n' >&2
+    if [ -z "$answer" ]; then
+      printf '%s' "$current"
+      return 0
+    elif [ "$answer" = "-" ]; then
+      return 0
+    elif [[ "$answer" =~ [[:space:]\'\"] ]]; then
+      printf 'No spaces or quotes, please.\n' >&2
+    else
+      printf '%s' "$answer"
+      return 0
+    fi
+  done
+}
+
 # Writes a file in place (the same inode), so the agent's bind-mounted secret
 # sees the new value too.
 write() {
@@ -169,6 +198,7 @@ newt_endpoint="$(ask "Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pang
 # their GitHub App can only be installed on their own repos.
 current_repo="$(current_env agent.env DOCKOLIN_REPO)"
 dockolin_repo="$(ask "Agent repo it updates itself from, owner/name (your fork of dockolin)" "${current_repo:-dkomeza/dockolin}" "env repo")"
+ghcr_token="$(ask_ghcr_token "$(current_file ghcr-token)")"
 
 # The age key: kept when there is one, made when there isn't, before anything
 # is written, so a failure leaves nothing half done.
@@ -194,6 +224,12 @@ chmod 700 "$dir/newts"
 if [ -n "$github_app_key_path" ]; then write github-app-key "$(<"$github_app_key_path")"; fi
 write pangolin-api-key "$pangolin_api_key"
 if [ -n "$made_key" ]; then write age-key "$identity"; fi
+if [ -n "$ghcr_token" ]; then
+  write ghcr-token "$ghcr_token"
+else
+  : >"$dir/ghcr-token"
+  chmod 600 "$dir/ghcr-token"
+fi
 write agent.env "GITHUB_APP_ID=$github_app_id
 PANGOLIN_API_URL=$pangolin_api_url
 PANGOLIN_ORG_ID=$pangolin_org_id
