@@ -226,6 +226,20 @@ export function checkHardening(rendered: Rendered, path: string, networks: strin
         refuse(`it sets ${key}`);
       }
     }
+    // The agent routes to, snapshots and runs commands in `<service>-1` only,
+    // and a network's room counts one container per service.
+    const deploy = isRecord(service.deploy) ? service.deploy : {};
+    for (const [key, value] of [
+      ["deploy.replicas", deploy.replicas],
+      ["scale", service.scale],
+    ] as const) {
+      const containers = typeof value === "number" || typeof value === "string" ? Number(value) : 1;
+      if (containers > 1) {
+        refuse(
+          `it runs ${containers} containers (${key}): a service runs one, the only one the agent routes to and runs commands in`,
+        );
+      }
+    }
     for (const mount of listOf(service.volumes)) {
       const type = isRecord(mount) ? mount.type : undefined;
       if (type !== "volume" && type !== "tmpfs") {

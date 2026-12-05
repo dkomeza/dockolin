@@ -237,6 +237,15 @@ describe("after rendering, the hardening", () => {
     expect(networked([])).toContain("isn't one this template may join");
   });
 
+  test("refuses a service scaled past one container, by deploy.replicas or scale", () => {
+    expect(hardening({ deploy: { replicas: 2 } })).toContain(
+      "services.api is refused: it runs 2 containers (deploy.replicas): a service runs one",
+    );
+    expect(hardening({ scale: 3 })).toContain("it runs 3 containers (scale)");
+    expect(hardening({ deploy: { replicas: 1 } })).toBe("accepted");
+    expect(hardening({ scale: 1 })).toBe("accepted");
+  });
+
   test("refuses any mount but the project's volumes and tmpfs", () => {
     expect(
       hardening({ volumes: [{ type: "bind", source: "/var/run/docker.sock", target: "/s" }] }),
@@ -370,6 +379,16 @@ describe.skipIf(!hasDocker)("rendering a template", () => {
 
     expect(servicesJoining(result, "app-previews")).toBe(2);
     expect(servicesJoining(result, "app-long-lived")).toBe(0);
+  });
+
+  test("refuses a service scaled past one, however Compose renders it", async () => {
+    expect(await outcome(template(api("\n    scale: 3")))).toContain(
+      "it runs 3 containers (scale)",
+    );
+    expect(
+      await outcome(template(api("\n    deploy: { replicas: '${N}' }")), { N: "2" }),
+    ).toContain("it runs 2 containers (deploy.replicas)");
+    expect(await outcome(template(api("\n    deploy: { replicas: 1 }")))).toBe("rendered");
   });
 
   test("refuses a host path mount", async () => {

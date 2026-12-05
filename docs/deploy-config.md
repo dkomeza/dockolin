@@ -333,6 +333,10 @@ as banki's containers:
 - `cap_drop: [ALL]`, and no `cap_add`;
 - no mount but the project's own volumes and tmpfs. Even a relative path
   renders as a bind mount of the agent's files, so it is refused;
+- one container per service: no `deploy.replicas` or `scale` above 1. The
+  agent routes to, snapshots and runs commands in `<service>-1` only, and each
+  app's networks have room for one container per service (see
+  [Each app's subnets](#each-apps-subnets));
 - no external network but its app's own of its kind: `<app>-previews` for a
   Preview template, `<app>-long-lived` for a long-lived one. See
   [Each app's own networks, Newts and secrets](#each-apps-own-networks-newts-and-secrets).
