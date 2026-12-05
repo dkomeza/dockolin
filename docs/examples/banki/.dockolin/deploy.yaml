@@ -21,6 +21,9 @@ services:
 route:
   service: web
   port: 8080
+  # Pangolin's health check of each resource, which its Newt runs every 30 s:
+  # the same endpoint as the agent's, through Caddy to the API.
+  health: /api/health
 
 # From inside web, so it checks the whole path through Caddy to the API.
 health:

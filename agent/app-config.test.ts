@@ -132,7 +132,7 @@ describe("the deploy config", () => {
       api: { image: "ghcr.io/dkomeza/banki-api" },
       web: { image: "ghcr.io/dkomeza/banki-web" },
     });
-    expect(config.route).toEqual({ service: "web", port: 8080 });
+    expect(config.route).toEqual({ service: "web", port: 8080, health: "/api/health" });
     expect(config.health.commit).toBe("commit");
     expect(config.previews?.pr).toEqual({
       environment: "preview",
@@ -215,6 +215,19 @@ describe("the deploy config", () => {
       );
     });
   }
+
+  test("takes route.health, Pangolin's health check path, only as a path from /", () => {
+    const route = (health: unknown) => ({
+      ...minimal(),
+      route: { service: "web", port: 3000, health },
+    });
+
+    expect(checkDeployConfig(minimal()).route.health).toBeUndefined();
+    expect(checkDeployConfig(route("/api/health?full=1")).route.health).toBe("/api/health?full=1");
+    for (const bad of ["api/health", "/api health", "", 200]) {
+      expect(refusal(route(bad))).toContain("route.health");
+    }
+  });
 
   test("refuses a route or health check without a port or command", () => {
     expect(refusal({ ...minimal(), route: { service: "web", port: 0 } })).toContain("route.port");

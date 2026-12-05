@@ -197,6 +197,71 @@ describe("each app's Previews site", () => {
   });
 });
 
+/** The health check fields of a target at `ip`, port 8080, checking /api/health. */
+const hc = (ip: string) => ({
+  hcEnabled: true,
+  hcMode: "http",
+  hcScheme: "http",
+  hcMethod: "GET",
+  hcHostname: ip,
+  hcPort: 8080,
+  hcPath: "/api/health",
+  hcInterval: 30,
+  hcUnhealthyInterval: 30,
+  hcTimeout: 5,
+});
+
+/** The body of the target the agent made. */
+const target = (calls: { path: string; body?: unknown }[]) =>
+  calls.find((call) => call.path === "/public-resource/42/target")?.body;
+
+describe("a resource's health check", () => {
+  const healthChecked = { ...route, health: "/api/health" };
+
+  test("asks a Preview's routed container for route.health, with every field Pangolin needs to send it to Newt", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createOrKeep({ names: pop, route: healthChecked, siteId: 8 }, 12);
+
+    expect(target(calls)).toEqual({
+      siteId: 8,
+      ip: "pop-pr-12-web-1",
+      port: 8080,
+      method: "http",
+      ...hc("pop-pr-12-web-1"),
+    });
+  });
+
+  test("asks an installation's routed container for it the same way", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createLongLived(
+      { names: pop, route: healthChecked, siteId: 9 },
+      { name: "edge", host: "edge.pop.example.com" },
+      [],
+    );
+
+    expect(target(calls)).toEqual({
+      siteId: 9,
+      ip: "pop-edge-web-1",
+      port: 8080,
+      method: "http",
+      ...hc("pop-edge-web-1"),
+    });
+  });
+
+  test("is left out without route.health, so an older Pangolin isn't sent fields it would refuse", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createOrKeep(
+      { names: pop, route: { ...route, health: undefined }, siteId: 8 },
+      12,
+    );
+
+    expect(target(calls)).toEqual({ siteId: 8, ip: "pop-pr-12-web-1", port: 8080, method: "http" });
+  });
+});
+
 describe("a long-lived installation's resource", () => {
   const app = { names: pop, route, siteId: 9 };
 

@@ -197,8 +197,11 @@ export type DeployConfig = {
   domain: string;
   /** The images CI builds, by service: `ghcr.io/<owner>/<name>`, tagged per build. */
   services: Record<string, { image: string }>;
-  /** The service and port Pangolin routes a Preview's host to. */
-  route: { service: string; port: number };
+  /**
+   * The service and port Pangolin routes a Preview's or installation's host
+   * to, and the path Pangolin's health check asks for there, if any.
+   */
+  route: { service: string; port: number; health: string | undefined };
   /** A command run in a service; it must exit 0, and, with `commit`, print JSON whose `commit` field is the deployed commit. */
   health: { service: string; command: string[]; commit: string | undefined };
   previews: PreviewsConfig | undefined;
@@ -227,6 +230,8 @@ const DATABASE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const USER = /^[0-9]+:[0-9]+$/;
 /** A Postgres database or role name that needs no quoting: lowercase, from a letter or `_`. */
 const PG_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
+/** A URL path from `/`, of printable ASCII with no spaces. */
+const HEALTH_PATH = /^\/[\x21-\x7e]*$/;
 /** Docker's smallest memory limit. */
 const MIN_MEMORY_MB = 6;
 
@@ -360,10 +365,11 @@ export function checkDeployConfig(value: unknown): DeployConfig {
     );
   }
 
-  const routeFields = Fields.of(top.value.route, "route", ["service", "port"]);
+  const routeFields = Fields.of(top.value.route, "route", ["service", "port", "health"]);
   const route = {
     service: routeFields.string("service", SERVICE, "a service name"),
     port: routeFields.positive("port", true),
+    health: routeFields.optionalString("health", HEALTH_PATH, "a path, such as /api/health"),
   };
   if (route.port > 65_535) throw new AppConfigError("route.port: expected a port, 1 to 65535");
 

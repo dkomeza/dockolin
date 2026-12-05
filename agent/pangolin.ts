@@ -30,11 +30,38 @@ export type Pangolin = Awaited<ReturnType<typeof pangolin>>;
 
 /**
  * What a resource needs of its app: its names, the service and port it
- * routes to, and the numeric ID of the one site of the app's it is made on:
- * its Previews site for a Preview's (BAN-113), its long-lived site for an
- * installation's (BAN-121).
+ * routes to with the path of its health check, if any, and the numeric ID of
+ * the one site of the app's it is made on: its Previews site for a
+ * Preview's (BAN-113), its long-lived site for an installation's (BAN-121).
  */
-export type RoutedApp = { names: Names; route: { service: string; port: number }; siteId: number };
+export type RoutedApp = {
+  names: Names;
+  route: { service: string; port: number; health?: string | undefined };
+  siteId: number;
+};
+
+/** How often Newt asks for the health path, healthy or not, and how long it waits. */
+const HEALTH_INTERVAL_S = 30;
+const HEALTH_TIMEOUT_S = 5;
+
+/**
+ * The fields that turn on a target's health check: Newt asks for `path` on
+ * the target's own container and port, over HTTP, and takes any 2xx as
+ * healthy. Pangolin keeps a field left out as null, and never sends Newt a
+ * check without its host, port, interval, path or method, so every one is set.
+ */
+const healthCheckFields = (ip: string, port: number, path: string) => ({
+  hcEnabled: true,
+  hcMode: "http",
+  hcScheme: "http",
+  hcMethod: "GET",
+  hcHostname: ip,
+  hcPort: port,
+  hcPath: path,
+  hcInterval: HEALTH_INTERVAL_S,
+  hcUnhealthyInterval: HEALTH_INTERVAL_S,
+  hcTimeout: HEALTH_TIMEOUT_S,
+});
 
 /** A site of the org, as {@link pangolin}'s `site` finds it by its niceId. */
 export type Site = {
@@ -206,7 +233,8 @@ export function pangolin(
   /**
    * Makes an HTTP resource at `subdomain` of the app's domain (its apex when
    * undefined), with SSO off (the app's own sign-in is the only gate),
-   * targeting `ip:port` on `siteId`. A half-made resource is deleted again.
+   * targeting `ip:port` on `siteId`, with a health check of `health` there
+   * when it is set. A half-made resource is deleted again.
    */
   async function createRouted(resource: {
     name: string;
@@ -216,6 +244,7 @@ export function pangolin(
     siteId: number;
     ip: string;
     port: number;
+    health: string | undefined;
   }): Promise<void> {
     const domain = await domainId(resource.domain);
     if (domain === undefined) {
@@ -253,6 +282,10 @@ export function pangolin(
         ip: resource.ip,
         port: resource.port,
         method: "http",
+        // Only when asked for: an older Pangolin refuses a field it doesn't know.
+        ...(resource.health === undefined
+          ? {}
+          : healthCheckFields(resource.ip, resource.port, resource.health)),
       });
     } catch (error) {
       await deleteResource(resourceId).catch(() => undefined);
@@ -297,6 +330,7 @@ export function pangolin(
         siteId,
         ip: names.containerName(key, route.service),
         port: route.port,
+        health: route.health,
       });
     },
 
@@ -324,6 +358,7 @@ export function pangolin(
         siteId,
         ip: names.longLivedContainer(environment.name, route.service),
         port: route.port,
+        health: route.health,
       });
     },
 
