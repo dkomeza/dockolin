@@ -55,8 +55,17 @@ export const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 const APP_NAME_SHAPE = "1 to 30 lowercase letters and digits, from a letter, with no hyphen";
 
 /**
+ * The agent's own name: its Compose project is `dockolin`, its volume
+ * `dockolin-src` and its network `dockolin_default`, so an app of that name
+ * would share their prefix. No app may take it.
+ */
+const AGENT_NAME = "dockolin";
+const AGENT_NAME_TAKEN = `is the agent's own name, which its Compose project and its volume ${AGENT_NAME}-src start with`;
+
+/**
  * The app's name: its config's `name`, or else its repo's name, lowercased.
- * A repo name that isn't an app's name is refused, saying to set `name`.
+ * A repo name that isn't an app's name, or is the agent's own, is refused,
+ * saying to set `name`.
  */
 export function appNameOf(config: Pick<DeployConfig, "name">, repo: string): string {
   if (config.name !== undefined) return config.name;
@@ -64,6 +73,11 @@ export function appNameOf(config: Pick<DeployConfig, "name">, repo: string): str
   if (!APP_NAME.test(fromRepo)) {
     throw new AppConfigError(
       `the repo's name ${JSON.stringify(fromRepo)} isn't an app's name (${APP_NAME_SHAPE}): set name in ${DEPLOY_CONFIG_PATH}`,
+    );
+  }
+  if (fromRepo === AGENT_NAME) {
+    throw new AppConfigError(
+      `the repo's name ${JSON.stringify(fromRepo)} ${AGENT_NAME_TAKEN}: set another name in ${DEPLOY_CONFIG_PATH}`,
     );
   }
   return fromRepo;
@@ -318,6 +332,9 @@ export function checkDeployConfig(value: unknown): DeployConfig {
     "longLived",
   ]);
   const appName = top.optionalString("name", APP_NAME, APP_NAME_SHAPE);
+  if (appName === AGENT_NAME) {
+    throw new AppConfigError(`name: ${appName} ${AGENT_NAME_TAKEN}: an app must take another`);
+  }
   const domain = top.string("domain", DOMAIN, "a lowercase domain, such as app.example.com");
 
   const servicesValue = top.mapping("services");

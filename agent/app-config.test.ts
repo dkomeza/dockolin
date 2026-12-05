@@ -84,6 +84,20 @@ describe("an app's name", () => {
     expect(appNameOf(config, "dkomeza/Pop")).toBe("pop");
   });
 
+  test("is never dockolin, the agent's own project's name, from its config or its repo", () => {
+    expect(refusal({ ...minimal(), name: "dockolin" })).toBe(
+      "name: dockolin is the agent's own name, which its Compose project and its volume dockolin-src start with: an app must take another",
+    );
+    for (const repo of ["dkomeza/dockolin", "someone/Dockolin"]) {
+      expect(() => appNameOf(checkDeployConfig(minimal()), repo)).toThrow(
+        "the repo's name \"dockolin\" is the agent's own name, which its Compose project and its volume dockolin-src start with: set another name in .dockolin/deploy.yaml",
+      );
+    }
+    expect(appNameOf(checkDeployConfig({ ...minimal(), name: "pop" }), "dkomeza/dockolin")).toBe(
+      "pop",
+    );
+  });
+
   for (const repo of [
     "dkomeza/my-app",
     "dkomeza/my.app",

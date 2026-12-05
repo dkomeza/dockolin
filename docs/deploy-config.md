@@ -57,7 +57,9 @@ The app's name is its config's `name`, or else its repo's name, lowercased:
 `dkomeza/banki` is `banki`, with no `name` needed. A name is 1 to 30
 lowercase letters and digits, starting with a letter, with no hyphen. A repo
 whose name isn't one, such as `dkomeza/my-app`, needs `name` in its config,
-or its config is refused.
+or its config is refused. No app may be named `dockolin`, from its config or
+its repo: that is the agent's own name, which its Compose project and its
+volume `dockolin-src` start with.
 
 Every name of the app's objects starts with it: `banki-pr-5`,
 `banki-edge-data`, `banki-previews`, `banki.preview.sha`, its two Pangolin

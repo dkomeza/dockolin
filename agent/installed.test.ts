@@ -191,6 +191,15 @@ describe("the installed apps", () => {
     ]);
   });
 
+  test("refuse a repo named dockolin with a config, since the agent's own project has that name", async () => {
+    const fake = world({ "someone/dockolin": withConfig(3, { domain: "x.example.com" }) });
+
+    expect(await fake.loop()).toEqual([]);
+    expect(logged(errors)).toEqual([
+      `someone/dockolin: the deploy config at main aaaaaaa is refused, so nothing of it is deployed until main fixes it: the repo's name "dockolin" is the agent's own name, which its Compose project and its volume dockolin-src start with: set another name in ${DEPLOY_CONFIG_PATH}`,
+    ]);
+  });
+
   test("refuse a config, or a repo name that isn't an app's, once per commit, until main fixes it", async () => {
     const fake = world({
       "dkomeza/broken": { id: 1, files: { [DEPLOY_CONFIG_PATH]: "domain: [" } },
