@@ -24,7 +24,7 @@ for (const file of SECRET_FILES) {
 }
 writeFileSync(
   join(secrets, "agent.env"),
-  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\n",
+  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.example.com/v1\nPANGOLIN_ORG_ID=org\nNEWT_ENDPOINT=https://pangolin.example.com\n",
 );
 mkdirSync(join(secrets, "app-secrets", "banki"), { recursive: true, mode: 0o700 });
 mkdirSync(join(secrets, "newts"), { mode: 0o700 });
@@ -78,7 +78,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
     expect(networks.default).not.toHaveProperty("internal");
   });
 
-  test("gives the agent the socket, its clone, its secrets as files, and each app's secrets and Newts' settings read-only", async () => {
+  test("gives the agent the socket, its clone, its secrets as files, each app's secrets read-only, and its Newts' settings read-write", async () => {
     const { services } = await render();
     const agent = services.agent;
 
@@ -97,10 +97,14 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
         type: "bind",
         source: join(secrets, "newts"),
         target: "/run/secrets/newts",
-        read_only: true,
         bind: expect.objectContaining({ create_host_path: false }),
       }),
     ]);
+    // The agent writes each app's Newts' settings; no app's phase reads them.
+    expect(agent?.volumes?.[3]).not.toHaveProperty("read_only");
+    // Root, kept to reading and writing files it doesn't own.
+    expect(agent?.cap_drop).toEqual(["ALL"]);
+    expect(agent?.cap_add).toEqual(["DAC_READ_SEARCH", "DAC_OVERRIDE"]);
     // The agent's own at /run/secrets; each app's in a directory of its own
     // under app-secrets, which holds none of the agent's.
     expect(agent?.secrets).toEqual(
@@ -113,6 +117,7 @@ describe.skipIf(!hasDocker)("agent.compose.yaml", () => {
       "DOCKOLIN_SECRETS",
       "GITHUB_APP_ID",
       "HOME",
+      "NEWT_ENDPOINT",
       "PANGOLIN_API_URL",
       "PANGOLIN_ORG_ID",
     ]);

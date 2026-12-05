@@ -60,6 +60,19 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   agent reads its subnet back from Docker, and there is no state file. A
   deploy config whose Previews or environments don't fit is refused
   ([deploy-config.md](deploy-config.md#each-apps-subnets)).
+- **The agent makes each app's Pangolin sites.** ADR-0008's Previews site and
+  Newt, and each app's two sites after it, were made by hand, with their Newt
+  IDs and secrets typed into `bootstrap`. The agent now makes each app's
+  `<app>-previews` and `<app>-long-lived` sites through Pangolin's Integration
+  API, writes their Newts' settings to `newts/` itself, and re-keys a site
+  whose settings were lost. The sites' niceIds are the record, as the networks
+  are for the subnets. It also makes each long-lived installation's resource,
+  which was made by hand. Only the app's domain, DNS and certificates stay
+  manual ([deploy-config.md](deploy-config.md#each-apps-pangolin-sites)). To
+  write `newts/`, the host user's directory, the agent keeps `DAC_OVERRIDE`
+  besides `DAC_READ_SEARCH`: the Docker socket already gives it the host's
+  root power, and every other mount is read-only or root's own, so it
+  reaches nothing more.
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

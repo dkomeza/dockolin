@@ -5,10 +5,14 @@ import {
   type LongLivedInstallation,
   type LongLivedPlanInput,
   longLivedPayload,
+  longLivedResourceAt,
   planLongLived,
   planLongLivedParts,
   readEnoughLongLived,
+  withoutWaiting,
 } from "./long-lived-planner";
+import type { PangolinResource } from "./planner";
+import { BANKI_NAMES } from "./test-app";
 
 /** banki's two installations, Edge first, and only Edge resettable, as its deploy config has them. */
 const APP = {
@@ -427,5 +431,79 @@ describe("readEnoughLongLived", () => {
     const page = [deployment("success"), deployment("queued")];
 
     expect(readEnoughLongLived(SERVICES, page, page)).toBe(false);
+  });
+});
+
+/** A resource of the org, by default on banki's long-lived site, 9 (its Previews site is 7). */
+const resource = (
+  resourceId: number,
+  fullDomain: string,
+  overrides: Partial<PangolinResource> = {},
+): PangolinResource => ({
+  resourceId,
+  fullDomain,
+  name: "made by hand",
+  siteIds: [9],
+  hasTargets: true,
+  ...overrides,
+});
+
+describe("a long-lived installation's resource", () => {
+  const edge = { name: "edge", host: "edge.banki.dkomeza.com" };
+  const production = { name: "production", host: "banki.dkomeza.com" };
+  const at = (resources: PangolinResource[], environment = edge) =>
+    longLivedResourceAt(resources, 9, BANKI_NAMES, environment);
+
+  test("is the agent's when it is at the installation's host, on the app's long-lived site", () => {
+    expect(at([resource(1, "edge.banki.dkomeza.com")])).toEqual({ kind: "owned" });
+    expect(at([resource(2, "banki.dkomeza.com")], production)).toEqual({ kind: "owned" });
+  });
+
+  test("is missing when no resource is at its host, whatever is at other hosts", () => {
+    expect(
+      at([
+        resource(1, "banki.dkomeza.com"),
+        resource(2, "pr-5.banki.dkomeza.com", { siteIds: [7] }),
+        resource(3, "x.edge.banki.dkomeza.com"),
+      ]),
+    ).toEqual({ kind: "missing", orphans: [] });
+  });
+
+  test("is missing, with an orphan to delete, when a cut-short create left one at its host", () => {
+    const orphan = resource(4, "edge.banki.dkomeza.com", {
+      name: "banki-edge",
+      siteIds: [],
+      hasTargets: false,
+    });
+
+    expect(at([orphan])).toEqual({ kind: "missing", orphans: [4] });
+  });
+
+  test("is taken when a resource the agent doesn't own holds its host: on another site, or of another name", () => {
+    expect(at([resource(5, "edge.banki.dkomeza.com", { siteIds: [7] })])).toEqual({
+      kind: "taken",
+      resourceId: 5,
+      name: "made by hand",
+    });
+    expect(
+      at([resource(6, "edge.banki.dkomeza.com", { siteIds: [], hasTargets: false })]),
+    ).toMatchObject({ kind: "taken", resourceId: 6 });
+  });
+});
+
+describe("an installation that waits", () => {
+  test("gets no action, while the others plan as before", () => {
+    const parts = planLongLivedParts(
+      input([
+        deployment("queued", { environment: "edge", id: 1 }),
+        deployment("queued", { environment: "edge", id: 2, payload: "bad" }),
+        deployment("queued", { environment: "production", id: 3 }),
+      ]),
+    );
+
+    const waited = withoutWaiting(parts, new Set(["edge"]));
+
+    expect(kinds([...waited.upkeep, ...waited.deploys])).toEqual(["production deploy 3"]);
+    expect(withoutWaiting(parts, new Set())).toEqual(parts);
   });
 });

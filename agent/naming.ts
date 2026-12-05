@@ -72,6 +72,10 @@ export const newtsNames = (app: string) => ({
   longLivedNetwork: `${app}-long-lived`,
   /** The Compose project of the app's two Newts and two networks, which the agent keeps up. */
   newtsProject: `${app}-newts`,
+  /** The niceId and name of the app's Previews site in Pangolin, which the agent makes (BAN-121). */
+  previewsSite: `${app}-previews`,
+  /** The niceId and name of the app's long-lived site in Pangolin, which the agent makes. */
+  longLivedSite: `${app}-long-lived`,
 });
 
 export type Names = ReturnType<typeof names>;
@@ -170,6 +174,10 @@ export function names(options: {
 
     /** `<app>-<environment>`: a long-lived installation's project. */
     longLivedProject: (environment: string) => `${app}-${environment}`,
+
+    /** The name Compose gives an installation's `service` container, which its long-lived Newt reaches by name. */
+    longLivedContainer: (environment: string, service: string) =>
+      `${app}-${environment}-${service}-1`,
 
     /** The installation's data volume, external to its project, so no `down` can remove it. */
     longLivedVolume: (environment: string) => `${app}-${environment}-data`,

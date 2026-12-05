@@ -40,33 +40,33 @@ the agent logs that too, and tries again on the next loop.
 Which apps the agent deploys is the server's decision, not any app repo's. The
 list is the file `apps` in the agent's secrets directory. `bootstrap` writes it
 on its first run with banki's entry. To add an app, add its line, run
-`bootstrap` again for the app's Newts, and restart the agent
+`bootstrap` again for the app's secrets directory, and restart the agent
 (`docker compose -f agent.compose.yaml up -d --force-recreate`).
 
 ```text
-# <name> <owner/repo> <previews site>
-banki dkomeza/banki banki-previews
+# <name> <owner/repo>
+banki dkomeza/banki
 ```
 
 - **name**: lowercase letters and digits, starting with a letter. Every name
   of the app's objects starts with it: `banki-pr-5`, `banki-edge-data`,
-  `banki-previews`, `banki.preview.sha`. It has no hyphen, so one app's
+  `banki-previews`, `banki.preview.sha`, and its two Pangolin sites,
+  `banki-previews` and `banki-long-lived`. It has no hyphen, so one app's
   `<name>-` prefix is never the start of another's. It sits in the server's
   list and not in the app's config, so one app's repo can't name itself after
   another and take over its containers.
 - **owner/repo**: the app's GitHub repo. The GitHub App must be installed on it.
-- **previews site**: the niceId of the app's Previews site in Pangolin. The
-  agent makes the app's Previews' resources on this site, and on no other.
-  Each app has its own: two apps can't share one.
 
-An app's networks' subnets aren't in the list: the agent picks them (see
-[Each app's subnets](#each-apps-subnets)).
+An app's networks' subnets aren't in the list, nor are its Pangolin sites:
+the agent picks the subnets (see [Each app's subnets](#each-apps-subnets)) and
+makes the sites (see [Each app's Pangolin sites](#each-apps-pangolin-sites)).
 
 The agent stops on start, with the line and what is wrong, if any line is
 refused. A line from before each app had its own networks
-(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too,
-and so is one from before the agent picked the subnets
-(`<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>`):
+(`<name> <owner/repo> <secrets directory> [<network>,...]`) is refused too, as is
+one from before the agent picked the subnets
+(`<name> <owner/repo> <previews site> <previews subnet> <long-lived subnet>`),
+and one from before it made the sites (`<name> <owner/repo> <previews site>`):
 rewrite it in the format above.
 
 The agent also refuses an app whose domain is the same as an earlier app's, or
@@ -85,14 +85,50 @@ its own of everything (BAN-113):
 | Its long-lived network | `<app>-long-lived`                                       | Internal, on a `/28` of its own. Each installation's routed container joins it, and the app's long-lived Newt is on it at `.2`.   |
 | Its Newts              | the project `<app>-newts`                                | One Newt for its Previews site and one for its long-lived site, each on its network and a network of their own to reach Pangolin. |
 | Its secrets directory  | `app-secrets/<app>`                                      | The files its lifecycle phases' commands read: see [Lifecycle phases](#lifecycle-phases).                                         |
-| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by `bootstrap`. Never in the app's secrets directory.       |
+| Its Pangolin sites     | `<app>-previews`, `<app>-long-lived`                     | Newt sites, by niceId and name. The agent makes them: see [Each app's Pangolin sites](#each-apps-pangolin-sites).                 |
+| Its Newts' settings    | `newts/<app>-previews.env`, `newts/<app>-long-lived.env` | Each Newt's `PANGOLIN_ENDPOINT`, `NEWT_ID` and `NEWT_SECRET`, written by the agent. Never in the app's secrets directory.         |
 
 The agent keeps each app's `<app>-newts` project up itself, on every loop,
-before it looks at the app: it is rendered from the app's line in the list and
-the subnets the agent picked for it, never from the app's repo. If it can't be
-brought up, an env file missing say, the agent logs why once and that app's
-deploys wait. A Newt is recreated when its settings change, so a new secret
-from `bootstrap` takes effect on the next loop.
+before it looks at the app, once it has found or made the app's sites: it is
+rendered from the app's line in the list and the subnets the agent picked for
+it, never from the app's repo. If it can't be brought up, the agent logs why
+once and that app's deploys wait. A Newt is recreated when its settings
+change, so a re-keyed site's new secret takes effect on the same loop.
+
+### Each app's Pangolin sites
+
+Each app has two Newt sites in Pangolin, `<app>-previews` for its Previews and
+`<app>-long-lived` for its long-lived installations, each served by one of its
+Newts. The agent makes them through Pangolin's Integration API (BAN-121). The
+sites' niceIds are the record: on every loop, before it brings up
+`<app>-newts`, the agent finds each site by its niceId, and makes it when it
+is missing. Pangolin gives out a Newt's secret only when the site is made, so
+the Newt's env file in `newts/` is the only copy, and it heals itself:
+
+- **A site that is missing**, a new app's or one deleted by hand, is made, and
+  its Newt's file written anew.
+- **A site whose file is missing, or holds another Newt's ID,** is re-keyed
+  with a new secret the agent chooses, which disconnects any Newt still on the
+  old one, and its file is written. The file is written aside first, so a file
+  that can't be written never costs the running Newt its secret.
+- **A file with another endpoint** than `NEWT_ENDPOINT` in `agent.env` is
+  rewritten, keeping its Newt's ID and secret.
+
+Nothing hand-made is adopted or special-cased: a site of the right niceId is
+the app's, whoever made it. A site of the right niceId that isn't a Newt site,
+or has no Newt, is refused, and the app waits until it is deleted. When
+Pangolin or a file fails, the agent logs why once and that app's deploys wait.
+
+Each long-lived installation also gets its resource from the agent: an HTTP
+resource at the environment's `host`, on the app's long-lived site, with SSO
+off (the app's own sign-in is the gate), targeting
+`<app>-<environment>-<route.service>-1` on `route.port`. It is made when it is
+missing, on every loop, whether or not the installation runs yet. It is never
+deleted when an environment leaves the config: only the app's teardown removes
+it. A resource at the host is the agent's when it targets the app's long-lived
+site. When a resource the agent doesn't own holds the host, the agent logs it
+once, and that installation waits, untouched, until the host is free. So does
+an installation whose resource couldn't be made this loop.
 
 Docker hands out addresses on each network from its upper half only (on a
 `/26` such as `172.31.255.192/26`, from `172.31.255.224/27`), so no container
@@ -185,7 +221,10 @@ What keeps the apps apart:
   has no way out, to another app or anywhere else.
 - Pangolin routes to a container by name, through the Newt of the site the
   resource is on. The agent makes an app's Previews' resources only on the
-  app's own Previews site, whose Newt is only on the app's Previews network.
+  app's own Previews site, whose Newt is only on the app's Previews network,
+  and its installations' only on its own long-lived site, whose Newt is only
+  on its long-lived network. Of the org's sites it touches only its apps'
+  own, by their niceIds.
 - The agent joins none of them: it runs `docker compose exec` instead.
 - An app's lifecycle phases read only its own directory, `app-secrets/<app>`,
   which holds none of the agent's secrets and no Newt's.

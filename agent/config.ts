@@ -9,15 +9,19 @@ import { type AppEntry, AppConfigError, parseAppList } from "./app-config";
 // is written by `bootstrap`, outside the clone. Each app's own secrets (its
 // firstBoot's Email and Password, say) are files in its own directory,
 // `app-secrets/<name>`, and its Newts' settings are `newts/<name>-….env`,
-// which no app's lifecycle phase can read (BAN-113). Everything else about an app comes
-// from its deploy config, on its `main` (app-config.ts).
+// which the agent writes itself (sites.ts, BAN-121) and no app's lifecycle
+// phase can read (BAN-113). Everything else about an app comes from its
+// deploy config, on its `main` (app-config.ts).
 
 const SECRETS_DIR = (process.env.SECRETS_DIR ?? "/run/secrets").replace(/\/+$/, "");
 
 /** Each app's secrets directory is a directory of its own under this one. */
 export const APP_SECRETS_DIR = join(SECRETS_DIR, "app-secrets");
 
-/** The env files of every app's Newts: see newts.ts. Never under an app's secrets directory. */
+/**
+ * The env files of every app's Newts, which the agent writes: see sites.ts
+ * and newts.ts. Never under an app's secrets directory.
+ */
 export const NEWTS_DIR = join(SECRETS_DIR, "newts");
 
 export class ConfigError extends Error {
@@ -116,10 +120,28 @@ export function gitHubAppId(env: Record<string, string | undefined> = process.en
   return value;
 }
 
-/** The Pangolin org. Each app's Previews site is its line in the list of apps. */
+/** The Pangolin org. The agent makes each app's sites in it (sites.ts). */
 export function pangolinSettings() {
   return {
     apiUrl: requiredEnv("PANGOLIN_API_URL"),
     orgId: requiredEnv("PANGOLIN_ORG_ID"),
   };
+}
+
+/**
+ * The PANGOLIN_ENDPOINT every app's Newts reach Pangolin at (NEWT_ENDPOINT,
+ * from agent.env), read on start. An http(s) URL with nothing Compose would
+ * misread in a Newt's env file.
+ */
+export function newtEndpoint(env: Record<string, string | undefined> = process.env): string {
+  const value = env.NEWT_ENDPOINT?.trim();
+  if (value === undefined || value === "") {
+    throw new ConfigError("NEWT_ENDPOINT is not set. Run bootstrap.");
+  }
+  if (!/^https?:\/\/[^\s"'`$\\]+$/.test(value)) {
+    throw new ConfigError(
+      `NEWT_ENDPOINT is ${JSON.stringify(value)}, not an http(s) URL with no spaces, quotes or $. Run bootstrap.`,
+    );
+  }
+  return value;
 }

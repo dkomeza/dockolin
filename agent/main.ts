@@ -16,6 +16,7 @@ import {
   ConfigError,
   gitHubAppId,
   NEWTS_DIR,
+  newtEndpoint,
   pangolinSettings,
   readAppSecret,
   readApps,
@@ -31,7 +32,8 @@ import { HELPER, removeFinishedHelper, runHelper, START_WAIT_MS } from "./helper
 import { appLoader } from "./load";
 import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
-import { type LongLivedAction, planLongLivedParts } from "./long-lived-planner";
+import { type LongLivedAction, planLongLivedParts, withoutWaiting } from "./long-lived-planner";
+import { LogOnce, placeLongLivedResources } from "./long-lived-resources";
 import { keyOf, shortSha } from "./naming";
 import { ensureNewts, loopNetworks, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
@@ -46,6 +48,7 @@ import {
   planParts,
 } from "./planner";
 import { updateDecision } from "./self-update";
+import { ensureSites, type EnsuredSites } from "./sites";
 import {
   planSlugParts,
   type SlugAction,
@@ -67,9 +70,11 @@ const SLEEP_MS = 30_000;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
-  /** Each app, with its own Previews site's numeric ID. */
-  apps: { entry: AppEntry; github: GitHub; siteId: number }[];
-  previews: Pangolin;
+  apps: { entry: AppEntry; github: GitHub }[];
+  /** The org's Pangolin: each app's sites, and its Previews' and installations' resources. */
+  pangolin: Pangolin;
+  /** The PANGOLIN_ENDPOINT every app's Newts reach Pangolin at. */
+  newtEndpoint: string;
   /** An installation token for the agent repo, which its clone fetches with. */
   agentToken: () => Promise<string>;
 };
@@ -87,19 +92,17 @@ async function start(): Promise<Settings> {
       appId,
       privateKey: () => readSecret(SECRETS.githubAppKey),
     });
-    const previews = pangolin({
+    const org = pangolin({
       ...pangolinSettings(),
       apiKey: readSecret(SECRETS.pangolinApiKey),
     });
-    // Each app's own site, so its Previews' resources are made there and
-    // nowhere else. A site the org lacks stops the start, as a bad list does.
+    const endpoint = newtEndpoint();
+    // Each app's sites are found or made on every loop (sites.ts), so one
+    // deleted by hand comes back.
     const apps: Settings["apps"] = [];
     for (const entry of entries) {
-      const siteId = await previews.siteId(entry.previewsSite);
-      apps.push({ entry, github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)), siteId });
-      console.log(
-        `${entry.name}: watching ${entry.repo}, routing its Previews through Pangolin site ${entry.previewsSite} (${siteId}), with its secrets in ${entry.secretsDir}`,
-      );
+      apps.push({ entry, github: gitHub(entry.repo, () => tokens.tokenFor(entry.repo)) });
+      console.log(`${entry.name}: watching ${entry.repo}, with its secrets in ${entry.secretsDir}`);
     }
     // The helper whose `up` started this agent may still be finishing it.
     const leftover = await removeFinishedHelper(START_WAIT_MS).catch((error: unknown) => {
@@ -110,7 +113,12 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return { apps, previews, agentToken: () => tokens.tokenFor(clone.AGENT_REPO) };
+    return {
+      apps,
+      pangolin: org,
+      newtEndpoint: endpoint,
+      agentToken: () => tokens.tokenFor(clone.AGENT_REPO),
+    };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -167,23 +175,24 @@ const loader = appLoader();
 const turns = new Map<string, Pool>();
 let appTurn = 0;
 
-/** The refusals already logged, so each is logged once while it lasts. */
-let refusedBefore = new Set<string>();
+/** The refusals, each logged once while it lasts. */
+const refusals = new LogOnce((line) => console.error(line));
 
 /** One app this loop: its config, its GitHub adapter, and what its actions act through. */
 type Context = {
   app: App;
   github: GitHub;
-  previews: Pangolin;
-  /** The app's own Previews site. */
-  siteId: number;
+  pangolin: Pangolin;
+  /** The app's own sites' numeric IDs, as this loop found or made them. */
+  siteIds: EnsuredSites["siteIds"];
   now: Date;
 };
 
 async function reconcile(settings: Settings, loop: number): Promise<void> {
-  const { previews } = settings;
+  const { pangolin: org } = settings;
   const loaded: Context[] = [];
-  const refused = new Set<string>();
+  // What the last loop refused is what this loop's refusals are checked against.
+  refusals.next();
   const now = new Date();
   // Every app's subnets come from the networks on the server (BAN-120): its
   // own, read back, or a new block clear of all of them and of the blocks
@@ -193,13 +202,25 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     ensureNewts: (entry) => ensureNewts(entry, NEWTS_DIR),
     log: (line) => console.log(line),
   });
-  for (const { entry, github, siteId } of settings.apps) {
-    // The app's networks and Newts first: its Previews and installations
-    // join those networks, and Pangolin routes to them through those Newts.
+  for (const { entry, github } of settings.apps) {
+    // The app's sites, then its networks and Newts: its Previews and
+    // installations join those networks, and Pangolin routes to them through
+    // those Newts, each of which serves one of the sites with the settings
+    // the sites gave it.
+    const sites = await ensureSites(entry.name, {
+      pangolin: org,
+      dir: NEWTS_DIR,
+      endpoint: settings.newtEndpoint,
+    }).catch((error: unknown) => errorText(error));
+    if (typeof sites === "string") {
+      const message = `${entry.name}: couldn't find or make its Pangolin sites, so its deploys wait: ${sites}`;
+      refusals.note(message);
+      continue;
+    }
+    for (const line of sites.done) console.log(`${entry.name}: ${line}`);
     const networks = await networksOf(entry.name);
     if ("waits" in networks) {
-      refused.add(networks.waits);
-      if (!refusedBefore.has(networks.waits)) console.error(networks.waits);
+      refusals.note(networks.waits);
       continue;
     }
     const app = await loader.load({ ...entry, subnets: networks.subnets }, github);
@@ -212,8 +233,9 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     let why: string | undefined;
     if (clash !== undefined) {
       why = `its domain ${app.config.domain} overlaps ${clash.app.name}'s ${clash.app.config.domain}`;
-    } else if (app.config.previews !== undefined) {
-      const domain = await previews.domainId(app.config.domain).catch((error: unknown) => {
+    } else {
+      // Every Preview's and installation's resource is at a host of the app's domain.
+      const domain = await org.domainId(app.config.domain).catch((error: unknown) => {
         // Pangolin's, not the config's: the app waits this loop only.
         console.error(
           `${app.name}: couldn't ask Pangolin for its domain, so its deploys wait: ${errorText(error)}`,
@@ -221,28 +243,47 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
         return null;
       });
       if (domain === null) continue;
-      if (domain === undefined)
-        why = `Pangolin has no domain ${app.config.domain} for its Previews`;
+      if (domain === undefined) why = `Pangolin has no domain ${app.config.domain}`;
     }
     if (why !== undefined) {
       const message = `${app.name}: the deploy config at main ${shortSha(app.commit)} can't be deployed, so nothing of ${app.repo} is: ${why}`;
-      refused.add(message);
-      if (!refusedBefore.has(message)) console.error(message);
+      refusals.note(message);
       continue;
     }
-    loaded.push({ app, github, previews, siteId, now });
+    loaded.push({ app, github, pangolin: org, siteIds: sites.siteIds, now });
   }
-  refusedBefore = refused;
 
-  // Pangolin serves every app's Previews, so failing it fails the loop.
-  const resources = loaded.some(({ app }) => app.config.previews !== undefined)
-    ? await previews.resources()
-    : [];
+  // Pangolin serves every app's Previews and installations, so failing it
+  // fails the loop.
+  const resources = loaded.length > 0 ? await org.resources() : [];
+  // Each installation's resource, made when it is missing. One that isn't
+  // in place by now waits this loop, untouched.
+  const waiting = new Map<string, Set<string>>();
+  for (const { app, siteIds } of loaded) {
+    const placed = await placeLongLivedResources({
+      app: {
+        names: app.names,
+        route: app.config.route,
+        environments: app.config.longLived?.environments ?? [],
+      },
+      siteId: siteIds.longLived,
+      resources,
+      createLongLived: (routed, environment, orphans) =>
+        org.createLongLived(routed, environment, orphans),
+    });
+    for (const line of placed.made) console.log(line);
+    for (const line of placed.failed) console.error(line);
+    for (const line of placed.held) refusals.note(line);
+    waiting.set(app.name, placed.waiting);
+  }
+
   const full = isFullReadLoop(loop);
   const plans: { app: string; plan: AppPlan }[] = [];
   for (const context of loaded) {
     // Docker failing for one app fails only that app's loop.
-    const plan = await orSkip(context.app.name, () => planApp(context, resources, full));
+    const plan = await orSkip(context.app.name, () =>
+      planApp(context, resources, full, waiting.get(context.app.name) ?? new Set()),
+    );
     if (plan !== undefined) plans.push({ app: context.app.name, plan });
   }
 
@@ -269,8 +310,9 @@ async function planApp(
   context: Context,
   resources: PangolinResource[],
   full: boolean,
+  waiting: ReadonlySet<string>,
 ): Promise<AppPlan> {
-  const { app, github, siteId, now } = context;
+  const { app, github, siteIds, now } = context;
   const { config, names } = app;
   const name = app.name;
   // The Deployments are read only as far back as the open PRs and the Docker
@@ -311,7 +353,7 @@ async function planApp(
           ),
         ),
   ]);
-  const shared = { resources, siteId, now };
+  const shared = { resources, siteId: siteIds.previews, now };
   const images = { images: imagesOf(app), projectName: names.projectName };
   const routed = config.route.service;
 
@@ -352,22 +394,26 @@ async function planApp(
     slugPlan = planSlugParts({ ...observed, images: ready, missing });
   }
 
-  // No images to look up: a long-lived Deployment's payload names them.
+  // No images to look up: a long-lived Deployment's payload names them. An
+  // installation whose resource isn't in place waits.
   const longLivedPlan =
     longLived === undefined || longLivedDeployments === undefined
       ? NO_PLAN
-      : planLongLivedParts({
-          app: {
-            environments: longLived.environments.map((environment) => ({
-              name: environment.name,
-              resettable: environment.resettable,
-            })),
-            images: imagesOf(app),
-          },
-          installations,
-          deployments: longLivedDeployments,
-          now,
-        });
+      : withoutWaiting(
+          planLongLivedParts({
+            app: {
+              environments: longLived.environments.map((environment) => ({
+                name: environment.name,
+                resettable: environment.resettable,
+              })),
+              images: imagesOf(app),
+            },
+            installations,
+            deployments: longLivedDeployments,
+            now,
+          }),
+          waiting,
+        );
 
   const ordered = orderPlans(prPlan, slugPlan, turns.get(name) ?? "pr", longLivedPlan);
   turns.set(name, ordered.turn);
@@ -380,14 +426,15 @@ const isSlugAction = (action: AnyAction): action is SlugAction & { app: string }
 const isLongLivedAction = (action: AnyAction): action is LongLivedAction & { app: string } =>
   "pool" in action && action.pool === "long-lived";
 
-const routedOf = ({ app, siteId }: Context): RoutedApp => ({
+/** The app as its Previews' resources need it: on its Previews site. */
+const routedOf = ({ app, siteIds }: Context): RoutedApp => ({
   names: app.names,
   route: app.config.route,
-  siteId,
+  siteId: siteIds.previews,
 });
 
 async function execute(action: Action, context: Context) {
-  const { app, github, previews } = context;
+  const { app, github, pangolin: org } = context;
   switch (action.kind) {
     case "create-deployment": {
       const environment = app.config.previews?.pr?.environment;
@@ -414,7 +461,7 @@ async function execute(action: Action, context: Context) {
       if (action.deploymentId !== undefined) {
         await github.setStatus(action.deploymentId, "inactive", action.description);
       }
-      for (const resourceId of action.resourceIds) await previews.deleteResource(resourceId);
+      for (const resourceId of action.resourceIds) await org.deleteResource(resourceId);
       return teardown(action.project, context);
     }
     case "mark-inactive":
@@ -424,14 +471,14 @@ async function execute(action: Action, context: Context) {
         action.reason === "closed" ? "PR closed" : "superseded by a newer deploy",
       );
     case "create-resource":
-      return previews.createOrKeep(routedOf(context), action.pr);
+      return org.createOrKeep(routedOf(context), action.pr);
     case "delete-resource":
-      return previews.deleteResource(action.resourceId);
+      return org.deleteResource(action.resourceId);
   }
 }
 
 async function executeSlug(action: SlugAction, context: Context) {
-  const { github, previews } = context;
+  const { github, pangolin: org } = context;
   switch (action.kind) {
     case "mark-queued":
       return github.setStatus(
@@ -451,7 +498,7 @@ async function executeSlug(action: SlugAction, context: Context) {
       if (action.deploymentId !== undefined) {
         await github.setStatus(action.deploymentId, "inactive", action.description);
       }
-      for (const resourceId of action.resourceIds) await previews.deleteResource(resourceId);
+      for (const resourceId of action.resourceIds) await org.deleteResource(resourceId);
       if (action.project !== undefined) await teardown(action.project, context);
       return;
     }
@@ -462,9 +509,9 @@ async function executeSlug(action: SlugAction, context: Context) {
     case "mark-failed":
       return github.setStatus(action.deploymentId, "failure", action.description);
     case "create-resource":
-      return previews.createOrKeep(routedOf(context), action.slug);
+      return org.createOrKeep(routedOf(context), action.slug);
     case "delete-resource":
-      return previews.deleteResource(action.resourceId);
+      return org.deleteResource(action.resourceId);
   }
 }
 
@@ -494,7 +541,7 @@ async function teardown(project: DockerProject | SlugProject, context: Context):
 const services = (context: Context): Services => ({
   app: context.app,
   github: context.github,
-  pangolin: { createOrKeep: (key) => context.previews.createOrKeep(routedOf(context), key) },
+  pangolin: { createOrKeep: (key) => context.pangolin.createOrKeep(routedOf(context), key) },
   docker,
   readSecret: (name) => readAppSecret(context.app, name),
   sleep: (ms) => Bun.sleep(ms),

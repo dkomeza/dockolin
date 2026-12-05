@@ -60,8 +60,9 @@ banki's config is the worked example, in [docs/examples/banki](docs/examples/ban
 ## On the server
 
 Which apps the agent deploys is the server's decision, not any app repo's. To
-add one, install the GitHub App on its repo, make its Pangolin sites and Newts,
-write its secrets, and add it to the list of apps: see
+add one, install the GitHub App on its repo, add its domain to Pangolin, write
+its secrets, and add it to the list of apps: the agent makes its Pangolin sites
+and Newts itself. See
 [docs/adding-an-app.md](docs/adding-an-app.md).
 
 ## Docs

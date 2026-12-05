@@ -1,73 +1,160 @@
 import { describe, expect, test } from "bun:test";
 import { names } from "./naming";
 import { pangolin } from "./pangolin";
+import { isRecord } from "./parse";
 
 // The Pangolin adapter against a fake Integration API: each app's Previews
 // get their resources on the app's own Previews site, and on no other
-// (BAN-113).
-
-const SITES: Record<string, number> = { "banki-previews": 7, "pop-previews": 8 };
+// (BAN-113); the agent makes each app's sites, and re-keys them (BAN-121),
+// and each long-lived installation's resource on the app's long-lived site.
 
 type Call = { method: string; path: string; body: unknown };
+type FakeSite = { siteId: number; niceId: string; type: string; newtId: string | null };
 
-const ok = (data: unknown) => Response.json({ data, success: true });
+const ok = (data: unknown, status = 200) => Response.json({ data, success: true }, { status });
 
-/** The fake org's answer to one call: two sites and two domains, and no resources yet. */
-function answer(method: string, path: string): Response {
-  const site = /^\/org\/org\/site\/([^/]+)$/.exec(path)?.[1];
-  if (site !== undefined) {
-    const siteId = SITES[decodeURIComponent(site)];
-    return siteId === undefined
-      ? new Response("no such site", { status: 404 })
-      : ok({ siteId, niceId: site });
-  }
-  if (path.startsWith("/org/org/public-resources")) {
-    return ok({ resources: [], pagination: { total: 0, pageSize: 100 } });
-  }
-  if (path === "/org/org/domains") {
-    return ok({
-      domains: [
-        { baseDomain: "banki.dkomeza.com", domainId: "d-banki" },
-        { baseDomain: "pop.example.com", domainId: "d-pop" },
-      ],
-    });
-  }
-  if (method === "PUT" && path === "/org/org/public-resource") return ok({ resourceId: 42 });
-  return ok({});
-}
+/** The message a promise is rejected with, or undefined when it resolves. */
+const rejection = (promise: Promise<unknown>) =>
+  promise.then(
+    () => undefined,
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
 
-/** The adapter on the fake org, and every call it made. */
-function fakeOrg() {
+/** Pangolin answering a site's create without its Newt's ID or secret. */
+const createdWithoutNewt = () => Promise.resolve(ok({ siteId: 3, niceId: "x" }, 201));
+
+/**
+ * A fake org: two sites and two domains, and no resources yet. A created
+ * site is the next ID, with its Newt's ID and secret made up by the fake, as
+ * Pangolin makes them up.
+ */
+function fakeOrg(options: { resourceTaken?: boolean; targetFails?: boolean } = {}) {
+  const sites = new Map<string, FakeSite>([
+    ["banki-previews", { siteId: 7, niceId: "banki-previews", type: "newt", newtId: "n7" }],
+    ["pop-previews", { siteId: 8, niceId: "pop-previews", type: "newt", newtId: "n8" }],
+  ]);
   const calls: Call[] = [];
+
+  function answer(method: string, path: string, body: unknown): Response {
+    const site = /^\/org\/org\/site\/([^/]+)$/.exec(path)?.[1];
+    if (method === "GET" && site !== undefined) {
+      const found = sites.get(decodeURIComponent(site));
+      return found === undefined
+        ? Response.json(
+            { data: null, success: false, error: true, message: "Site not found", status: 404 },
+            { status: 404 },
+          )
+        : ok({ ...found, name: found.niceId, online: false });
+    }
+    if (method === "PUT" && path === "/org/org/site") {
+      const niceId = isRecord(body) && typeof body.niceId === "string" ? body.niceId : "";
+      if (sites.has(niceId)) return new Response("Nice ID taken", { status: 409 });
+      const created = { siteId: 20 + sites.size, niceId, type: "newt", newtId: `id-${niceId}` };
+      sites.set(niceId, created);
+      return ok({ ...created, name: niceId, secret: `secret-${niceId}` }, 201);
+    }
+    if (method === "POST" && path.startsWith("/re-key/")) return ok({});
+    if (method === "PUT" && /^\/public-resource\/\d+\/target$/.test(path) && options.targetFails) {
+      return new Response("Site not found", { status: 404 });
+    }
+    if (path.startsWith("/org/org/public-resources")) {
+      return ok({ resources: [], pagination: { total: 0, pageSize: 100 } });
+    }
+    if (path === "/org/org/domains") {
+      return ok({
+        domains: [
+          { baseDomain: "banki.dkomeza.com", domainId: "d-banki" },
+          { baseDomain: "pop.example.com", domainId: "d-pop" },
+        ],
+      });
+    }
+    if (method === "PUT" && path === "/org/org/public-resource") {
+      return options.resourceTaken === true
+        ? new Response("Resource with that domain already exists", { status: 409 })
+        : ok({ resourceId: 42 }, 201);
+    }
+    return ok({});
+  }
+
   const fetchFn = (url: string, init: RequestInit) => {
     const parsed = new URL(url);
     const method = init.method ?? "GET";
     const path = `${parsed.pathname.replace(/^\/v1/, "")}${parsed.search}`;
     const body: unknown = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
-    return Promise.resolve(answer(method, path));
+    return Promise.resolve(answer(method, path, body));
   };
   const client = pangolin(
     { apiUrl: "https://api.example.com", apiKey: "k", orgId: "org" },
     fetchFn,
   );
-  return { client, calls };
+  return { client, calls, sites };
 }
 
 const route = { service: "web", port: 8080 };
+const pop = names({ name: "pop", domain: "pop.example.com" });
 
-describe("each app's Previews site", () => {
-  test("is found by its niceId, and a missing one is named", async () => {
+describe("each app's sites", () => {
+  test("are found by their niceId, with their Newt's ID", async () => {
     const { client } = fakeOrg();
 
-    expect(await client.siteId("banki-previews")).toBe(7);
-    expect(await client.siteId("pop-previews")).toBe(8);
-    expect(client.siteId("nope")).rejects.toThrow(`Can't find the Previews site "nope"`);
+    expect(await client.site("banki-previews")).toEqual({
+      siteId: 7,
+      niceId: "banki-previews",
+      type: "newt",
+      newtId: "n7",
+    });
   });
 
+  test("are missing, not an error, when the org has no site of that niceId", async () => {
+    const { client } = fakeOrg();
+
+    expect(await client.site("pop-long-lived")).toBeUndefined();
+  });
+
+  test("are made as Newt sites, named and niceId'd alike, with nothing else in the body", async () => {
+    const { client, calls } = fakeOrg();
+
+    const made = await client.createSite("pop-long-lived");
+
+    expect(calls.at(-1)).toEqual({
+      method: "PUT",
+      path: "/org/org/site",
+      body: { name: "pop-long-lived", niceId: "pop-long-lived", type: "newt" },
+    });
+    // The only answer that ever holds the Newt's secret.
+    expect(made).toEqual({
+      siteId: 22,
+      newtId: "id-pop-long-lived",
+      secret: "secret-pop-long-lived",
+    });
+  });
+
+  test("refuse a create answer without the Newt's ID or secret", async () => {
+    const client = pangolin(
+      { apiUrl: "https://api.example.com", apiKey: "k", orgId: "org" },
+      createdWithoutNewt,
+    );
+
+    expect(await rejection(client.createSite("x"))).toContain("newtId");
+  });
+
+  test("are re-keyed with a secret the agent chooses, disconnecting the Newt that had the old one", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.reKeySite(7, "a-new-secret");
+
+    expect(calls.at(-1)).toEqual({
+      method: "POST",
+      path: "/re-key/7/regenerate-site-secret",
+      body: { type: "newt", secret: "a-new-secret", disconnect: true },
+    });
+  });
+});
+
+describe("each app's Previews site", () => {
   test("is the only site an app's Preview's resource targets", async () => {
     const { client, calls } = fakeOrg();
-    const pop = names({ name: "pop", domain: "pop.example.com" });
 
     await client.createOrKeep({ names: pop, route, siteId: 8 }, 12);
 
@@ -83,5 +170,80 @@ describe("each app's Previews site", () => {
       port: 8080,
       method: "http",
     });
+  });
+});
+
+describe("a long-lived installation's resource", () => {
+  const app = { names: pop, route, siteId: 9 };
+
+  test("is HTTP at its host, with SSO off, targeting its routed container on the app's long-lived site", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createLongLived(app, { name: "edge", host: "edge.pop.example.com" }, []);
+
+    expect(calls.filter((call) => call.method !== "GET")).toEqual([
+      {
+        method: "PUT",
+        path: "/org/org/public-resource",
+        body: { name: "pop-edge", mode: "http", domainId: "d-pop", subdomain: "edge" },
+      },
+      { method: "POST", path: "/public-resource/42", body: { sso: false } },
+      {
+        method: "PUT",
+        path: "/public-resource/42/target",
+        body: { siteId: 9, ip: "pop-edge-web-1", port: 8080, method: "http" },
+      },
+    ]);
+  });
+
+  test("at the app's domain itself has no subdomain, which Pangolin takes as the domain's apex", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createLongLived(app, { name: "production", host: "pop.example.com" }, []);
+
+    expect(calls.find((call) => call.path === "/org/org/public-resource")?.body).toEqual({
+      name: "pop-production",
+      mode: "http",
+      domainId: "d-pop",
+    });
+  });
+
+  test("replaces an orphan an earlier, cut-short create left at its host", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.createLongLived(app, { name: "edge", host: "edge.pop.example.com" }, [31]);
+
+    expect(calls.filter((call) => call.method !== "GET").map((call) => call.method)).toEqual([
+      "DELETE",
+      "PUT",
+      "POST",
+      "PUT",
+    ]);
+    expect(calls.find((call) => call.method === "DELETE")?.path).toBe("/public-resource/31");
+  });
+
+  test("is deleted again when it can't be finished, so no half-made resource holds the host", async () => {
+    const { client, calls } = fakeOrg({ targetFails: true });
+
+    const failed = await rejection(
+      client.createLongLived(app, { name: "edge", host: "edge.pop.example.com" }, []),
+    );
+
+    expect(failed).toContain("HTTP 404");
+    expect(calls.map((call) => `${call.method} ${call.path}`).slice(-3)).toEqual([
+      "POST /public-resource/42",
+      "PUT /public-resource/42/target",
+      "DELETE /public-resource/42",
+    ]);
+  });
+
+  test("says when another org's resource holds its host", async () => {
+    const { client } = fakeOrg({ resourceTaken: true });
+
+    expect(
+      await rejection(
+        client.createLongLived(app, { name: "edge", host: "edge.pop.example.com" }, []),
+      ),
+    ).toContain("edge.pop.example.com is taken by a Pangolin resource the agent doesn't own");
   });
 });
