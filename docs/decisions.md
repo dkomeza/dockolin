@@ -68,7 +68,11 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   whose settings were lost. The sites' niceIds are the record, as the networks
   are for the subnets. It also makes each long-lived installation's resource,
   which was made by hand. Only the app's domain, DNS and certificates stay
-  manual ([deploy-config.md](deploy-config.md#each-apps-pangolin-sites)).
+  manual ([deploy-config.md](deploy-config.md#each-apps-pangolin-sites)). To
+  write `newts/`, the host user's directory, the agent keeps `DAC_OVERRIDE`
+  besides `DAC_READ_SEARCH`: the Docker socket already gives it the host's
+  root power, and every other mount is read-only or root's own, so it
+  reaches nothing more.
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

@@ -76,12 +76,14 @@ services:
         source: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newts
         target: /run/secrets/newts
         bind: { create_host_path: false }
-    # Root, for the socket. Of root's powers it keeps only reading files it
-    # doesn't own, since the secrets are the host user's, mode 0600, and
-    # writing them, for newts/, the host user's 0700 directory, where it
-    # writes each app's Newts' settings. Every other mount is read-only or
-    # root's own, so that reaches nothing else: the clone's volume is root's,
-    # so git needs nothing more.
+    # Root, for the socket, which already gives it the host's root power
+    # through the daemon. Of root's own powers it keeps only two:
+    # DAC_READ_SEARCH, to read the secrets, the host user's files, mode
+    # 0600; and DAC_OVERRIDE, to write each app's Newts' settings in newts/,
+    # the host user's 0700 directory (BAN-121). Every other mount is
+    # read-only (app-secrets/) or root's own (the socket, and the clone's
+    # volume, so git needs nothing more), and the rest of its filesystem is
+    # read-only: DAC_OVERRIDE reaches nothing but newts/.
     cap_drop: [ALL]
     cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE]
     # Its own network, for GitHub, GHCR and Pangolin. Never an app's

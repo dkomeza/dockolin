@@ -110,9 +110,11 @@ The agent makes everything else in Pangolin (BAN-121):
 - **A resource for each long-lived installation**: an HTTP resource at the
   installation's `host`, on the long-lived site, with SSO off, targeting
   `http`, the container `<app>-<environment>-<service>-1` (such as
-  `pop-edge-web-1`) and the route's port. When a resource the agent didn't
-  make already holds the host, the agent logs it and the installation waits:
-  delete that resource, and the agent makes its own on the next loop.
+  `pop-edge-web-1`) and the route's port. A resource at the host on the
+  app's long-lived site is taken as the agent's, whoever made it. One at the
+  host on any other site (or in another org) makes the installation wait, and
+  the agent logs it: delete that resource, and the agent makes its own on the
+  next loop.
 
 Never reuse a site or a Newt of another app's, or the homelab's.
 
