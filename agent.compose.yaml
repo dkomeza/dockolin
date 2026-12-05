@@ -12,7 +12,8 @@
 # See docs/adding-an-app.md. No service publishes a host port.
 #
 # Each app's networks and Newts aren't here: the agent keeps them up itself,
-# as the project `<app>-newts`, for every app in the list (BAN-113).
+# as the project `<app>-newts`, for every app (BAN-113). The apps are the
+# repos the GitHub App is installed on (BAN-119): nothing here lists them.
 
 name: banki-preview
 
@@ -46,12 +47,11 @@ services:
     # not secret. Each app's limits are in its own deploy config, on its
     # main, and the agent makes its Pangolin sites itself.
     env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/agent.env
-    # Files under /run/secrets, so none of them is in its environment in
-    # `docker inspect`: the agent's own and the list of apps it deploys.
+    # Files under /run/secrets, so neither is in its environment in
+    # `docker inspect`.
     secrets:
       - github-app-key
       - pangolin-api-key
-      - apps
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -105,6 +105,3 @@ secrets:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/github-app-key
   pangolin-api-key:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/pangolin-api-key
-  # The apps the agent deploys (docs/deploy-config.md), written by bootstrap.
-  apps:
-    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/apps
