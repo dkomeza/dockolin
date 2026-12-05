@@ -1,12 +1,5 @@
 import type { App, EntryWithSubnets } from "./app";
-import {
-  AppConfigError,
-  DEPLOY_CONFIG_PATH,
-  type DeployConfig,
-  parseDeployConfig,
-  PHASES,
-  type Phases,
-} from "./app-config";
+import { AppConfigError, type DeployConfig, PHASES, type Phases } from "./app-config";
 import { noDigests, previewInjection, previewVariables } from "./docker";
 import { longLivedInjection, longLivedVariables } from "./long-lived-docker";
 import { names, shortSha } from "./naming";
@@ -21,11 +14,11 @@ import {
   type TemplateKind,
 } from "./template";
 
-// Reads one app's deploy config and templates from its `main` (BAN-109).
-// Every loop asks GitHub where `main` is, then reads the config and both
-// templates at that one commit, so a loop never mixes two versions. They are
-// read again only when `main` moves, or the app's subnets change: an app's
-// result, good or not, is kept for its commit and subnets.
+// Reads one app's templates from its `main` (BAN-109), at the commit its
+// deploy config was read at (installed.ts, BAN-119), so a loop never mixes
+// two versions. They are read again only when `main` moves, or the app's
+// subnets change: an app's result, good or not, is kept for its commit and
+// subnets.
 
 /** Where an app's files come from: its GitHub adapter in the agent, a fake in tests. */
 export type AppSource = {
@@ -44,15 +37,18 @@ export type CheckRender = (
 const SAMPLE_SHA = "0".repeat(40);
 const SAMPLE_DATE = new Date(0);
 
+/** An app's deploy config, as `main` had it at `commit`. */
+export type ConfigAt = { commit: string; config: DeployConfig };
+
 /**
- * The app at `commit`: its config and templates, read and checked, and its
- * Previews and installations checked to fit its networks' subnets. Throws an
- * {@link AppConfigError} saying what is wrong when any of them is missing or
- * refused.
+ * The app at `commit`: its templates, read and checked against its config,
+ * and its Previews and installations checked to fit its networks' subnets.
+ * Throws an {@link AppConfigError} saying what is wrong when a template is
+ * missing or refused.
  */
 export async function loadAt(
   entry: EntryWithSubnets,
-  commit: string,
+  { commit, config }: ConfigAt,
   source: AppSource,
   checkRender: CheckRender = render,
 ): Promise<App> {
@@ -63,7 +59,6 @@ export async function loadAt(
     }
     return text;
   };
-  const config = parseDeployConfig(await read(DEPLOY_CONFIG_PATH));
   const built = Object.keys(config.services);
   const longLivedHosts = (config.longLived?.environments ?? [])
     .map((environment) => environment.host)
@@ -205,39 +200,36 @@ const subnetsKey = ({ subnets }: EntryWithSubnets) => `${subnets.previews} ${sub
 
 /**
  * Loads apps, each read again only when its `main` moves or its subnets
- * change, and logs a config's error once per commit and subnets, not every
- * loop.
+ * change, and logs a template's refusal once per commit and subnets, not
+ * every loop.
  */
 export function appLoader(checkRender: CheckRender = render) {
   const loaded = new Map<string, Loaded>();
   return {
     /**
-     * The app as `main` has it now, or undefined when it can't be deployed
-     * this loop: its config is refused (logged once per commit and subnets), or GitHub
-     * couldn't be read (logged every time, and tried again next loop).
+     * The app as `main` has it at `found.commit`, or undefined when it can't
+     * be deployed this loop: a template is refused (logged once per commit
+     * and subnets), or GitHub couldn't be read (logged every time, and tried
+     * again next loop).
      */
-    async load(entry: EntryWithSubnets, source: AppSource): Promise<App | undefined> {
-      let commit: string;
-      try {
-        commit = await source.mainCommit();
-      } catch (error) {
-        console.error(
-          `${entry.name}: couldn't read ${entry.repo}'s main, so its deploys wait: ${errorText(error)}`,
-        );
-        return undefined;
-      }
+    async load(
+      entry: EntryWithSubnets,
+      found: ConfigAt,
+      source: AppSource,
+    ): Promise<App | undefined> {
+      const { commit } = found;
       const previous = loaded.get(entry.name);
       if (previous?.commit === commit && previous.subnets === subnetsKey(entry)) {
         return previous.result instanceof AppConfigError ? undefined : previous.result;
       }
       let result: App | AppConfigError;
       try {
-        result = await loadAt(entry, commit, source, checkRender);
+        result = await loadAt(entry, found, source, checkRender);
       } catch (error) {
         if (!(error instanceof AppConfigError)) {
           // GitHub or Docker failed, not the config: tried again next loop.
           console.error(
-            `${entry.name}: couldn't read its deploy config at main ${shortSha(commit)}, so its deploys wait: ${errorText(error)}`,
+            `${entry.name}: couldn't read its templates at main ${shortSha(commit)}, so its deploys wait: ${errorText(error)}`,
           );
           return undefined;
         }

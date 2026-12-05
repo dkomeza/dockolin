@@ -5,7 +5,8 @@ import { ownedSlugResources } from "./slug-planner";
 
 // The Pangolin adapter, on the Integration API (`/v1`, Community edition),
 // with the org API key: each app's two sites (sites.ts) and its Previews' and
-// long-lived installations' resources. Every response is wrapped as
+// long-lived installations' resources, and their deletion when the app is
+// torn down (teardown.ts). Every response is wrapped as
 // `{ data, success, error, message, status }`.
 
 const TIMEOUT_MS = 30_000;
@@ -137,6 +138,20 @@ export function pangolin(
     });
   }
 
+  /**
+   * Deletes the site `siteId` (BAN-119), already gone counting as deleted.
+   * Its resources aren't deleted with it: `deleteResources=true` is refused
+   * to an API key, so the caller deletes its own first.
+   */
+  async function deleteSite(siteId: number): Promise<void> {
+    try {
+      await call("DELETE", `/site/${siteId}`);
+    } catch (error) {
+      if (error instanceof PangolinError && error.status === 404) return;
+      throw error;
+    }
+  }
+
   const domainIds = new Map<string, string>();
 
   /** The ID of the org's domain `baseDomain`, or undefined when the org has none such. */
@@ -249,6 +264,7 @@ export function pangolin(
     site,
     createSite,
     reKeySite,
+    deleteSite,
 
     domainId,
 

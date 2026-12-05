@@ -1,22 +1,20 @@
 import { isRecord } from "./parse";
 
-// What the agent knows of an app (BAN-109). Two halves, from two places:
+// What the agent knows of an app (BAN-109). Its repo is one the agent's
+// GitHub App is installed on (installed.ts, BAN-119): the App is private, so
+// only its owner can install it on a repo, and the installation is the list
+// of apps. Everything else comes from the app's deploy config,
+// `.dockolin/deploy.yaml` on its `main`, with its Compose templates beside
+// it, read on every loop. A PR branch's copy is never read, so a PR can't
+// change how it is deployed. The app's name is its config's `name`, or its
+// repo's name: two apps that claim one name are both refused (installed.ts),
+// so no app's repo can take over another's containers.
 //
-// - The server's list of apps (`apps`, written by `bootstrap`): each app's
-//   name and its repo. Only whoever runs the server writes it, so the name
-//   every Docker object, label and Pangolin site of the app carries can't be
-//   claimed by another app's repo (BAN-113). Its networks' subnets and its
-//   Pangolin sites aren't listed: the agent picks the subnets (subnets.ts,
-//   BAN-120) and makes the sites (sites.ts, BAN-121).
-// - The app's deploy config, `.dockolin/deploy.yaml` on its `main`, with its
-//   Compose templates beside it: everything else, read on every loop. A PR
-//   branch's copy is never read, so a PR can't change how it is deployed.
-//
-// Both are checked here, field by field. Anything unexpected, an unknown key
-// included, is refused with the path of what is wrong, so a typo fails loudly
-// instead of being ignored.
+// The config is checked here, field by field. Anything unexpected, an
+// unknown key included, is refused with the path of what is wrong, so a typo
+// fails loudly instead of being ignored.
 
-/** A deploy config or app list that can't be used; the message says where and why. */
+/** A deploy config that can't be used; the message says where and why. */
 export class AppConfigError extends Error {
   override name = "AppConfigError";
 }
@@ -31,9 +29,9 @@ export const DEFAULT_TEMPLATES = {
 } as const;
 
 // ---------------------------------------------------------------------------
-// The server's list of apps.
+// An app.
 
-/** One line of the server's list of apps. */
+/** An app the agent deploys: its name, its repo and its secrets directory. */
 export type AppEntry = {
   /** The app's name, which every project, network, volume and label of it starts with. */
   name: string;
@@ -47,80 +45,31 @@ export type AppEntry = {
 };
 
 /**
- * Lowercase letters and digits, from a letter: no hyphen, so one app's
- * `<name>-` prefix is never the start of another's (`a-slug-x` would be both
- * app `a`'s Slug Preview `slug-x` and app `a-slug`'s `x`), and no dot, so its
- * `<name>.` label prefix is its own.
+ * Lowercase letters and digits, from a letter, at most 30: no hyphen, so one
+ * app's `<name>-` prefix is never the start of another's (`a-slug-x` would
+ * be both app `a`'s Slug Preview `slug-x` and app `a-slug`'s `x`), and no
+ * dot, so its `<name>.` label prefix is its own.
  */
-const APP_NAME = /^[a-z][a-z0-9]{0,29}$/;
-const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+export const APP_NAME = /^[a-z][a-z0-9]{0,29}$/;
 
-/** Where the agent finds each app's secrets directory, by default: see agent.compose.yaml. */
-export const APP_SECRETS_ROOT = "/run/secrets/app-secrets";
+/** A GitHub repo, `owner/name`. */
+export const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 
-const LIST_FORMAT = "<name> <owner/repo>";
-
-/** What a line of an older format listed that the agent now makes itself, by its number of fields. */
-const DROPPED: Record<number, { what: string; fields: string }> = {
-  // Before BAN-121, each app's Previews site.
-  3: {
-    what: "an app's Previews site isn't listed any more, since the agent makes its sites",
-    fields: "the last field",
-  },
-  // Before BAN-120, its two subnets too.
-  5: {
-    what: "an app's Previews site and subnets aren't listed any more, since the agent makes them",
-    fields: "the last three fields",
-  },
-};
+const APP_NAME_SHAPE = "1 to 30 lowercase letters and digits, from a letter, with no hyphen";
 
 /**
- * The server's list of apps: one app per line, `<name> <owner/repo>`,
- * separated by spaces. Blank lines and `#` comments are skipped. Names and
- * repos must each be unique. Each app's secrets directory is
- * `<secretsRoot>/<name>`.
+ * The app's name: its config's `name`, or else its repo's name, lowercased.
+ * A repo name that isn't an app's name is refused, saying to set `name`.
  */
-export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppEntry[] {
-  const apps: AppEntry[] = [];
-  const root = secretsRoot.replace(/\/+$/, "");
-  for (const [index, raw] of text.split("\n").entries()) {
-    const line = raw.replace(/#.*$/, "").trim();
-    if (line === "") continue;
-    const where = `apps line ${index + 1}`;
-    const fields = line.split(/\s+/);
-    // The list before BAN-113 named each app's secrets directory and networks.
-    if ((fields.length === 3 || fields.length === 4) && fields[2]?.startsWith("/")) {
-      throw new AppConfigError(
-        `${where}: an app's secrets directory and networks aren't listed any more, since each app has its own: expected "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
-      );
-    }
-    const dropped = DROPPED[fields.length];
-    if (dropped !== undefined) {
-      throw new AppConfigError(
-        `${where}: ${dropped.what}: drop ${dropped.fields}, to "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
-      );
-    }
-    if (fields.length !== 2) {
-      throw new AppConfigError(`${where}: expected "${LIST_FORMAT}", got ${JSON.stringify(line)}`);
-    }
-    const [name = "", repo = ""] = fields;
-    if (!APP_NAME.test(name)) {
-      throw new AppConfigError(
-        `${where}: the name ${JSON.stringify(name)} isn't lowercase letters and digits from a letter`,
-      );
-    }
-    if (!REPO.test(repo)) {
-      throw new AppConfigError(`${where}: ${JSON.stringify(repo)} isn't an owner/name repo`);
-    }
-    if (apps.some((app) => app.name === name)) {
-      throw new AppConfigError(`${where}: the name ${name} is taken by an earlier line`);
-    }
-    if (apps.some((app) => app.repo.toLowerCase() === repo.toLowerCase())) {
-      throw new AppConfigError(`${where}: ${repo} is listed twice`);
-    }
-    apps.push({ name, repo, secretsDir: `${root}/${name}` });
+export function appNameOf(config: Pick<DeployConfig, "name">, repo: string): string {
+  if (config.name !== undefined) return config.name;
+  const fromRepo = (repo.split("/")[1] ?? "").toLowerCase();
+  if (!APP_NAME.test(fromRepo)) {
+    throw new AppConfigError(
+      `the repo's name ${JSON.stringify(fromRepo)} isn't an app's name (${APP_NAME_SHAPE}): set name in ${DEPLOY_CONFIG_PATH}`,
+    );
   }
-  return apps;
+  return fromRepo;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +176,8 @@ export type LongLivedConfig = {
 };
 
 export type DeployConfig = {
+  /** The app's name, when it isn't its repo's: see {@link appNameOf}. */
+  name: string | undefined;
   /** Previews live at `pr-<N>.<domain>` and `<slug>.<domain>`. */
   domain: string;
   /** The images CI builds, by service: `ghcr.io/<owner>/<name>`, tagged per build. */
@@ -355,6 +306,7 @@ export function parseDeployConfig(text: string): DeployConfig {
 /** The deploy config, checked: see {@link parseDeployConfig}. */
 export function checkDeployConfig(value: unknown): DeployConfig {
   const top = Fields.of(value, "", [
+    "name",
     "domain",
     "services",
     "route",
@@ -362,6 +314,7 @@ export function checkDeployConfig(value: unknown): DeployConfig {
     "previews",
     "longLived",
   ]);
+  const appName = top.optionalString("name", APP_NAME, APP_NAME_SHAPE);
   const domain = top.string("domain", DOMAIN, "a lowercase domain, such as app.example.com");
 
   const servicesValue = top.mapping("services");
@@ -427,7 +380,7 @@ export function checkDeployConfig(value: unknown): DeployConfig {
     throw new AppConfigError(`the environment ${repeated} is used twice: each pool needs its own`);
   }
 
-  return { domain, services, route, health, previews, longLived };
+  return { name: appName, domain, services, route, health, previews, longLived };
 }
 
 function checkPreviews(value: unknown, services: string[]): PreviewsConfig {

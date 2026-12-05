@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { DEPLOY_CONFIG_PATH } from "./agent/app-config";
+import { DEPLOY_CONFIG_PATH, parseDeployConfig } from "./agent/app-config";
 import { type ComposeTarget, prepare, previewInjection, previewVariables } from "./agent/docker";
 import { appLoader } from "./agent/load";
 import {
@@ -99,10 +99,14 @@ const HARDENING = {
 
 describe.skipIf(!hasDocker)("banki's deploy config", () => {
   test("loads from main as the agent loads it, both templates rendered and checked", async () => {
-    const app = await appLoader().load(APP, {
-      mainCommit: () => Promise.resolve(EXAMPLE_COMMIT),
-      fileAt: (path) => Promise.resolve(exampleFile(path)),
-    });
+    const app = await appLoader().load(
+      APP,
+      { commit: EXAMPLE_COMMIT, config: parseDeployConfig(exampleFile(DEPLOY_CONFIG_PATH)) },
+      {
+        mainCommit: () => Promise.resolve(EXAMPLE_COMMIT),
+        fileAt: (path) => Promise.resolve(exampleFile(path)),
+      },
+    );
 
     expect(app?.config.domain).toBe("banki.dkomeza.com");
     expect(app?.previewTemplate?.services).toEqual(["api", "web"]);

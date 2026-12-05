@@ -2,13 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  appsFrom as readAppsFrom,
-  ConfigError,
-  gitHubAppId,
-  newtEndpoint,
-  readAppSecret,
-} from "./config";
+import { appSecretsDir, ConfigError, gitHubAppId, newtEndpoint, readAppSecret } from "./config";
 
 // The agent's own settings come from agent.env, which a person edits by
 // hand, and each app's secrets from its secrets directory: a wrong value
@@ -86,18 +80,10 @@ describe("an app's secrets", () => {
   });
 });
 
-describe("the list of apps", () => {
+describe("an app's secrets directory", () => {
   // SECRETS_DIR is read on import, so the agent's own directory is /run/secrets here.
-  test("gives each app its own secrets directory under app-secrets, which holds none of the agent's", () => {
-    const apps = readAppsFrom("banki dkomeza/banki\npop dkomeza/pop");
-    expect(apps.map((app) => app.secretsDir)).toEqual([
-      "/run/secrets/app-secrets/banki",
-      "/run/secrets/app-secrets/pop",
-    ]);
-  });
-
-  test("stops the agent on a line it can't parse, saying to fix it", () => {
-    expect(() => readAppsFrom("banki dkomeza/banki /run/secrets")).toThrow(ConfigError);
-    expect(() => readAppsFrom("banki dkomeza/banki /run/secrets")).toThrow("Fix it");
+  test("is its own, under app-secrets, which holds none of the agent's", () => {
+    expect(appSecretsDir("banki")).toBe("/run/secrets/app-secrets/banki");
+    expect(appSecretsDir("pop")).toBe("/run/secrets/app-secrets/pop");
   });
 });

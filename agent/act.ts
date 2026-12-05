@@ -16,7 +16,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
  */
 export type AnyAction = Action | SlugAction | LongLivedAction;
 
-/** An action of one app's: `app` is its name, from the server's list of apps. */
+/** An action of one app's: `app` is its name (installed.ts). */
 export type AppAction = AnyAction & { app: string };
 
 export type Pool = "pr" | "slug";
@@ -87,9 +87,9 @@ const tag = (app: string, actions: AnyAction[]): AppAction[] =>
 /**
  * Every app's plan as one: every app's upkeep first, then the long-lived
  * deploys, then the Previews', each starting with app number `turn`, in the
- * order of the server's list of apps. The loop runs at most one deploy, so
- * when more than one app has one waiting, the turn passes to the next app,
- * and no app's stream of deploys starves another's.
+ * order the GitHub App's installation lists their repos. The loop runs at
+ * most one deploy, so when more than one app has one waiting, the turn
+ * passes to the next app, and no app's stream of deploys starves another's.
  */
 export function orderApps(
   plans: { app: string; plan: AppPlan }[],
