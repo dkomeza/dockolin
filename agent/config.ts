@@ -51,7 +51,43 @@ export const SECRETS = {
   githubAppKey: "github-app-key",
   pangolinApiKey: "pangolin-api-key",
   ageKey: "age-key",
+  ghcrToken: "ghcr-token",
 } as const;
+
+/**
+ * One of the agent's own optional secret files: empty when it is empty or
+ * isn't there. Read on every use, like {@link readSecret}.
+ */
+export function readOptionalSecret(name: string): string {
+  try {
+    return readFileSync(join(SECRETS_DIR, name), "utf8").trim();
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
+    throw new ConfigError(
+      `Can't read the secret ${name} in ${SECRETS_DIR}: ${error instanceof Error ? error.message : String(error)}. Run bootstrap.`,
+    );
+  }
+}
+
+/**
+ * The token the agent reads private GHCR packages with, or undefined to read
+ * them anonymously, as it does public ones. A GitHub App's installation token
+ * can't read a private package (GHCR answers 403), so this is a personal
+ * access token (classic) with `read:packages`, of a user who can read the
+ * apps' packages. Optional: bootstrap writes the file empty when there is
+ * none. Read on every use, so a token `bootstrap` rewrites applies without
+ * a restart.
+ */
+export function ghcrToken(read: (name: string) => string = readOptionalSecret): string | undefined {
+  const token = read(SECRETS.ghcrToken);
+  if (token === "") return undefined;
+  if (!/^[\x21-\x7e]+$/.test(token)) {
+    throw new ConfigError(
+      `${SECRETS.ghcrToken} isn't a token: it has spaces or other characters no token has. Run bootstrap.`,
+    );
+  }
+  return token;
+}
 
 /**
  * The server's age identity, `AGE-SECRET-KEY-1…`, which decrypts each app's

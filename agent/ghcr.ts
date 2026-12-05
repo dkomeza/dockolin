@@ -1,11 +1,15 @@
 import { imageTag, type PreviewKey, shortSha } from "./naming";
 import { asObject, asString, parseJson } from "./parse";
 import type { ImageDigests } from "./planner";
+import { basicAuth } from "./registry-auth";
+import { ghcrToken as readGhcrToken } from "./config";
 
 // The GHCR adapter: whether CI has pushed every built service's image of a
-// Preview's commit, and their digests. Reads are anonymous (the packages are public): a pull token
-// from the registry's token endpoint, then a manifest HEAD, whose
-// Docker-Content-Digest the Preview then pulls by.
+// Preview's commit, and their digests: a pull token from the registry's
+// token endpoint, then a manifest HEAD, whose Docker-Content-Digest the
+// Preview then pulls by. The token endpoint is asked anonymously, which
+// reaches public packages, or with the operator's GHCR token, when there is
+// one, which reaches private ones too (registry-auth.ts).
 
 const REGISTRY = "https://ghcr.io";
 const TIMEOUT_MS = 30_000;
@@ -23,19 +27,21 @@ const MANIFEST_TYPES = [
  * or undefined when GHCR answered that any is missing (a 404). Any other
  * failure throws, also when one image is missing and another's lookup
  * failed: only an answer confirms an image missing. `images` are
- * `ghcr.io/<owner>/<name>`, by service.
+ * `ghcr.io/<owner>/<name>`, by service. `token` is the operator's GHCR
+ * token, or undefined to ask anonymously.
  */
 export async function resolveDigests(
   images: Record<string, string>,
   key: PreviewKey,
   sha: string,
   fetchFn: Fetch = fetch,
+  token: string | undefined = readGhcrToken(),
 ): Promise<ImageDigests | undefined> {
   const tag = imageTag(key, sha);
   const found = await Promise.all(
     Object.entries(images).map(
       async ([service, image]) =>
-        [service, await digestOf(repositoryOf(image), tag, fetchFn)] as const,
+        [service, await digestOf(repositoryOf(image), tag, fetchFn, token)] as const,
     ),
   );
   const digests: ImageDigests = {};
@@ -55,11 +61,23 @@ async function digestOf(
   repository: string,
   tag: string,
   fetchFn: Fetch,
+  ghcrToken: string | undefined,
 ): Promise<string | undefined> {
   const tokenRes = await fetchFn(
     `${REGISTRY}/token?service=ghcr.io&scope=repository:${repository}:pull`,
-    { signal: AbortSignal.timeout(TIMEOUT_MS) },
+    {
+      headers: ghcrToken === undefined ? {} : { Authorization: basicAuth(ghcrToken) },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    },
   );
+  if (tokenRes.status === 401) {
+    // Anonymous: a private package. With a token: GHCR didn't take it.
+    const hint =
+      ghcrToken === undefined
+        ? deniedHint(undefined)
+        : "Is ghcr-token a valid personal access token (classic)?";
+    throw new Error(`GHCR token for ${repository}: HTTP 401. ${hint}`);
+  }
   if (!tokenRes.ok) throw new Error(`GHCR token for ${repository}: HTTP ${tokenRes.status}`);
   const token = asString(
     asObject(parseJson(await tokenRes.text(), "GHCR token"), "GHCR token").token,
@@ -73,7 +91,7 @@ async function digestOf(
   });
   if (res.status === 404) return undefined;
   if (res.status === 401 || res.status === 403) {
-    throw new Error(`GHCR ${repository}:${tag}: HTTP ${res.status}. Is the package public?`);
+    throw new Error(`GHCR ${repository}:${tag}: HTTP ${res.status}. ${deniedHint(ghcrToken)}`);
   }
   if (!res.ok) throw new Error(`GHCR ${repository}:${tag}: HTTP ${res.status}`);
   const digest = res.headers.get("docker-content-digest");
@@ -82,6 +100,12 @@ async function digestOf(
   }
   return digest;
 }
+
+/** What to check when GHCR refuses a read, with the token sent or none. */
+const deniedHint = (token: string | undefined) =>
+  token === undefined
+    ? "Is the package public? For a private one, set ghcr-token with bootstrap"
+    : "Can ghcr-token read the package? It needs read:packages, and its user access to the package";
 
 /**
  * A build's images, as the planners take them: both digests, `missing` when

@@ -91,14 +91,14 @@ its payloads have no `pr`.
 config's `services` has an image tagged `pr-<N>-<sha>`, where `<sha>` is the
 head commit's full 40-character SHA, such as
 `ghcr.io/you/shop-api:pr-12-1a2b3c4d…` and `ghcr.io/you/shop-web:pr-12-1a2b3c4d…`.
-It looks them up anonymously in GHCR, so the packages must be public, and
-pulls them by digest. The `pr-<N>` tag the images workflow also pushes isn't
+It looks them up in GHCR, anonymously or with the server's GHCR token (see
+[Private images](server-setup.md#private-images)), and pulls them by digest. The `pr-<N>` tag the images workflow also pushes isn't
 used. Until every image is there, the Deployment stays `queued`, for as long
 as it takes: a PR Preview never times out waiting. A lookup that fails counts
 as not ready, and is logged:
 
 ```text
-shop-pr-12: couldn't look up the images of 1a2b3c4, so they count as not ready: GHCR you/shop-api:pr-12-1a2b3c4d…: HTTP 401. Is the package public?
+shop-pr-12: couldn't look up the images of 1a2b3c4, so they count as not ready: GHCR token for you/shop-api: HTTP 401. Is the package public? For a private one, set ghcr-token with bootstrap
 ```
 
 **The deploy.** Every deploy starts from scratch: the previous Preview of the
@@ -624,24 +624,24 @@ someone looks: see
 
 A failed step gives a short, fixed reason:
 
-| Reason                                                                                              | Step                                                                                  |
-| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `couldn't remove the previous Preview`                                                              | A Preview's `down` of what ran before.                                                |
-| `couldn't pull the images`                                                                          | `pull`. Often a package that isn't public, or a build the sweep deleted.              |
-| `<step> timed out`                                                                                  | Any step past its time limit, such as `pull timed out`.                               |
-| `<command> exited <code>`, `<command> timed out`                                                    | A lifecycle command, by its `name`.                                                   |
-| `<command>: <message>`                                                                              | A secret the secrets lock can't give: see [secrets-workflow.md](secrets-workflow.md). |
-| `<command>: a secret is missing, see the agent's log`                                               | A fault of the agent's own while reading a secret, such as its age key.               |
-| `not up after 60 s`, `<service> not running after 60 s`, `<service> not healthy after 60 s`         | `up --wait`.                                                                          |
-| `health check timed out`, `health check failed (exited <code>)`                                     | The [health check](deploy-config.md#the-health-check).                                |
-| `health reports wrong commit <sha7>`, `health reports wrong commit (none)`                          | The health check's `commit` isn't the deployed commit.                                |
-| `Pangolin: host taken`                                                                              | A Preview's host is held by a resource the agent doesn't own.                         |
-| `Pangolin: couldn't create the resource`, with ` (HTTP <code>)` when Pangolin answered              | Routing a Preview.                                                                    |
-| `couldn't create the data volume`                                                                   | An installation's first boot.                                                         |
-| `couldn't remove the interrupted first boot`, `couldn't remove the interrupted first boot's volume` | A first boot that a restart cut short, starting over.                                 |
-| `couldn't stop the running version`                                                                 | An installation's upgrade.                                                            |
-| `couldn't take the Snapshot`, `couldn't clear the database`, `couldn't end the Reset`               | An installation's Snapshot or Reset.                                                  |
-| `agent error, see the agent's log`                                                                  | Anything else.                                                                        |
+| Reason                                                                                              | Step                                                                                            |
+| --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `couldn't remove the previous Preview`                                                              | A Preview's `down` of what ran before.                                                          |
+| `couldn't pull the images`                                                                          | `pull`. Often a private package the server has no GHCR token for, or a build the sweep deleted. |
+| `<step> timed out`                                                                                  | Any step past its time limit, such as `pull timed out`.                                         |
+| `<command> exited <code>`, `<command> timed out`                                                    | A lifecycle command, by its `name`.                                                             |
+| `<command>: <message>`                                                                              | A secret the secrets lock can't give: see [secrets-workflow.md](secrets-workflow.md).           |
+| `<command>: a secret is missing, see the agent's log`                                               | A fault of the agent's own while reading a secret, such as its age key.                         |
+| `not up after 60 s`, `<service> not running after 60 s`, `<service> not healthy after 60 s`         | `up --wait`.                                                                                    |
+| `health check timed out`, `health check failed (exited <code>)`                                     | The [health check](deploy-config.md#the-health-check).                                          |
+| `health reports wrong commit <sha7>`, `health reports wrong commit (none)`                          | The health check's `commit` isn't the deployed commit.                                          |
+| `Pangolin: host taken`                                                                              | A Preview's host is held by a resource the agent doesn't own.                                   |
+| `Pangolin: couldn't create the resource`, with ` (HTTP <code>)` when Pangolin answered              | Routing a Preview.                                                                              |
+| `couldn't create the data volume`                                                                   | An installation's first boot.                                                                   |
+| `couldn't remove the interrupted first boot`, `couldn't remove the interrupted first boot's volume` | A first boot that a restart cut short, starting over.                                           |
+| `couldn't stop the running version`                                                                 | An installation's upgrade.                                                                      |
+| `couldn't take the Snapshot`, `couldn't clear the database`, `couldn't end the Reset`               | An installation's Snapshot or Reset.                                                            |
+| `agent error, see the agent's log`                                                                  | Anything else.                                                                                  |
 
 The time limits are in
 [Limits and fixed values](how-it-works.md#limits-and-fixed-values), and what

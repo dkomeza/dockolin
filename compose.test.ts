@@ -17,7 +17,7 @@ const hasDocker = Bun.which("docker") !== null;
 // A runner's first `docker compose` can take seconds to start, past bun's 5s default.
 setDefaultTimeout(30_000);
 
-const SECRET_FILES = ["github-app-key", "pangolin-api-key", "age-key"];
+const SECRET_FILES = ["github-app-key", "pangolin-api-key", "age-key", "ghcr-token"];
 
 const secrets = mkdtempSync(join(tmpdir(), "dockolin-secrets-"));
 for (const file of SECRET_FILES) {

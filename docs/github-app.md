@@ -31,8 +31,12 @@ repository permissions. It has no account or organization permissions.
 | Metadata      | Read-only      | Required by GitHub for every App. Lists the repos the App is installed on.                                                                                        |
 
 It has no Packages permission, because GitHub Apps can't have one (see
-[GHCR image cleanup](#ghcr-image-cleanup)). It needs none to read images:
-the agent reads the public GHCR packages anonymously.
+[GHCR image cleanup](#ghcr-image-cleanup)). Its installation token can't
+read a private GHCR package either: GHCR takes the token, but answers 403 for
+the package's manifest, whether the token is limited to the package's repo or
+not. So the agent reads public packages anonymously, and private ones with a
+separate GHCR token, a personal access token (classic): see
+[Private images](server-setup.md#private-images).
 
 ## Registering the App
 

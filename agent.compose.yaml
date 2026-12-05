@@ -55,6 +55,7 @@ services:
       - github-app-key
       - pangolin-api-key
       - age-key
+      - ghcr-token
     volumes:
       # It runs `docker compose` for every Preview against the host's daemon.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -104,3 +105,9 @@ secrets:
   # (docs/secrets-workflow.md). bootstrap makes it, and prints its recipient.
   age-key:
     file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/age-key
+  # A personal access token (classic) with read:packages, for apps whose GHCR
+  # packages are private, or empty when they are all public
+  # (agent/registry-auth.ts). bootstrap writes it, empty or not: the agent
+  # can't start without the file.
+  ghcr-token:
+    file: ${DOCKOLIN_SECRETS:-${HOME}/.config/dockolin}/ghcr-token

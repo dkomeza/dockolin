@@ -70,3 +70,83 @@ describe("resolving a build's digests", () => {
     expect(await resolveDigests(APP.images, 5, SHA, webMissing)).toBeUndefined();
   });
 });
+
+/** GHCR with every image, recording each token request's Authorization header. */
+const recording = () => {
+  const sent: (string | null)[] = [];
+  const fetchFn = (url: string, init: RequestInit) => {
+    if (url.includes("/token?")) {
+      sent.push(new Headers(init.headers).get("authorization"));
+      return Promise.resolve(new Response(JSON.stringify({ token: "t" })));
+    }
+    const service = /banki-(\w+)\//.exec(url)?.[1] ?? "";
+    return Promise.resolve(
+      new Response(null, {
+        headers: { "docker-content-digest": service === "api" ? digests.api : digests.web },
+      }),
+    );
+  };
+  return { sent, fetchFn };
+};
+
+/** The message a promise rejects with. */
+const rejection = async (promise: Promise<unknown>) => {
+  try {
+    await promise;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return "resolved";
+};
+
+/** GHCR refusing a read: at the token endpoint (401) or the manifest (403). */
+const refusing = (at: "token" | "manifest") => (url: string) =>
+  Promise.resolve(
+    url.includes("/token?")
+      ? at === "token"
+        ? new Response("{}", { status: 401 })
+        : new Response(JSON.stringify({ token: "t" }))
+      : new Response(null, { status: 403 }),
+  );
+
+describe("the GHCR token", () => {
+  test("is sent as Basic auth on every token request, with any user name", async () => {
+    const { sent, fetchFn } = recording();
+
+    expect(await resolveDigests(APP.images, 5, SHA, fetchFn, "ghp_secret")).toEqual(digests);
+
+    const expected = `Basic ${Buffer.from("dockolin:ghp_secret").toString("base64")}`;
+    expect(sent).toEqual([expected, expected]);
+  });
+
+  test("without one, the token requests are anonymous", async () => {
+    const { sent, fetchFn } = recording();
+
+    await resolveDigests(APP.images, 5, SHA, fetchFn, undefined);
+
+    expect(sent).toEqual([null, null]);
+  });
+
+  test("a private package read anonymously says to set one", async () => {
+    expect(
+      await rejection(resolveDigests(APP.images, 5, SHA, refusing("token"), undefined)),
+    ).toEndWith(
+      "HTTP 401. Is the package public? For a private one, set ghcr-token with bootstrap",
+    );
+  });
+
+  test("a token GHCR doesn't take says to check it", async () => {
+    expect(
+      await rejection(resolveDigests(APP.images, 5, SHA, refusing("token"), "ghp_bad")),
+    ).toEndWith("HTTP 401. Is ghcr-token a valid personal access token (classic)?");
+  });
+
+  test("a refusal with one says to check its scope and access, never showing it", async () => {
+    const message = await rejection(
+      resolveDigests(APP.images, 5, SHA, refusing("manifest"), "ghp_secret"),
+    );
+
+    expect(message).toContain("HTTP 403. Can ghcr-token read the package?");
+    expect(message).not.toContain("ghp_secret");
+  });
+});

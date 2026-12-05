@@ -254,8 +254,10 @@ lifecycle commands with `docker compose exec` and `docker compose run`.
   with a Preview's or an installation's URL can reach it. The app's own
   sign-in is the only gate, so keep real data and real credentials out of
   Previews.
-- **The images are public.** The agent looks up and pulls images from GHCR
-  anonymously, so every image must be a public package.
+- **The images are public, unless the server has a GHCR token.** Without
+  one, the agent looks up and pulls images from GHCR anonymously, so every
+  image must be a public package. With one, it reads private packages too
+  (see [Private images](server-setup.md#private-images)).
 
 ## Limits and fixed values
 
@@ -296,7 +298,7 @@ means changing the code in your fork.
 | Self-update fetch                                                  | 300 s                                                                                                                                                                                              | `agent/clone.ts`                                                               |
 | Self-update helper                                                 | 20 min; a new agent waits up to 5 min on start for the old helper to finish                                                                                                                        | `agent/helper.ts`                                                              |
 | Rendered Compose files                                             | Under `/tmp/dockolin` in the agent's container, kept 1 h                                                                                                                                           | `agent/template.ts`                                                            |
-| Registry                                                           | GHCR only, `ghcr.io/<owner>/<name>`, public packages                                                                                                                                               | `agent/app-config.ts`, `agent/ghcr.ts`                                         |
+| Registry                                                           | GHCR only, `ghcr.io/<owner>/<name>`, public packages, or private ones with a GHCR token                                                                                                            | `agent/app-config.ts`, `agent/ghcr.ts`                                         |
 | GitHub                                                             | github.com only (`https://api.github.com`), not GitHub Enterprise Server                                                                                                                           | `agent/github.ts`, `agent/github-app.ts`                                       |
 | Branch                                                             | `main` only, for app repos and the agent repo                                                                                                                                                      | `agent/github.ts`, `agent/clone.ts`                                            |
 | PR Previews                                                        | Same-repo pull requests only; none for forks or `dependabot[bot]`                                                                                                                                  | `agent/planner.ts`                                                             |

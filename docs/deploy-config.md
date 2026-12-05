@@ -408,8 +408,9 @@ The top level:
   digits, `-` and `_`. The same rule holds wherever the config names a
   service.
 - The image must be on GHCR, with a lowercase owner and no tag or digest, such
-  as `ghcr.io/you/shop-web`. Another registry is refused. The agent reads
-  GHCR anonymously, so the packages must be public.
+  as `ghcr.io/you/shop-web`. Another registry is refused. The packages may
+  be private only when the server has a GHCR token that can read them (see
+  [Private images](server-setup.md#private-images)).
 - The agent picks each image's tag or digest itself: `pr-<N>-<sha>` for a PR
   Preview, `slug-<slug>-<sha>` for a Slug Preview, each with the full commit
   SHA, and the digests in a long-lived Deployment's payload. See

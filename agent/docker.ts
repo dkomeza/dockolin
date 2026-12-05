@@ -2,6 +2,7 @@ import { type App, builtServices, imagesOf, previewResources, type ReadSecret } 
 import type { Command, Phase } from "./app-config";
 import { keyOf, poolOf, type PreviewKey } from "./naming";
 import type { DockerProject, ImageDigests, ServiceState } from "./planner";
+import { pullEnv } from "./registry-auth";
 import { run, type RunOptions, type RunResult } from "./run";
 import type { SlugProject } from "./slug-planner";
 import { newtAddress } from "./subnets";
@@ -268,8 +269,10 @@ export const down = (prepared: Prepared) =>
     logAs: `${prepared.project} down`,
   });
 
+/** Pulls the project's images, from GHCR with the operator's token when there is one (registry-auth.ts). */
 export const pull = (prepared: Prepared) =>
   compose(prepared, ["pull", "--quiet"], {
+    env: pullEnv(),
     timeoutMs: 600_000,
     logAs: `${prepared.project} pull`,
   });
