@@ -13,9 +13,6 @@ import { isCommit } from "./self-update";
 /** Where agent.compose.yaml mounts the clone's volume. */
 export const CLONE_DIR = "/src";
 
-/** The repo the agent's own code is cloned from: this one. */
-export const AGENT_REPO = "dkomeza/dockolin";
-const URL = `https://github.com/${AGENT_REPO}.git`;
 /** The one ref the clone keeps: `main` as last fetched. */
 const MAIN = "refs/remotes/origin/main";
 
@@ -46,13 +43,16 @@ function check(result: RunResult, step: string): void {
 }
 
 /**
- * Fetches `main` into the clone with `token`, an installation token for
- * AGENT_REPO, checks it out detached for the helper to build, and returns its
- * commit. The clone starts empty on the first run.
+ * Fetches `repo`'s `main` into the clone with `token`, an installation token
+ * for `repo`, checks it out detached for the helper to build, and returns its
+ * commit. `repo` is the agent repo, DOCKOLIN_REPO (config.ts). The clone
+ * starts empty on the first run. A clone of another repo is fetched over: only
+ * `main` as fetched is ever checked out.
  */
-export async function fetchMain(token: string): Promise<string> {
+export async function fetchMain(token: string, repo: string): Promise<string> {
+  const url = `https://github.com/${repo}.git`;
   if (!existsSync(join(CLONE_DIR, ".git"))) {
-    console.log(`Cloning ${URL} (main only) into ${CLONE_DIR}`);
+    console.log(`Cloning ${url} (main only) into ${CLONE_DIR}`);
     check(
       await run(["git", "-c", "init.defaultBranch=main", "init", "--quiet", CLONE_DIR], {
         timeoutMs: 30_000,
@@ -62,7 +62,7 @@ export async function fetchMain(token: string): Promise<string> {
   }
   check(
     await git(
-      ["fetch", "--quiet", "--no-tags", URL, `+refs/heads/main:${MAIN}`],
+      ["fetch", "--quiet", "--no-tags", url, `+refs/heads/main:${MAIN}`],
       300_000,
       gitAuthEnv(token),
     ),

@@ -82,6 +82,7 @@ const FIRST_ANSWERS = [
   PANGOLIN_KEY,
   "my-org",
   ENDPOINT,
+  "you/dockolin",
 ];
 
 /** The index of the Newts' endpoint in {@link FIRST_ANSWERS}. */
@@ -141,7 +142,7 @@ const tree = (dir: string): string[] =>
     })
     .toSorted();
 
-const AGENT_ENV = `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nNEWT_ENDPOINT=${ENDPOINT}\n`;
+const AGENT_ENV = `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nNEWT_ENDPOINT=${ENDPOINT}\nDOCKOLIN_REPO=you/dockolin\n`;
 
 describe("bootstrap", () => {
   test("passes bash -n", async () => {
@@ -328,6 +329,33 @@ describe("bootstrap", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stderr.match(/No \$, please/g)).toHaveLength(2);
     expect(read(dir, "agent.env")).toBe(AGENT_ENV);
+  });
+
+  test("asks again for an agent repo that isn't owner/name", async () => {
+    const dir = secretsDir();
+    const answers = [...FIRST_ANSWERS];
+    answers.splice(
+      ENDPOINT_AT + 1,
+      1,
+      "dockolin",
+      "https://github.com/you/dockolin",
+      "you/dockolin",
+    );
+
+    const result = await bootstrap(dir, answers);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.match(/owner\/name, please/g)).toHaveLength(2);
+    expect(read(dir, "agent.env")).toBe(AGENT_ENV);
+  });
+
+  test("offers upstream dockolin as the agent repo when agent.env names none", async () => {
+    const dir = secretsDir();
+
+    const result = await bootstrap(dir, FIRST_ANSWERS.slice(0, ENDPOINT_AT + 1));
+
+    expect(result.exitCode).toBe(0);
+    expect(read(dir, "agent.env")).toEndWith("DOCKOLIN_REPO=dkomeza/dockolin\n");
   });
 
   test("allows a $ in a secret that isn't in an env file", async () => {

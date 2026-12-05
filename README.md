@@ -2,103 +2,197 @@
 
 # dockolin
 
-The pull agent that deploys apps' Previews and long-lived installations onto
-the home server. GitHub-hosted CI builds each app's images and pushes them to
-GHCR. The agent, on the server, polls GitHub, runs the images from the app's
-hardened Compose templates, routes them through Pangolin, and reports back
-through GitHub Deployments. GitHub never reaches the server, and the server
-never builds an app's code.
+dockolin is a pull agent that runs on your own server and deploys your apps
+there: each app's PR Previews, its Slug Previews and its long-lived
+installations, such as Edge and Production. GitHub-hosted CI builds each
+app's images and pushes them to GHCR. The agent polls GitHub, runs those
+prebuilt images from the app's hardened Compose templates, routes them
+through Pangolin, and reports back through GitHub Deployments. GitHub never
+reaches the server, and the server never builds an app's code.
 
-It was moved out of [dkomeza/banki](https://github.com/dkomeza/banki), where it
-lived in `deploy/preview/`, with its git history. It deploys nothing yet: banki
-still runs its own copy until the cut-over (BAN-115).
+## How it works
 
-## Why a repo of its own
+```text
+ app repo (you/shop)                         your server
+ ┌──────────────────────────┐                ┌───────────────────────────────┐
+ │ .dockolin/deploy.yaml    │   polls every  │ dockolin agent                │
+ │ CI: images.yml ──► GHCR ─┼───────────────►│  ├─ docker compose: Previews, │
+ │ Deployments (Slug, Edge, │   30 s, over   │  │  Edge, Production          │
+ │   Production, PRs)  ◄────┼── HTTPS, out ──┤  └─ each app's Newts          │
+ └──────────────────────────┘                └───────────────┬───────────────┘
+                                                             │ outbound tunnel
+                                    users ──► Pangolin VPS ◄─┘
+```
 
-- **The Docker socket stays out of app repos that others can write to.** The
-  agent runs as root against the host's Docker, and it updates itself from its
-  repo's `main`, so whoever can merge to that `main` decides what runs as root
-  on the server. Here, only dkomeza can. An app repo, such as Pop, where four
-  developers and a supervisor have Write, holds only its deploy config. The
-  agent reads that from the app's `main`, never from a pull request's branch,
-  and refuses anything in it that would reach outside the app's own containers.
-- **One copy of the deploy code.** The planners, the deploys and health checks,
-  the Snapshots and rollbacks, the Pangolin and GitHub code and the self-update
-  exist once, for every app. A fix reaches every app at once, and no app
-  carries a copy that drifts.
-- **A GitHub App instead of a PAT.** The agent gets a token for each repo from
-  a private GitHub App. The token covers that one repo, carries only the App's
-  few permissions, and expires after an hour. The App's key lives only on the
-  server. See [docs/github-app.md](docs/github-app.md).
+- **An app is a repo your GitHub App is installed on**, with a
+  `.dockolin/deploy.yaml` on its `main`. The agent reads the config, the
+  templates and the secrets lock from `main` only, never from a pull
+  request's branch.
+- **CI builds, the server runs.** The shared
+  [images workflow](docs/images-workflow.md) builds each app's images on
+  GitHub's runners and pushes them to GHCR. The agent pulls them by tag or
+  digest.
+- **GitHub Deployments are the interface.** The agent creates a PR Preview's
+  Deployment itself. The app's own workflows create the Deployments for Slug
+  Previews and long-lived installations. The agent reports every deploy's
+  progress as Deployment statuses.
+- **One loop, every 30 seconds.** Each loop the agent checks for a new
+  agent version, lists the apps, keeps each app's Pangolin sites, Newts,
+  networks and resources in place, and runs at most one deploy.
+- **Pangolin does the routing.** The agent makes each app's Pangolin sites
+  and Newts, and a resource for each Preview and installation. You add the
+  app's domain to Pangolin once.
+- **Long-lived installations are kept safe.** Before each deploy onto
+  existing data the agent takes a Snapshot of it (`sqlite` or `postgres`).
+  If the deploy fails, it restores the Snapshot and the previous images.
+- **The agent keeps no state of its own.** Docker labels, Pangolin and
+  GitHub Deployments are its records, so it can be restarted at any time.
+- **It updates itself** from the `main` of the agent repo you name: your
+  fork of dockolin.
 
-## What an app repo fills in
+The whole picture, with the loop step by step, is in
+[How dockolin works](docs/how-it-works.md).
 
-| In the app's repo                   | What it is                                                                                                   | See                                                                                                           |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `.dockolin/deploy.yaml`             | The deploy config: the app's domain, services, route, health check, Preview pools and installations          | [The config](docs/deploy-config.md#the-config)                                                                |
-| `.dockolin/preview.compose.yaml`    | The Preview template: one Preview, as plain Compose, hardened                                                | [Templates](docs/deploy-config.md#templates), [their rules](docs/deploy-config.md#the-rules-a-template-keeps) |
-| `.dockolin/long-lived.compose.yaml` | The long-lived template: one installation, such as Edge or Production, with its data volume                  | [Templates](docs/deploy-config.md#templates)                                                                  |
-| A workflow that calls `images.yml`  | Builds the app's images on GitHub's runners, pushes them to GHCR and cleans them up                          | [docs/images-workflow.md](docs/images-workflow.md)                                                            |
-| A workflow that calls `secrets.yml` | Encrypts the GitHub Actions secrets the config names to the server's key, into `.dockolin/secrets.lock.yaml` | [docs/secrets-workflow.md](docs/secrets-workflow.md)                                                          |
-| Workflows for its other Deployments | A Slug Preview's and a long-lived installation's Deployments. The agent makes PR Previews' itself            | [`previews`](docs/deploy-config.md#previews), [`longLived`](docs/deploy-config.md#longlived)                  |
+## What you need
 
-Within the deploy config:
+- A Linux server, x86_64, with rootful Docker and Compose v2. PR Previews'
+  images are built for `linux/amd64` only. See
+  [Setting up the server](docs/server-setup.md#what-you-need).
+- A [Pangolin](https://github.com/fosrl/pangolin) on a VPS, with its
+  Integration API turned on and an org API key: see
+  [Pangolin](docs/server-setup.md#3-pangolin).
+- A domain whose DNS you control, pointed at the Pangolin VPS.
+- A GitHub account, your own fork of dockolin, and a private GitHub App
+  registered on that account: see
+  [Registering the App](docs/github-app.md#registering-the-app).
+- For each app: a repo whose branch is named `main`, a containerized app,
+  and its images as public packages on GHCR. See
+  [Adding an app](docs/adding-an-app.md#before-you-start).
 
-- **The health check** runs a command inside one of the app's services after
-  each deploy, and can check that the app reports the deployed commit:
-  [The health check](docs/deploy-config.md#the-health-check).
-- **Lifecycle phases** run the app's own commands at fixed points of a
-  deploy: `beforeStart` before every start, such as migrations, `firstBoot`
-  on a fresh database, and `afterHealthy` once it is healthy. Secrets, the
-  app's own GitHub Actions secrets, go in on stdin only:
-  [Lifecycle phases](docs/deploy-config.md#lifecycle-phases).
-- **The snapshot strategy**, `sqlite` or `postgres`, saves an installation's
-  data before each deploy, and restores it if the deploy fails:
-  [Snapshots](docs/deploy-config.md#snapshots).
+## Getting started
 
-banki's config is the worked example, in [docs/examples/banki](docs/examples/banki).
+In this README and the docs, your GitHub account is `you`, your fork is
+`you/dockolin`, and the app is `you/shop`, served at `shop.example.com`.
 
-## On the server
+1. **Fork dockolin** to `you/dockolin`. The agent updates itself from the
+   fork's `main`, so whoever can merge to it decides what runs as root on
+   your server. See [Fork dockolin](docs/server-setup.md#1-fork-dockolin).
+2. **Prepare the server and Pangolin**: Docker's address pools, the
+   Pangolin Integration API and its key. See
+   [Setting up the server](docs/server-setup.md).
+3. **Register the GitHub App** on your account and install it on
+   `you/dockolin`. See [The agent's GitHub App](docs/github-app.md).
+4. **Bootstrap and start the agent.** On the server, clone the fork, run
+   `./bootstrap`, then start the agent:
 
-Which apps the agent deploys is the GitHub App's installation, which only
-dkomeza can change: an app is a repo it is installed on, with a deploy config
-on its `main`. To add one, merge its config, install the GitHub App on its
-repo and add its domain to Pangolin: the agent makes its Pangolin sites and
-Newts itself, with no restart. Its secrets stay GitHub Actions secrets of its
-repo, which its secrets workflow encrypts to the server's key. `bootstrap`
-sets up the agent alone, and names no app. Removing the repo from the
-installation tears the app down a day later, keeping its data. See
-[docs/adding-an-app.md](docs/adding-an-app.md).
+   ```sh
+   git clone https://github.com/you/dockolin.git
+   cd dockolin
+   ./bootstrap
+   docker compose -f agent.compose.yaml up -d --build
+   ```
+
+   `bootstrap` asks for the App, Pangolin, the Newts' endpoint and the agent
+   repo, `you/dockolin`. To check it worked, read the logs
+   (`docker compose -f agent.compose.yaml logs -f agent`). On start the
+   agent logs:
+
+   ```text
+   Updates itself from you/dockolin's main, which the GitHub App must be installed on
+   This server's age recipient, which each app's secrets workflow encrypts to: age1…
+   ```
+
+   See [Bootstrap](docs/server-setup.md#5-bootstrap) and
+   [Start the agent](docs/server-setup.md#6-start-the-agent).
+
+5. **Add an app**: write `you/shop`'s deploy config and templates, call the
+   images workflow, install the GitHub App on `you/shop` and add
+   `shop.example.com` to Pangolin. The agent picks the app up on its next
+   loop, with no restart. See [Adding an app](docs/adding-an-app.md).
 
 ## Docs
 
-- [docs/adding-an-app.md](docs/adding-an-app.md): setting up the server, and
-  adding an app to it, or removing one.
-- [docs/deploy-config.md](docs/deploy-config.md): the deploy config, the
-  templates and their rules, lifecycle phases, the health check, Snapshots, and how apps
-  are kept apart.
-- [docs/images-workflow.md](docs/images-workflow.md): the shared images
-  workflow, its inputs, and pinning a Release.
-- [docs/secrets-workflow.md](docs/secrets-workflow.md): the shared secrets
-  workflow, the secrets lock, and rotating a secret or the server's key.
-- [docs/github-app.md](docs/github-app.md): the GitHub App, its key, and how
-  the agent updates itself.
-- [docs/decisions.md](docs/decisions.md): the ADRs behind the agent, which
-  stay in banki, and what changed since.
+For operators, who run the server:
 
-## Releases
+- [How dockolin works](docs/how-it-works.md): the concepts, the loop, what
+  the agent keeps where, the security model and the fixed limits.
+- [Setting up the server](docs/server-setup.md): the host, Pangolin,
+  `bootstrap`, the secrets directory, the agent's settings, updating and
+  removing the agent.
+- [The agent's GitHub App](docs/github-app.md): registering it, its
+  permissions, its key, and self-update.
+- [Running dockolin day to day](docs/operations.md): logs, inspecting what
+  runs, troubleshooting, restoring a Snapshot by hand, cleaning up.
 
-dockolin is versioned with release-please: every push to `main` keeps a
-Release PR open, and merging it tags `vX.Y.Z` and creates the GitHub Release.
-Apps pin a Release's commit: see
-[docs/images-workflow.md](docs/images-workflow.md#pinning-a-release).
+For app authors, who onboard an app:
 
-## Checks
+- [Adding an app](docs/adding-an-app.md): from an empty repo to a first PR
+  Preview, and removing or renaming an app.
+- [The deploy config](docs/deploy-config.md): every field of
+  `.dockolin/deploy.yaml`, the templates and their rules, lifecycle phases,
+  the route, the health check and Snapshots.
+- [Deployments](docs/deployments.md): the Deployments an app's workflows
+  create, their payloads, and the statuses the agent sets.
+- [The images workflow](docs/images-workflow.md): the shared workflow that
+  builds and cleans up an app's images.
+- [The secrets workflow](docs/secrets-workflow.md): encrypting an app's
+  GitHub Actions secrets to the server's key, and the secrets lock.
+- [docs/examples/banki](docs/examples/banki): a real app's deploy config,
+  templates and workflow callers, as a worked example.
+
+For contributors:
+
+- [Developing dockolin](docs/development.md): the repo layout, checks,
+  tests and releases.
+- [Decisions](docs/decisions.md): the history and the decisions behind the
+  agent.
+
+## Security model
+
+The short version. The full one is in
+[How dockolin works](docs/how-it-works.md#security-model).
+
+- **The agent runs as root with the host's Docker socket.** Treat it as
+  root on the server.
+- **Only the agent repo's `main` is built on the server.** The agent
+  updates itself from the repo in `DOCKOLIN_REPO`, your fork, so whoever can
+  merge to the fork's `main` controls the server. Keep that list short.
+- **The GitHub App's owner decides which repos are apps.** Keep the App
+  private, installable only on your account: every repo of every
+  installation is an app.
+- **An app repo controls only its own app.** Its config is read from its
+  `main` alone. Anyone who can merge there can change that app's
+  containers, but not reach outside them.
+- **Templates are hardened.** The agent refuses a template whose services
+  publish a port, add a capability, run privileged, mount a host path or
+  join a network that isn't the app's own. See
+  [The rules a template keeps](docs/deploy-config.md#the-rules-a-template-keeps).
+- **Apps are kept apart.** Each app has its own networks, subnets, Newts
+  and Pangolin sites. See
+  [Each app's own networks, Newts and secrets](docs/deploy-config.md#each-apps-own-networks-newts-and-secrets).
+- **Secrets never sit on the server in plain text.** An app's secrets stay
+  GitHub Actions secrets of its repo. Its secrets workflow encrypts them to
+  the server's age key into `.dockolin/secrets.lock.yaml`. The agent
+  decrypts one only when a lifecycle phase's command needs it, and hands it
+  to that command, on its stdin or in its arguments, never in a file or an
+  environment variable. See [Secrets](docs/deploy-config.md#secrets).
+- **PR Previews run only same-repo pull requests.** Fork and Dependabot
+  pull requests get no Preview.
+
+## Development
+
+dockolin is TypeScript run by Bun, with a bash `bootstrap`. The checks need
+Bun (the version in `package.json`'s `packageManager`) and Node (the version
+in `.node-version`), since `tsc`, `oxlint` and `oxfmt` run on Node; the
+Compose tests need Docker. CI runs:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run typecheck
 bun run lint
 bun run format:check
 bun run test
 ```
+
+See [Developing dockolin](docs/development.md) for the repo layout, the
+tests and how releases are cut.

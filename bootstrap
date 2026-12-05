@@ -9,8 +9,9 @@
 # Pangolin sites and writes their Newts' settings in newts/ itself (BAN-121),
 # and an app's secrets are its own GitHub Actions secrets, which its secrets
 # workflow encrypts to this server's age key (BAN-122). So it asks only for
-# the App, Pangolin and the Newts' endpoint. It makes newts/ if it's missing,
-# and writes nothing in it: the agent fills it.
+# the App, Pangolin, the Newts' endpoint and the agent repo (DOCKOLIN_REPO),
+# the fork of dockolin the agent updates itself from. It makes newts/ if
+# it's missing, and writes nothing in it: the agent fills it.
 #
 # It makes the server's age key pair once, keeps the private key as the
 # compose secret age-key, and prints the public key, the recipient that each
@@ -73,12 +74,14 @@ current_env() {
 # FLAGS holds `secret` for a value read without echo, whose current value is
 # never shown, and `env` for one written to agent.env: Compose
 # interpolates `$` in those files, so it would silently change the value. And
-# `number` for one that must be digits only.
+# `number` for one that must be digits only, and `repo` for a GitHub repo's
+# owner/name.
 ask() {
-  local prompt="$1" current="$2" flags=" ${3:-} " secret="" env="" number="" answer hint="" eof=""
+  local prompt="$1" current="$2" flags=" ${3:-} " secret="" env="" number="" repo="" answer hint="" eof=""
   if [[ "$flags" == *" secret "* ]]; then secret=1; fi
   if [[ "$flags" == *" env "* ]]; then env=1; fi
   if [[ "$flags" == *" number "* ]]; then number=1; fi
+  if [[ "$flags" == *" repo "* ]]; then repo=1; fi
   if [ -n "$current" ]; then
     if [ -n "$secret" ]; then hint=" [set, Enter keeps it]"; else hint=" [$current]"; fi
   fi
@@ -99,6 +102,8 @@ ask() {
       printf 'No $, please: Compose would read it as a variable.\n' >&2
     elif [ -n "$number" ] && ! [[ "$answer" =~ ^[0-9]+$ ]]; then
       printf 'Digits only, please.\n' >&2
+    elif [ -n "$repo" ] && { ! [[ "$answer" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || [[ "$answer" == *.git ]]; }; then
+      printf 'owner/name, please, such as you/dockolin.\n' >&2
     else
       printf '%s' "$answer"
       return 0
@@ -160,6 +165,10 @@ pangolin_api_url="$(ask "Pangolin Integration API URL (e.g. https://api.pangolin
 pangolin_api_key="$(ask "Pangolin org API key" "$(current_file pangolin-api-key)" secret)"
 pangolin_org_id="$(ask "Pangolin org ID" "$(current_env agent.env PANGOLIN_ORG_ID)" env)"
 newt_endpoint="$(ask "Newts' Pangolin endpoint, NEWT_ENDPOINT (e.g. https://pangolin.example.com)" "$(current_env agent.env NEWT_ENDPOINT)" env)"
+# The repo the agent updates itself from: the operator's own fork, since
+# their GitHub App can only be installed on their own repos.
+current_repo="$(current_env agent.env DOCKOLIN_REPO)"
+dockolin_repo="$(ask "Agent repo it updates itself from, owner/name (your fork of dockolin)" "${current_repo:-dkomeza/dockolin}" "env repo")"
 
 # The age key: kept when there is one, made when there isn't, before anything
 # is written, so a failure leaves nothing half done.
@@ -188,7 +197,8 @@ if [ -n "$made_key" ]; then write age-key "$identity"; fi
 write agent.env "GITHUB_APP_ID=$github_app_id
 PANGOLIN_API_URL=$pangolin_api_url
 PANGOLIN_ORG_ID=$pangolin_org_id
-NEWT_ENDPOINT=$newt_endpoint"
+NEWT_ENDPOINT=$newt_endpoint
+DOCKOLIN_REPO=$dockolin_repo"
 
 printf '\nSaved to %s.\n' "$dir" >&2
 if [ -n "$made_key" ]; then
