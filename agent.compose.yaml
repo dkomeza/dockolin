@@ -42,9 +42,9 @@ services:
       # same path: Compose reads the env files and has the daemon mount the
       # secret files from there.
       DOCKOLIN_SECRETS: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}
-    # GITHUB_APP_ID, PANGOLIN_API_URL and PANGOLIN_ORG_ID: not secret. Each
-    # app's limits are in its own deploy config, on its main, and its
-    # Previews site is its line in the list of apps.
+    # GITHUB_APP_ID, PANGOLIN_API_URL, PANGOLIN_ORG_ID and NEWT_ENDPOINT:
+    # not secret. Each app's limits are in its own deploy config, on its
+    # main, and the agent makes its Pangolin sites itself.
     env_file: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/agent.env
     # Files under /run/secrets, so none of them is in its environment in
     # `docker inspect`: the agent's own and the list of apps it deploys.
@@ -67,19 +67,23 @@ services:
         read_only: true
         bind: { create_host_path: false }
       # Each app's Newts' settings, newts/<app>-previews.env and
-      # newts/<app>-long-lived.env, which Compose reads in here when the
-      # agent brings the app's Newts up (agent/newts.ts). Never in an app's
-      # secrets directory, so no lifecycle phase can read them.
+      # newts/<app>-long-lived.env, which the agent writes when it makes or
+      # re-keys the app's Pangolin sites (agent/sites.ts), and Compose reads
+      # in here when the agent brings the app's Newts up (agent/newts.ts).
+      # Read-write, unlike app-secrets/. Never in an app's secrets
+      # directory, so no lifecycle phase can read them.
       - type: bind
         source: ${DOCKOLIN_SECRETS:-${HOME}/.config/banki-preview}/newts
         target: /run/secrets/newts
-        read_only: true
         bind: { create_host_path: false }
     # Root, for the socket. Of root's powers it keeps only reading files it
-    # doesn't own: the secrets are the host user's, mode 0600. The clone's
-    # volume is root's own, so git needs nothing more.
+    # doesn't own, since the secrets are the host user's, mode 0600, and
+    # writing them, for newts/, the host user's 0700 directory, where it
+    # writes each app's Newts' settings. Every other mount is read-only or
+    # root's own, so that reaches nothing else: the clone's volume is root's,
+    # so git needs nothing more.
     cap_drop: [ALL]
-    cap_add: [DAC_READ_SEARCH]
+    cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE]
     # Its own network, for GitHub, GHCR and Pangolin. Never an app's
     # network: each app's two networks and its two Newts are the project
     # `<app>-newts`, which the agent keeps up but never joins.
