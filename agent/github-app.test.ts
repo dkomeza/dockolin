@@ -186,7 +186,6 @@ describe("installationTokens", () => {
   });
 });
 
-/** The page of `items` that `url` asks for, by its `page` and `per_page`. */
 /** A made-up numeric ID for a repo, from its name, as GitHub keeps one per repo. */
 const idOf = (repo: string) => {
   let id = 7;
@@ -194,6 +193,7 @@ const idOf = (repo: string) => {
   return id;
 };
 
+/** The page of `items` that `url` asks for, by its `page` and `per_page`. */
 const page = <T>(items: T[], url: URL) => {
   const number = Number(url.searchParams.get("page") ?? "1");
   const perPage = Number(url.searchParams.get("per_page") ?? "30");

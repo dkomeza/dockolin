@@ -44,17 +44,19 @@ describe("the countdown", () => {
         "pop: dkomeza/pop left the GitHub App's installation, so its deploys stopped. It is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, unless the repo is added back before then",
       ],
     });
-    expect(clock.endsAt("pop")).toEqual(at(TEARDOWN_AFTER_MS));
-    expect(clock.endsAt("banki")).toBeUndefined();
+    expect(clock.moving("pop")).toBe(false);
   });
 
   test("starts too when the app's repo now names it otherwise, saying what starts after", () => {
-    expect(countdown().update([POP], fates({ pop: { kind: "moved", to: "shop" } }), T0)).toEqual({
+    const clock = countdown();
+
+    expect(clock.update([POP], fates({ pop: { kind: "moved", to: "shop" } }), T0)).toEqual({
       due: [],
       lines: [
         "pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then",
       ],
     });
+    expect(clock.moving("pop")).toBe(true);
   });
 
   test("tears an app down once it has been leaving for 24 hours", () => {

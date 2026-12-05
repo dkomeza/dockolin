@@ -428,6 +428,39 @@ function renamed() {
   return fake;
 }
 
+describe("an app whose repo is renamed, with no name in its config and main unchanged", () => {
+  test("counts its old name down, as the new name the repo gives it waits", async () => {
+    const fake = world({
+      "dkomeza/pop": withConfig(202),
+      "dkomeza/shop": withConfig(202),
+    });
+    fake.state.installed = ["dkomeza/pop"];
+    fake.state.onServer = [POP_ON_SERVER];
+    expect(await fake.loop(T0)).toEqual(["pop"]);
+
+    fake.state.installed = ["dkomeza/shop"];
+    expect(await fake.loop(at(HOUR_MS))).toEqual([]);
+    expect(fake.state.logs).toEqual([
+      `pop: dkomeza/shop now names its app shop, so pop's deploys stopped. pop is torn down at ${at(HOUR_MS + TEARDOWN_AFTER_MS).toISOString()}, keeping its data volumes, then shop starts, unless the name goes back to pop before then`,
+    ]);
+    expect(fake.state.notes).toEqual([
+      "shop: nothing of dkomeza/shop is deployed while dkomeza/shop moves from pop to shop: shop starts once pop is torn down",
+    ]);
+  });
+
+  test("refuses a new name that isn't an app's, saying to set name", async () => {
+    const fake = world({ "dkomeza/pop": withConfig(202), "dkomeza/my-app": withConfig(202) });
+    fake.state.installed = ["dkomeza/pop"];
+    fake.state.onServer = [POP_ON_SERVER];
+    await fake.loop(T0);
+
+    fake.state.installed = ["dkomeza/my-app"];
+    expect(await fake.loop(at(HOUR_MS))).toEqual([]);
+    expect(logged(errors).at(-1)).toContain(`set name in ${DEPLOY_CONFIG_PATH}`);
+    expect(fake.state.logs).toEqual([]);
+  });
+});
+
 describe("an app whose repo now names it otherwise", () => {
   test("counts its old name down, and starts the new one only once the old is torn down", async () => {
     const fake = renamed();
@@ -437,7 +470,7 @@ describe("an app whose repo now names it otherwise", () => {
       "pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then",
     ]);
     expect(fake.state.notes).toEqual([
-      "shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: pop is torn down in 24 hours, then shop starts",
+      "shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: shop starts once pop is torn down",
     ]);
 
     expect(await fake.loop(at(TEARDOWN_AFTER_MS))).toEqual(["shop"]);
@@ -460,6 +493,44 @@ describe("an app whose repo now names it otherwise", () => {
     ]);
     await fake.loop(at(TEARDOWN_AFTER_MS));
     expect(fake.state.tornDown).toEqual([]);
+  });
+
+  test("is paused, not cancelled, while its config is broken, and ends when it was due", async () => {
+    const fake = renamed();
+    await fake.loop(T0);
+    const pop = fake.repo("dkomeza/pop");
+
+    pop.files[DEPLOY_CONFIG_PATH] = "name: shop\ndomain: [";
+    pop.main = COMMIT_B;
+    expect(await fake.loop(at(20 * HOUR_MS))).toEqual([]);
+    await fake.loop(at(TEARDOWN_AFTER_MS + HOUR_MS));
+    expect(fake.state.logs).toEqual([]);
+    expect(fake.state.tornDown).toEqual([]);
+
+    pop.files[DEPLOY_CONFIG_PATH] = config({ name: "shop" });
+    pop.main = "c".repeat(40);
+    expect(await fake.loop(at(TEARDOWN_AFTER_MS + 2 * HOUR_MS))).toEqual(["shop"]);
+    expect(fake.state.tornDown).toEqual(["pop"]);
+  });
+
+  test("ends at its first due time, though its config broke and was fixed meanwhile", async () => {
+    const fake = renamed();
+    await fake.loop(T0);
+    const pop = fake.repo("dkomeza/pop");
+
+    pop.files[DEPLOY_CONFIG_PATH] = "name: shop\ndomain: [";
+    pop.main = COMMIT_B;
+    await fake.loop(at(20 * HOUR_MS));
+    expect(fake.state.logs.join("\n")).not.toContain("won't be torn down");
+    pop.files[DEPLOY_CONFIG_PATH] = config({ name: "shop" });
+    pop.main = "c".repeat(40);
+    await fake.loop(at(21 * HOUR_MS));
+    expect(fake.state.logs.join("\n")).not.toContain("won't be torn down");
+    await fake.loop(at(TEARDOWN_AFTER_MS - 1));
+    expect(fake.state.tornDown).toEqual([]);
+
+    expect(await fake.loop(at(TEARDOWN_AFTER_MS))).toEqual(["shop"]);
+    expect(fake.state.tornDown).toEqual(["pop"]);
   });
 
   for (const [what, files] of [
@@ -497,7 +568,6 @@ describe("picking the apps", () => {
           claim("o/c", 3, "c", "c.example.com"),
         ],
         [],
-        T0,
       ),
     ).toEqual(
       new Map([
@@ -509,25 +579,20 @@ describe("picking the apps", () => {
 
   test("refuses nothing of apps with their own names and domains", () => {
     expect(
-      pickApps(
-        [claim("o/a", 1, "a", "a.example.com"), claim("o/b", 2, "b", "b.example.com")],
-        [],
-        T0,
-      ),
+      pickApps([claim("o/a", 1, "a", "a.example.com"), claim("o/b", 2, "b", "b.example.com")], []),
     ).toEqual(new Map());
   });
 
-  test("says a move waits for the old name's teardown, however long is left", () => {
+  test("says a move waits for the old name's teardown, with no time in it to change hourly", () => {
     const holder: Holder = {
       name: "pop",
       repo: "o/pop",
       repoId: 1,
       fate: { kind: "moved", to: "shop" },
-      endsAt: undefined,
     };
 
-    expect(pickApps([claim("o/pop", 1, "shop", "a.example.com")], [holder], T0)).toEqual(
-      new Map([[1, "o/pop moves from pop to shop: pop is torn down first, then shop starts"]]),
+    expect(pickApps([claim("o/pop", 1, "shop", "a.example.com")], [holder])).toEqual(
+      new Map([[1, "o/pop moves from pop to shop: shop starts once pop is torn down"]]),
     );
   });
 });

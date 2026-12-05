@@ -11,7 +11,8 @@ import { run } from "./run";
 // hours. Its repo coming back before then cancels that. So does an app whose
 // repo now names its app otherwise, by a config that reads fine: the old
 // name's objects are torn down after the same 24 hours, then the new name
-// starts. Naming it back cancels that. A failed listing never counts. The
+// starts. Naming it back, by a config that reads fine, cancels that; a
+// broken or missing config pauses it. A failed listing never counts. The
 // countdown lives in memory: a restart starts it again, which only delays
 // the teardown. Nothing else tears an app down: a deploy config deleted from
 // `main`, or refused, only stops its deploys.
@@ -35,7 +36,11 @@ const HOUR_MS = 60 * 60_000;
 export type Fate =
   /** Its repo is installed and keeps its name, or has no config that says otherwise. */
   | { kind: "stays" }
-  /** Its repo's config couldn't be read this loop: its countdown neither starts, moves on nor ends. */
+  /**
+   * Its repo's config couldn't be read this loop, or, while it moves to
+   * another name, is refused or missing: its countdown neither starts,
+   * moves on, is cancelled nor ends.
+   */
   | { kind: "unknown" }
   /** Its repo left the installation. */
   | { kind: "left" }
@@ -47,7 +52,7 @@ export const leaves = (fate: Fate): fate is Extract<Fate, { kind: "left" | "move
   fate.kind === "left" || fate.kind === "moved";
 
 /** `n hours`, or `1 hour`. */
-export const hours = (ms: number) => {
+const hours = (ms: number) => {
   const count = Math.ceil(ms / HOUR_MS);
   return `${count} ${count === 1 ? "hour" : "hours"}`;
 };
@@ -113,10 +118,9 @@ export function countdown() {
       return { due, lines: said };
     },
 
-    /** When the app's countdown ends, or undefined while it has none. */
-    endsAt(name: string): Date | undefined {
-      const running = started.get(name);
-      return running === undefined ? undefined : at(running.since);
+    /** Whether the app is counting down because its repo now names it otherwise. */
+    moving(name: string): boolean {
+      return started.get(name)?.fate.kind === "moved";
     },
   };
 }

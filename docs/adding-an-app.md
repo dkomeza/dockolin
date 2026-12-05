@@ -266,9 +266,14 @@ Meanwhile the agent says so:
 
 ```text
 pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then
-shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: pop is torn down in 24 hours, then shop starts
+shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: shop starts once pop is torn down
 ```
 
-Changing the name back before then cancels it. Only a config that reads fine
-starts this: a refused or missing one never does. The new name's data
-volumes start empty: copy the old ones' data across by hand if you need it.
+Changing the name back before then, by a config that reads fine, cancels it.
+Only a config that reads fine starts it, too: a refused or missing one never
+does. A config that breaks, or goes missing, while the name moves pauses the
+move rather than cancelling it: nothing is torn down, and nothing starts,
+until a config that reads fine says which name it is. If that is still the
+new name, the old one is torn down when it was first due. The countdown says
+how long is left once an hour. The new name's data volumes start empty: copy
+the old ones' data across by hand if you need it.

@@ -13,7 +13,7 @@ import type { InstalledRepo } from "./github-app";
 import type { AppSource } from "./load";
 import { shortSha } from "./naming";
 import type { AppOnServer } from "./newts";
-import { countdown, type Fate, hours, leaves } from "./teardown";
+import { countdown, type Fate, leaves } from "./teardown";
 
 // The apps are the repos the agent's GitHub App is installed on (BAN-119).
 // The App is private, so only its owner can install it on a repo, which
@@ -51,14 +51,14 @@ export type FoundApp = { entry: AppEntry; commit: string; config: DeployConfig }
 /** One installed repo's claim: the name and domain its config gives it. */
 export type Claim = { repo: string; repoId: number; name: string; domain: string };
 
-/** An app on the server, with its fate this loop and when its countdown ends, if it has one. */
-export type Holder = AppOnServer & { fate: Fate; endsAt: Date | undefined };
+/** An app on the server, with its fate this loop. */
+export type Holder = AppOnServer & { fate: Fate };
 
 /**
  * Each claim's refusal, by its repo's ID, as the top of this file says. A
  * claim with none is missing from the map. Pure, so it is unit-tested.
  */
-export function pickApps(claims: Claim[], holders: Holder[], now: Date): Map<number, string> {
+export function pickApps(claims: Claim[], holders: Holder[]): Map<number, string> {
   const refused = new Map<number, string>();
   for (const claim of claims) {
     const moving = holders.find(
@@ -75,11 +75,8 @@ export function pickApps(claims: Claim[], holders: Holder[], now: Date): Map<num
     );
     let why: string | undefined;
     if (moving !== undefined) {
-      const when =
-        moving.endsAt === undefined
-          ? "first"
-          : `in ${hours(Math.max(0, moving.endsAt.getTime() - now.getTime()))}`;
-      why = `${claim.repo} moves from ${moving.name} to ${claim.name}: ${moving.name} is torn down ${when}, then ${claim.name} starts`;
+      // No time left in it, so it is logged once: the countdown says how long.
+      why = `${claim.repo} moves from ${moving.name} to ${claim.name}: ${claim.name} starts once ${moving.name} is torn down`;
     } else if (held !== undefined) {
       why = leaves(held.fate)
         ? `${held.repo}'s app, which is being torn down, holds the name ${claim.name}`
@@ -100,27 +97,43 @@ const noMain = (error: unknown) =>
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/** A config's text at a commit, parsed: what is kept between loops. */
+type Parsed =
+  | { kind: "none"; why: string }
+  | { kind: "config"; config: DeployConfig }
+  | { kind: "refused"; why: string };
+
 /**
- * Reads each repo's config, again only when its `main` moves. That a repo
- * isn't an app is logged once while it lasts, a refused config once per
- * commit, and a failed read every loop.
+ * Reads each repo's config, again only when its `main` moves. The app's
+ * name is worked out on every read, from the config and the repo's name
+ * now, so a renamed repo's name is never stale. That a repo isn't an app is
+ * logged once while it lasts, a refusal once per commit and reason, and a
+ * failed read every loop.
  */
 function configReader() {
+  /** Each repo's config, parsed, at the commit it was read at, by the repo's ID. */
+  const parsed = new Map<number, { commit: string; parsed: Parsed }>();
   /** Each repo's latest read, by its ID. */
   const reads = new Map<number, Read>();
   /** The repos last logged as not being apps, with why. */
   const notApps = new Map<number, string>();
+  /** Each repo's refusal last logged, as its commit and why. */
+  const refusalsLogged = new Map<number, string>();
 
-  async function fresh({ repo, id }: InstalledRepo, source: AppSource) {
+  /** The config at `main`, parsed, or undefined when GitHub couldn't be read. */
+  async function parsedAt(
+    { repo, id }: InstalledRepo,
+    source: AppSource,
+  ): Promise<{ commit: string | undefined; parsed: Parsed } | undefined> {
     let commit: string;
     try {
       commit = await source.mainCommit();
     } catch (error) {
-      if (noMain(error)) return { kind: "none", why: "no main" } satisfies Read;
+      if (noMain(error)) return { commit: undefined, parsed: { kind: "none", why: "no main" } };
       console.error(`${repo}: couldn't read its main, so its deploys wait: ${errorText(error)}`);
       return undefined;
     }
-    const previous = reads.get(id);
+    const previous = parsed.get(id);
     if (previous?.commit === commit) return previous;
     let text: string | undefined;
     try {
@@ -131,15 +144,32 @@ function configReader() {
       );
       return undefined;
     }
+    let found: Parsed;
     if (text === undefined) {
-      return { kind: "none", why: `no ${DEPLOY_CONFIG_PATH} on main`, commit } satisfies Read;
+      found = { kind: "none", why: `no ${DEPLOY_CONFIG_PATH} on main` };
+    } else {
+      try {
+        found = { kind: "config", config: parseDeployConfig(text) };
+      } catch (error) {
+        if (!(error instanceof AppConfigError)) throw error;
+        found = { kind: "refused", why: error.message };
+      }
     }
+    const kept = { commit, parsed: found };
+    parsed.set(id, kept);
+    return kept;
+  }
+
+  /** What the parsed config makes of the repo, under its name now. */
+  function readOf(repo: string, commit: string | undefined, found: Parsed): Read {
+    if (found.kind === "none") return { kind: "none", why: found.why, commit };
+    if (commit === undefined) throw new Error(`${repo}: a config with no commit`);
+    if (found.kind === "refused") return { kind: "refused", commit, why: found.why };
     try {
-      const config = parseDeployConfig(text);
-      return { kind: "app", commit, config, name: appNameOf(config, repo) } satisfies Read;
+      return { kind: "app", commit, config: found.config, name: appNameOf(found.config, repo) };
     } catch (error) {
       if (!(error instanceof AppConfigError)) throw error;
-      return { kind: "refused", commit, why: error.message } satisfies Read;
+      return { kind: "refused", commit, why: error.message };
     }
   }
 
@@ -150,9 +180,9 @@ function configReader() {
     /** The repo's read this loop, or undefined when GitHub couldn't be read. */
     async read(installed: InstalledRepo, source: AppSource): Promise<Read | undefined> {
       const { repo, id } = installed;
-      const current: Read | undefined = await fresh(installed, source);
-      if (current === undefined) return undefined;
-      const previous = reads.get(id);
+      const at = await parsedAt(installed, source);
+      if (at === undefined) return undefined;
+      const current = readOf(repo, at.commit, at.parsed);
       reads.set(id, current);
       if (current.kind === "none") {
         if (notApps.get(id) !== current.why) {
@@ -162,13 +192,16 @@ function configReader() {
       } else {
         notApps.delete(id);
       }
-      if (
-        current.kind === "refused" &&
-        (previous?.kind !== "refused" || previous.commit !== current.commit)
-      ) {
-        console.error(
-          `${repo}: the deploy config at main ${shortSha(current.commit)} is refused, so nothing of it is deployed until main fixes it: ${current.why}`,
-        );
+      if (current.kind === "refused") {
+        const key = `${current.commit} ${current.why}`;
+        if (refusalsLogged.get(id) !== key) {
+          console.error(
+            `${repo}: the deploy config at main ${shortSha(current.commit)} is refused, so nothing of it is deployed until main fixes it: ${current.why}`,
+          );
+        }
+        refusalsLogged.set(id, key);
+      } else {
+        refusalsLogged.delete(id);
       }
       return current;
     },
@@ -245,8 +278,14 @@ export function installedApps(deps: InstalledDeps) {
         );
         return undefined;
       });
-      if (onServer !== undefined) lastOnServer = onServer;
       const repos = lastRepos ?? [];
+      // Each app under its repo's full name now: a label's is stale after a rename.
+      const fullNames = new Map(repos.map((installed) => [installed.id, installed.repo]));
+      const current = onServer?.map((app) => ({
+        ...app,
+        repo: fullNames.get(app.repoId) ?? app.repo,
+      }));
+      if (current !== undefined) lastOnServer = current;
 
       // Every repo's config, this loop's read or, when GitHub failed, undefined.
       const reads = new Map<number, Read | undefined>();
@@ -258,12 +297,16 @@ export function installedApps(deps: InstalledDeps) {
         if (!installedIds.has(app.repoId)) return { kind: "left" };
         const read = reads.get(app.repoId);
         if (read === undefined) return { kind: "unknown" };
-        if (read.kind === "app" && read.name !== app.name) return { kind: "moved", to: read.name };
-        return { kind: "stays" };
+        if (read.kind === "app") {
+          return read.name === app.name ? { kind: "stays" } : { kind: "moved", to: read.name };
+        }
+        // Only a config that reads fine and names it again cancels a move:
+        // a broken or missing one pauses it.
+        return clock.moving(app.name) ? { kind: "unknown" } : { kind: "stays" };
       };
 
-      if (listed !== undefined && onServer !== undefined) {
-        const { due, lines } = clock.update(onServer, fateOf, now);
+      if (listed !== undefined && current !== undefined) {
+        const { due, lines } = clock.update(current, fateOf, now);
         for (const line of lines) deps.log(line);
         // A name is free in the same loop its teardown ends.
         const gone = await tearDownDue(due, fateOf);
@@ -284,12 +327,8 @@ export function installedApps(deps: InstalledDeps) {
         // One GitHub couldn't read this loop waits, but still claims its name.
         if (reads.get(installed.id) !== undefined) candidates.push({ installed, read });
       }
-      const holders = lastOnServer.map((app) => ({
-        ...app,
-        fate: fateOf(app),
-        endsAt: clock.endsAt(app.name),
-      }));
-      const refusals = pickApps(claims, holders, now);
+      const holders = lastOnServer.map((app) => ({ ...app, fate: fateOf(app) }));
+      const refusals = pickApps(claims, holders);
       const apps: FoundApp[] = [];
       for (const { installed, read } of candidates) {
         const why = refusals.get(installed.id);
