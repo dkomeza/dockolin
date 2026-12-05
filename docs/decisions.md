@@ -79,11 +79,14 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   lists the repos its GitHub App is installed on, on every loop, and a repo
   with a deploy config on its `main` is an app. The App is private, so only
   dkomeza can install it on a repo, which makes the installation as safe an
-  allowlist as the file was. An app's name is its config's `name`, or else its
-  repo's: two installed repos that claim one name, or overlapping domains, are
-  both refused. Removing a repo from the installation stops its deploys at
-  once, and tears the app down after 24 hours, keeping its installations'
-  data volumes ([adding-an-app.md](adding-an-app.md#removing-an-app)).
+  allowlist as the file was. Repos are known by their numeric IDs, so a
+  rename is safe. An app's name is its config's `name`, or else its repo's:
+  an app on the server keeps its name while its repo is installed, and two
+  installed repos that claim a name nobody holds, or overlapping domains, are
+  both refused. Removing a repo from the installation, or changing its app's
+  name, stops the old app's deploys at once, and tears it down after 24
+  hours, keeping its installations' data volumes
+  ([adding-an-app.md](adding-an-app.md#removing-an-app)).
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

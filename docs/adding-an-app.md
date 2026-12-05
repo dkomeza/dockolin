@@ -9,8 +9,9 @@ the server, and no restart (BAN-119).
 The agent makes the rest itself: the app's networks, its Pangolin sites and
 their Newts, and its long-lived installations' resources. Nothing in the
 app's repo can name its own sites, networks or secrets directory: those come
-from the app's name, which two repos can't share, so one app can't take over
-another's. What stays manual is the app's domain in Pangolin, DNS,
+from the app's name. Two installed repos can't share a name, and an app on
+the server keeps its name while its repo is installed, even while that
+repo's config is broken, so one app can't take over another's. What stays manual is the app's domain in Pangolin, DNS,
 certificates and the app's secrets: see [3. What stays manual](#3-what-stays-manual).
 
 The steps below are for `pop`. Swap in your app's name.
@@ -91,8 +92,9 @@ Applications → Installed GitHub Apps → dockolin → Configure**, then under
 **Repository access**, add `dkomeza/pop`. See
 [github-app.md](github-app.md#registering-the-app).
 
-That is all the agent needs: on its next loop, within 30 seconds, it finds
-the repo, reads its config and starts on the app (see
+That is all the agent needs: on its next loop, it finds the repo, reads its
+config and starts on the app. The agent sleeps 30 seconds between loops, and a
+loop may run a deploy before it gets to the new app (see
 [4. What the agent does](#4-what-the-agent-does)).
 
 The App's permissions are the same for every repo, so nothing else changes.
@@ -242,6 +244,31 @@ those by hand. If a step fails, such as Pangolin being down, the agent says
 so and tries the whole teardown again on the next loop. Until the teardown
 ends, no other repo can take the name `pop`.
 
-Only removing the repo from the installation tears an app down. Deleting its
-deploy config from `main`, or a config the agent refuses, only stops its
-deploys: its Previews and installations keep running as they are.
+Only removing the repo from the installation, or renaming the app (below),
+tears an app down. Deleting its deploy config from `main`, or a config the
+agent refuses, only stops its deploys: its Previews and installations keep
+running as they are, and the app keeps its name.
+
+## Renaming a repo, or an app
+
+The agent knows each repo by its numeric ID on GitHub, so renaming the repo,
+or transferring it to another owner within the installation, is safe: the
+app carries on, and the agent shows the repo's new name from the next loop.
+The app's name doesn't change with it when the config sets `name`. When it
+doesn't, the app's name is the repo's name, so renaming the repo renames the
+app too, as below.
+
+Changing the app's name, its config's `name` or the repo's name it comes
+from, tears the old name's app down, as removing the repo does: its deploys
+stop at once, and its objects are torn down after 24 hours, keeping its data
+volumes. The new name starts only then, so one repo never runs two apps.
+Meanwhile the agent says so:
+
+```text
+pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then
+shop: nothing of dkomeza/pop is deployed while dkomeza/pop moves from pop to shop: pop is torn down in 24 hours, then shop starts
+```
+
+Changing the name back before then cancels it. Only a config that reads fine
+starts this: a refused or missing one never does. The new name's data
+volumes start empty: copy the old ones' data across by hand if you need it.

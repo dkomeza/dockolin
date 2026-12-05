@@ -34,11 +34,17 @@ export type InstallationTokens = {
   /** An installation token for `repo` (`owner/name`), from the cache while it has time left. */
   tokenFor(repo: string): Promise<string>;
   /**
-   * Every repo (`owner/name`) of every installation of the App, in GitHub's
-   * order. Throws when any part of the listing fails: never a part of it.
+   * Every repo of every installation of the App, in GitHub's order. Throws
+   * when any part of the listing fails: never a part of it.
    */
-  installedRepos(): Promise<string[]>;
+  installedRepos(): Promise<InstalledRepo[]>;
 };
+
+/**
+ * A repo the App is installed on: its numeric ID, which a rename or a
+ * transfer keeps, and its `owner/name` now.
+ */
+export type InstalledRepo = { id: number; repo: string };
 
 type Cached = { token: string; expiresAt: Date };
 
@@ -142,7 +148,7 @@ export function installationTokens(
     return minted.token;
   }
 
-  async function installedRepos(): Promise<string[]> {
+  async function installedRepos(): Promise<InstalledRepo[]> {
     let signed: string | undefined;
     // Signed only when a call needs it: a listing with every token cached needs one anyway.
     const jwt = () => (signed ??= appJwt(appId, privateKey(), now()));
@@ -151,7 +157,7 @@ export function installationTokens(
       // No total here: a page short of full is the last.
       return { batch, done: () => batch.length < PAGE_SIZE };
     });
-    const repos: string[] = [];
+    const repos: InstalledRepo[] = [];
     for (const installation of installations) {
       const id = asNumber(asObject(installation, "installation").id, "installation.id");
       const token = await listingToken(id, jwt);
@@ -168,7 +174,11 @@ export function installationTokens(
         },
       );
       for (const repo of listed) {
-        repos.push(asString(asObject(repo, "repository").full_name, "repository.full_name"));
+        const fields = asObject(repo, "repository");
+        repos.push({
+          id: asNumber(fields.id, "repository.id"),
+          repo: asString(fields.full_name, "repository.full_name"),
+        });
       }
     }
     return repos;

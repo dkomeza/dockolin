@@ -19,8 +19,8 @@ import { writeRendered } from "./template";
 // Each app's two networks and two Newts (BAN-113), which the agent keeps up
 // as the Compose project `<app>-newts`, from the app's name and the subnets
 // the agent picked for it (subnets.ts, BAN-120). Nothing of it comes from the
-// app's repo. Its Newts are labelled with the app's name and repo, which is
-// how the agent finds, even after a restart, an app whose repo has left the
+// app's repo. Its Newts are labelled with the app's name and its repo's ID
+// and name, which is how the agent finds, even after a restart, an app whose repo has left the
 // GitHub App's installation, to tear it down (teardown.ts, BAN-119).
 //
 // - `<app>-previews`: the routed container of each of the app's Previews,
@@ -47,10 +47,18 @@ export type NewtKind = (typeof NEWTS)[number];
 export const newtEnvFile = (dir: string, app: string, kind: NewtKind) =>
   join(dir, `${app}-${kind}.env`);
 
-type NewtsEntry = Pick<EntryWithSubnets, "name" | "repo" | "subnets">;
+type NewtsEntry = Pick<EntryWithSubnets, "name" | "repo" | "repoId" | "subnets">;
 
-/** The labels of an app's Newts: the record of the apps on the server. */
-export const APP_LABELS = { app: "dockolin.app", repo: "dockolin.repo" } as const;
+/**
+ * The labels of an app's Newts: the record of the apps on the server. The
+ * repo's numeric ID is the key; its full name is for people, and is
+ * refreshed on the next `up` after a rename.
+ */
+export const APP_LABELS = {
+  app: "dockolin.app",
+  repoId: "dockolin.repo-id",
+  repo: "dockolin.repo",
+} as const;
 
 /**
  * The Compose file of an app's `<app>-newts` project: its two internal
@@ -81,7 +89,11 @@ export function newtsCompose(entry: NewtsEntry, envDir: string) {
       env_file: [newtEnvFile(envDir, entry.name, kind)],
       // On the Newts, not the networks: Compose would make a network again
       // to change its labels, with the app's Previews still on it.
-      labels: { [APP_LABELS.app]: entry.name, [APP_LABELS.repo]: entry.repo },
+      labels: {
+        [APP_LABELS.app]: entry.name,
+        [APP_LABELS.repoId]: String(entry.repoId),
+        [APP_LABELS.repo]: entry.repo,
+      },
       environment: { CONFIG_FILE: "/tmp/newt.json", DISABLE_SSH: "true", DISABLE_CLIENTS: "true" },
       // No Docker socket and no blueprint file: the agent alone makes resources.
       networks: { [kind]: { ipv4_address: newtAddress(subnet) }, tunnel: {} },
@@ -175,17 +187,17 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
  */
 export async function loopNetworks(
   deps: NetworksDeps,
-): Promise<(entry: Pick<AppEntry, "name" | "repo">) => Promise<AppNetworks>> {
+): Promise<(entry: Pick<AppEntry, "name" | "repo" | "repoId">) => Promise<AppNetworks>> {
   const networks = await deps.listNetworks().catch((error: unknown) => errorText(error));
   const claimed: string[] = [];
-  return async ({ name: app, repo }) => {
+  return async ({ name: app, repo, repoId }) => {
     try {
       if (typeof networks === "string") {
         throw new Error(`couldn't list Docker's networks: ${networks}`);
       }
       const { subnets, picked } = subnetsFor(app, networks, claimed);
       claimed.push(subnets.previews, subnets.longLived);
-      await deps.ensureNewts({ name: app, repo, subnets });
+      await deps.ensureNewts({ name: app, repo, repoId, subnets });
       const names = newtsNames(app);
       const nameOf = { previews: names.previewsNetwork, longLived: names.longLivedNetwork };
       for (const kind of picked) {
@@ -201,18 +213,20 @@ export async function loopNetworks(
 }
 
 /** An app that has Newts on the server, by their labels. */
-export type AppOnServer = Pick<AppEntry, "name" | "repo">;
+export type AppOnServer = Pick<AppEntry, "name" | "repo" | "repoId">;
 
 /**
- * The apps in `docker ps`'s `<name>\t<repo>` lines of the Newts' labels,
- * each once, leaving out any label that isn't an app's name or a repo. Pure,
- * so it is unit-tested.
+ * The apps in `docker ps`'s `<name>\t<repo ID>\t<repo>` lines of the Newts'
+ * labels, each once, leaving out any label that isn't an app's name, a
+ * repo's ID or a repo. Pure, so it is unit-tested.
  */
 export function appsFromNewts(listed: string): AppOnServer[] {
   const apps = new Map<string, AppOnServer>();
   for (const line of lines(listed)) {
-    const [name = "", repo = ""] = line.split("\t");
-    if (APP_NAME.test(name) && REPO.test(repo) && !apps.has(name)) apps.set(name, { name, repo });
+    const [name = "", id = "", repo = ""] = line.split("\t");
+    if (APP_NAME.test(name) && /^[1-9][0-9]*$/.test(id) && REPO.test(repo) && !apps.has(name)) {
+      apps.set(name, { name, repo, repoId: Number(id) });
+    }
   }
   return [...apps.values()];
 }
@@ -227,7 +241,7 @@ export async function appsOnServer(): Promise<AppOnServer[]> {
       "--filter",
       `label=${APP_LABELS.app}`,
       "--format",
-      `{{.Label "${APP_LABELS.app}"}}\t{{.Label "${APP_LABELS.repo}"}}`,
+      `{{.Label "${APP_LABELS.app}"}}\t{{.Label "${APP_LABELS.repoId}"}}\t{{.Label "${APP_LABELS.repo}"}}`,
     ],
     { timeoutMs: INSPECT_TIMEOUT_MS },
   );

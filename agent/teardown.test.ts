@@ -6,7 +6,7 @@ import type { Site } from "./pangolin";
 import type { PangolinResource } from "./planner";
 import {
   countdown,
-  leavingApps,
+  type Fate,
   REMIND_EVERY_MS,
   TEARDOWN_AFTER_MS,
   tearDown,
@@ -23,77 +23,113 @@ const T0 = new Date("2026-12-05T12:00:00Z");
 const HOUR_MS = 60 * 60_000;
 const at = (ms: number) => new Date(T0.getTime() + ms);
 
-const POP = { name: "pop", repo: "dkomeza/pop" };
-const BANKI = { name: "banki", repo: "dkomeza/banki" };
+const POP = { name: "pop", repo: "dkomeza/pop", repoId: 202 };
+const BANKI = { name: "banki", repo: "dkomeza/banki", repoId: 101 };
 
-describe("the apps leaving", () => {
-  test("are the apps on the server whose repo isn't installed, whatever its case", () => {
-    expect(leavingApps([POP, BANKI], ["dkomeza/Banki"])).toEqual([POP]);
-  });
-});
+const STAYS: Fate = { kind: "stays" };
+const LEFT: Fate = { kind: "left" };
+/** Every app's fate, by its name; stays when not given. */
+const fates =
+  (byName: Record<string, Fate>) =>
+  (app: { name: string }): Fate =>
+    byName[app.name] ?? STAYS;
 
 describe("the countdown", () => {
-  test("starts when an app's repo is first missing, and says when it will be torn down", () => {
+  test("starts when an app's repo first leaves, and says when it will be torn down", () => {
     const clock = countdown();
 
-    expect(clock.update([POP, BANKI], ["dkomeza/banki"], T0)).toEqual({
+    expect(clock.update([POP, BANKI], fates({ pop: LEFT }), T0)).toEqual({
       due: [],
       lines: [
         "pop: dkomeza/pop left the GitHub App's installation, so its deploys stopped. It is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, unless the repo is added back before then",
       ],
     });
+    expect(clock.endsAt("pop")).toEqual(at(TEARDOWN_AFTER_MS));
+    expect(clock.endsAt("banki")).toBeUndefined();
   });
 
-  test("tears an app down once its repo has been missing for 24 hours", () => {
-    const clock = countdown();
-    clock.update([POP], [], T0);
+  test("starts too when the app's repo now names it otherwise, saying what starts after", () => {
+    expect(countdown().update([POP], fates({ pop: { kind: "moved", to: "shop" } }), T0)).toEqual({
+      due: [],
+      lines: [
+        "pop: dkomeza/pop now names its app shop, so pop's deploys stopped. pop is torn down at 2026-12-06T12:00:00.000Z, keeping its data volumes, then shop starts, unless the name goes back to pop before then",
+      ],
+    });
+  });
 
-    expect(clock.update([POP], [], at(TEARDOWN_AFTER_MS - 1)).due).toEqual([]);
-    expect(clock.update([POP], [], at(TEARDOWN_AFTER_MS)).due).toEqual([POP]);
+  test("tears an app down once it has been leaving for 24 hours", () => {
+    const clock = countdown();
+    const leaving = fates({ pop: LEFT });
+    clock.update([POP], leaving, T0);
+
+    expect(clock.update([POP], leaving, at(TEARDOWN_AFTER_MS - 1)).due).toEqual([]);
+    expect(clock.update([POP], leaving, at(TEARDOWN_AFTER_MS)).due).toEqual([POP]);
     // Still due on the next loop, should the teardown have failed.
-    expect(clock.update([POP], [], at(TEARDOWN_AFTER_MS + 30_000)).due).toEqual([POP]);
+    expect(clock.update([POP], leaving, at(TEARDOWN_AFTER_MS + 30_000)).due).toEqual([POP]);
   });
 
   test("says how long is left once an hour, not every loop", () => {
     const clock = countdown();
-    clock.update([POP], [], T0);
+    const leaving = fates({ pop: LEFT });
+    clock.update([POP], leaving, T0);
 
-    expect(clock.update([POP], [], at(30_000)).lines).toEqual([]);
-    expect(clock.update([POP], [], at(REMIND_EVERY_MS - 1)).lines).toEqual([]);
-    expect(clock.update([POP], [], at(REMIND_EVERY_MS)).lines).toEqual([
+    expect(clock.update([POP], leaving, at(30_000)).lines).toEqual([]);
+    expect(clock.update([POP], leaving, at(REMIND_EVERY_MS - 1)).lines).toEqual([]);
+    expect(clock.update([POP], leaving, at(REMIND_EVERY_MS)).lines).toEqual([
       "pop: torn down in 23 hours, at 2026-12-06T12:00:00.000Z, unless dkomeza/pop is added back to the GitHub App's installation",
     ]);
-    expect(clock.update([POP], [], at(REMIND_EVERY_MS + 30_000)).lines).toEqual([]);
-    expect(clock.update([POP], [], at(23.5 * HOUR_MS)).lines).toEqual([
+    expect(clock.update([POP], leaving, at(REMIND_EVERY_MS + 30_000)).lines).toEqual([]);
+    expect(clock.update([POP], leaving, at(23.5 * HOUR_MS)).lines).toEqual([
       "pop: torn down in 1 hour, at 2026-12-06T12:00:00.000Z, unless dkomeza/pop is added back to the GitHub App's installation",
     ]);
   });
 
   test("is cancelled when the repo comes back, and starts from zero if it leaves again", () => {
     const clock = countdown();
-    clock.update([POP], [], T0);
+    clock.update([POP], fates({ pop: LEFT }), T0);
 
-    expect(clock.update([POP], ["dkomeza/pop"], at(20 * HOUR_MS))).toEqual({
+    expect(clock.update([POP], fates({}), at(20 * HOUR_MS))).toEqual({
       due: [],
       lines: [
         "pop: dkomeza/pop is back in the GitHub App's installation, so it won't be torn down",
       ],
     });
-    clock.update([POP], [], at(21 * HOUR_MS));
-    expect(clock.update([POP], [], at(TEARDOWN_AFTER_MS + 1)).due).toEqual([]);
-    expect(clock.update([POP], [], at(21 * HOUR_MS + TEARDOWN_AFTER_MS)).due).toEqual([POP]);
+    clock.update([POP], fates({ pop: LEFT }), at(21 * HOUR_MS));
+    expect(clock.update([POP], fates({ pop: LEFT }), at(TEARDOWN_AFTER_MS + 1)).due).toEqual([]);
+    expect(
+      clock.update([POP], fates({ pop: LEFT }), at(21 * HOUR_MS + TEARDOWN_AFTER_MS)).due,
+    ).toEqual([POP]);
+  });
+
+  test("is cancelled when the name goes back", () => {
+    const clock = countdown();
+    clock.update([POP], fates({ pop: { kind: "moved", to: "shop" } }), T0);
+
+    expect(clock.update([POP], fates({}), at(HOUR_MS)).lines).toEqual([
+      "pop: dkomeza/pop no longer moves it to shop, so it won't be torn down",
+    ]);
+  });
+
+  test("neither starts, moves on nor ends while the app's config can't be read", () => {
+    const clock = countdown();
+    const unknown = fates({ pop: { kind: "unknown" } });
+
+    expect(clock.update([POP], unknown, T0)).toEqual({ due: [], lines: [] });
+    clock.update([POP], fates({ pop: LEFT }), T0);
+    expect(clock.update([POP], unknown, at(TEARDOWN_AFTER_MS))).toEqual({ due: [], lines: [] });
+    expect(clock.update([POP], fates({ pop: LEFT }), at(TEARDOWN_AFTER_MS)).due).toEqual([POP]);
   });
 
   test("forgets an app that is gone from the server, as once it is torn down", () => {
     const clock = countdown();
-    clock.update([POP], [], T0);
-    clock.update([], [], at(HOUR_MS));
+    clock.update([POP], fates({ pop: LEFT }), T0);
+    clock.update([], fates({}), at(HOUR_MS));
 
-    expect(clock.update([POP], [], at(TEARDOWN_AFTER_MS)).due).toEqual([]);
+    expect(clock.update([POP], fates({ pop: LEFT }), at(TEARDOWN_AFTER_MS)).due).toEqual([]);
   });
 
-  test("says nothing of an app whose repo is installed", () => {
-    expect(countdown().update([POP], ["dkomeza/pop"], T0)).toEqual({ due: [], lines: [] });
+  test("says nothing of an app that stays", () => {
+    expect(countdown().update([POP], fates({}), T0)).toEqual({ due: [], lines: [] });
   });
 });
 
@@ -201,7 +237,7 @@ function fakes(options: { failing?: string } = {}) {
         Promise.resolve([
           resource(1, "pop-pr-5", [12]),
           resource(2, "pop-edge", [13]),
-          // On pop's site, but not the agent's: left for the site's deletion.
+          // On pop's site, but not the agent's: left alone, it outlives the site.
           resource(3, "hand-made", [12]),
           // pop's name, but another site's.
           resource(4, "pop-pr-6", [99]),

@@ -34,13 +34,7 @@ import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts, withoutWaiting } from "./long-lived-planner";
 import { LogOnce, placeLongLivedResources } from "./long-lived-resources";
 import { keyOf, shortSha } from "./naming";
-import {
-  type AppOnServer,
-  appsOnServer,
-  ensureNewts,
-  loopNetworks,
-  networksOnServer,
-} from "./newts";
+import { appsOnServer, ensureNewts, loopNetworks, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
 import {
   type Action,
@@ -61,14 +55,14 @@ import {
   type SlugProject,
   slugImagesToCheck,
 } from "./slug-planner";
-import { countdown, leavingApps, tearDown, teardownDocker } from "./teardown";
+import { tearDown, teardownDocker } from "./teardown";
 
 // The pull agent (ADR-0008, ADR-0011, ADR-0017, BAN-109): every 30 s it first
 // moves itself onto the agent repo's `main` when that moved (ADR-0009,
 // BAN-111), then lists the repos its GitHub App is installed on, which are
 // the apps when their `main` has a deploy config (installed.ts, BAN-119), and
-// tears down an app whose repo has left the installation for 24 hours
-// (teardown.ts). For every app, it reads the app's deploy config from the
+// tears down an app whose repo has left the installation, or named it
+// otherwise, for 24 hours (teardown.ts). For every app, it reads the app's deploy config from the
 // app's `main`, observes its open PRs, Docker projects, Deployments, images
 // and Pangolin resources, asks each pool's planner what to do, and does it,
 // one action at a time. An app whose config is refused, or whose repo can't
@@ -79,8 +73,10 @@ const SLEEP_MS = 30_000;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 type Settings = {
-  /** The GitHub App's tokens, and the repos it is installed on: the apps. */
+  /** The GitHub App's tokens, and the repos it is installed on. */
   tokens: InstallationTokens;
+  /** The apps: see installed.ts. */
+  apps: ReturnType<typeof installedApps>;
   /** The org's Pangolin: each app's sites, and its Previews' and installations' resources. */
   pangolin: Pangolin;
   /** The PANGOLIN_ENDPOINT every app's Newts reach Pangolin at. */
@@ -114,12 +110,13 @@ async function start(): Promise<Settings> {
         `${HELPER} is still running after ${START_WAIT_MS / 60_000} minutes: leaving it, to be removed on the next start`,
       );
     }
-    return {
+    const settings = {
       tokens,
       pangolin: org,
       newtEndpoint: endpoint,
       agentToken: () => tokens.tokenFor(clone.AGENT_REPO),
     };
+    return { ...settings, apps: appsOf(settings) };
   } catch (error) {
     console.error(`Can't start: ${errorText(error)}`);
     return process.exit(1);
@@ -179,14 +176,6 @@ let appTurn = 0;
 /** The refusals, each logged once while it lasts. */
 const refusals = new LogOnce((line) => console.error(line));
 
-const installed = installedApps();
-const countdowns = countdown();
-
-/** The last successful listing of the installation's repos, which stands while listing fails. */
-let lastRepos: string[] | undefined;
-/** The apps on the server, by their Newts, as last listed. */
-let lastOnServer: AppOnServer[] = [];
-
 /** Each repo's GitHub adapter, with its installation token. */
 const gitHubs = new Map<string, GitHub>();
 
@@ -200,50 +189,20 @@ function gitHubOf(repo: string, tokens: InstallationTokens): GitHub {
 }
 
 /**
- * The installation's repos, as this loop lists them or, when that fails,
- * as the last listing did, and the apps on the server whose repos have left
- * it. Counts down each one's teardown on a successful listing, and tears
- * down those that are due (teardown.ts).
+ * The apps, found on every loop from the GitHub App's installation, with
+ * each app that leaves it, or is named otherwise, counted down and torn down
+ * (installed.ts, teardown.ts).
  */
-async function installation(settings: Settings, now: Date) {
-  const listed = await settings.tokens.installedRepos().catch((error: unknown) => {
-    refusals.note(
-      `Couldn't list the repos the GitHub App is installed on, so the last list stands, and no app is torn down: ${errorText(error)}`,
-    );
-    return undefined;
+function appsOf(settings: Omit<Settings, "apps">) {
+  return installedApps({
+    installedRepos: () => settings.tokens.installedRepos(),
+    appsOnServer,
+    tearDown: (app) =>
+      tearDown(app, { docker: teardownDocker, pangolin: settings.pangolin, newtsDir: NEWTS_DIR }),
+    sourceOf: (repo) => gitHubOf(repo, settings.tokens),
+    log: (line) => console.log(line),
+    note: (line) => refusals.note(line),
   });
-  if (listed !== undefined) lastRepos = listed;
-  const onServer = await appsOnServer().catch((error: unknown) => {
-    refusals.note(
-      `Couldn't list the apps on the server, so no app is torn down: ${errorText(error)}`,
-    );
-    return undefined;
-  });
-  if (onServer !== undefined) lastOnServer = onServer;
-  const repos = lastRepos ?? [];
-  if (listed !== undefined && onServer !== undefined) {
-    const { due, lines } = countdowns.update(onServer, listed, now);
-    for (const line of lines) console.log(line);
-    for (const app of due) {
-      try {
-        const { kept } = await tearDown(app.name, {
-          docker: teardownDocker,
-          pangolin: settings.pangolin,
-          newtsDir: NEWTS_DIR,
-        });
-        console.log(
-          kept.length === 0
-            ? `${app.name}: torn down, since ${app.repo} left the GitHub App's installation. It had no data volumes`
-            : `${app.name}: torn down, since ${app.repo} left the GitHub App's installation. Kept its data volumes, with their Snapshots: delete them by hand once you no longer need them: docker volume rm ${kept.join(" ")}`,
-        );
-      } catch (error) {
-        refusals.note(
-          `${app.name}: couldn't finish its teardown, so it is tried again next loop: ${errorText(error)}`,
-        );
-      }
-    }
-  }
-  return { repos, leaving: leavingApps(lastOnServer, repos) };
 }
 
 /** One app this loop: its config, its GitHub adapter, and what its actions act through. */
@@ -262,10 +221,9 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   // What the last loop refused is what this loop's refusals are checked against.
   refusals.next();
   const now = new Date();
-  // The apps, after any teardown that is due, which frees its name.
-  const { repos, leaving } = await installation(settings, now);
-  const found = await installed.find(repos, (repo) => gitHubOf(repo, settings.tokens), leaving);
-  for (const line of found.refused) refusals.note(line);
+  // The apps, after any teardown that is due: a name is free in the loop
+  // its teardown ends.
+  const found = await settings.apps.find(now);
   // Every app's subnets come from the networks on the server (BAN-120): its
   // own, read back, or a new block clear of all of them and of the blocks
   // picked for the apps before it this loop.
@@ -274,7 +232,7 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
     ensureNewts: (entry) => ensureNewts(entry, NEWTS_DIR),
     log: (line) => console.log(line),
   });
-  for (const { entry, commit, config } of found.apps) {
+  for (const { entry, commit, config } of found) {
     const github = gitHubOf(entry.repo, settings.tokens);
     // The app's sites, then its networks and Newts: its Previews and
     // installations join those networks, and Pangolin routes to them through

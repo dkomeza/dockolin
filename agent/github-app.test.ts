@@ -187,6 +187,13 @@ describe("installationTokens", () => {
 });
 
 /** The page of `items` that `url` asks for, by its `page` and `per_page`. */
+/** A made-up numeric ID for a repo, from its name, as GitHub keeps one per repo. */
+const idOf = (repo: string) => {
+  let id = 7;
+  for (let index = 0; index < repo.length; index++) id = (id * 31 + repo.charCodeAt(index)) % 1e9;
+  return id;
+};
+
 const page = <T>(items: T[], url: URL) => {
   const number = Number(url.searchParams.get("page") ?? "1");
   const perPage = Number(url.searchParams.get("per_page") ?? "30");
@@ -239,6 +246,7 @@ function fakeInstallations(
       return Response.json({
         total_count: repos.length,
         repositories: page(repos, parsed).map((full_name) => ({
+          id: idOf(full_name),
           full_name,
           name: full_name.split("/")[1],
           owner: { login: full_name.split("/")[0] },
@@ -266,11 +274,9 @@ describe("installedRepos", () => {
     const many = Array.from({ length: 150 }, (_, index) => `dkomeza/app${index}`);
     const github = fakeInstallations({ 1: ["dkomeza/banki", ...many], 2: ["someone/app"] });
 
-    expect(await github.tokens().installedRepos()).toEqual([
-      "dkomeza/banki",
-      ...many,
-      "someone/app",
-    ]);
+    expect(await github.tokens().installedRepos()).toEqual(
+      ["dkomeza/banki", ...many, "someone/app"].map((repo) => ({ id: idOf(repo), repo })),
+    );
     expect(github.calls.map(({ url }) => url)).toContain(
       "https://api.github.com/installation/repositories?per_page=100&page=2",
     );

@@ -8,11 +8,13 @@ import { run } from "./run";
 // Removing an app (BAN-119). The GitHub App's installation is the list of
 // apps, so an app whose repo leaves it stops deploying at once, and is torn
 // down once its repo has been missing from every successful listing for 24
-// hours. Its repo coming back before then cancels that. A failed listing
-// never counts. The countdown lives in memory: a restart starts it again,
-// which only delays the teardown. Only leaving the installation tears an
-// app down: a deploy config deleted from `main`, or refused, only stops its
-// deploys.
+// hours. Its repo coming back before then cancels that. So does an app whose
+// repo now names its app otherwise, by a config that reads fine: the old
+// name's objects are torn down after the same 24 hours, then the new name
+// starts. Naming it back cancels that. A failed listing never counts. The
+// countdown lives in memory: a restart starts it again, which only delays
+// the teardown. Nothing else tears an app down: a deploy config deleted from
+// `main`, or refused, only stops its deploys.
 //
 // The apps on the server are found from their Newts' labels (newts.ts), so
 // one whose repo left while the agent was down is still found. The teardown
@@ -29,62 +31,92 @@ export const TEARDOWN_AFTER_MS = 24 * 60 * 60_000;
 export const REMIND_EVERY_MS = 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 
-/** The apps on the server whose repo isn't among `installed`. */
-export const leavingApps = (apps: AppOnServer[], installed: string[]): AppOnServer[] => {
-  const repos = new Set(installed.map((repo) => repo.toLowerCase()));
-  return apps.filter((app) => !repos.has(app.repo.toLowerCase()));
+/** What a loop makes of an app on the server. */
+export type Fate =
+  /** Its repo is installed and keeps its name, or has no config that says otherwise. */
+  | { kind: "stays" }
+  /** Its repo's config couldn't be read this loop: its countdown neither starts, moves on nor ends. */
+  | { kind: "unknown" }
+  /** Its repo left the installation. */
+  | { kind: "left" }
+  /** Its repo's config, which reads fine, names its app `to`. */
+  | { kind: "moved"; to: string };
+
+/** Whether a fate counts an app down. */
+export const leaves = (fate: Fate): fate is Extract<Fate, { kind: "left" | "moved" }> =>
+  fate.kind === "left" || fate.kind === "moved";
+
+/** `n hours`, or `1 hour`. */
+export const hours = (ms: number) => {
+  const count = Math.ceil(ms / HOUR_MS);
+  return `${count} ${count === 1 ? "hour" : "hours"}`;
 };
 
-/** Each app's countdown, from the first successful listing its repo was missing from. */
+/** Each app's countdown, from the first successful listing that made it leave. */
 export function countdown() {
-  const started = new Map<string, { since: Date; reminded: Date }>();
+  const started = new Map<string, { since: Date; reminded: Date; fate: Fate }>();
   return {
     /**
-     * One successful listing, `installed`, with `apps` on the server: the
-     * apps due to be torn down now, and the lines to log. Due stays due on
-     * every listing until the app is gone from the server.
+     * One loop whose listings succeeded, with `apps` on the server and each
+     * one's fate: the apps due to be torn down now, and the lines to log.
+     * Due stays due on every loop until the app is gone from the server.
      */
     update(
       apps: AppOnServer[],
-      installed: string[],
+      fateOf: (app: AppOnServer) => Fate,
       now: Date,
     ): { due: AppOnServer[]; lines: string[] } {
-      const leaving = new Set(leavingApps(apps, installed).map((app) => app.name));
       const due: AppOnServer[] = [];
       const said: string[] = [];
       for (const name of started.keys()) {
         if (!apps.some((app) => app.name === name)) started.delete(name);
       }
       for (const app of apps) {
+        const fate = fateOf(app);
         const running = started.get(app.name);
-        if (!leaving.has(app.name)) {
+        if (fate.kind === "unknown") continue;
+        if (!leaves(fate)) {
           if (running !== undefined) {
             started.delete(app.name);
             said.push(
-              `${app.name}: ${app.repo} is back in the GitHub App's installation, so it won't be torn down`,
+              running.fate.kind === "moved"
+                ? `${app.name}: ${app.repo} no longer moves it to ${running.fate.to}, so it won't be torn down`
+                : `${app.name}: ${app.repo} is back in the GitHub App's installation, so it won't be torn down`,
             );
           }
           continue;
         }
         if (running === undefined) {
-          started.set(app.name, { since: now, reminded: now });
+          started.set(app.name, { since: now, reminded: now, fate });
           said.push(
-            `${app.name}: ${app.repo} left the GitHub App's installation, so its deploys stopped. It is torn down at ${at(now).toISOString()}, keeping its data volumes, unless the repo is added back before then`,
+            fate.kind === "moved"
+              ? `${app.name}: ${app.repo} now names its app ${fate.to}, so ${app.name}'s deploys stopped. ${app.name} is torn down at ${at(now).toISOString()}, keeping its data volumes, then ${fate.to} starts, unless the name goes back to ${app.name} before then`
+              : `${app.name}: ${app.repo} left the GitHub App's installation, so its deploys stopped. It is torn down at ${at(now).toISOString()}, keeping its data volumes, unless the repo is added back before then`,
           );
           continue;
         }
+        running.fate = fate;
         const left = at(running.since).getTime() - now.getTime();
         if (left <= 0) {
           due.push(app);
         } else if (now.getTime() - running.reminded.getTime() >= REMIND_EVERY_MS) {
           running.reminded = now;
-          const hours = Math.ceil(left / HOUR_MS);
           said.push(
-            `${app.name}: torn down in ${hours} ${hours === 1 ? "hour" : "hours"}, at ${at(running.since).toISOString()}, unless ${app.repo} is added back to the GitHub App's installation`,
+            `${app.name}: torn down in ${hours(left)}, at ${at(running.since).toISOString()}, unless ${
+              fate.kind === "moved"
+                ? `${app.repo}'s config names it ${app.name} again`
+                : `${app.repo} is added back to the GitHub App's installation`
+            }`,
           );
         }
       }
       return { due, lines: said };
+    },
+
+    /** When the app's countdown ends, or undefined while it has none. */
+    endsAt(name: string): Date | undefined {
+      const running = started.get(name);
+      return running === undefined ? undefined : at(running.since);
     },
   };
 }

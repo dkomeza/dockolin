@@ -35,8 +35,10 @@ export const DEFAULT_TEMPLATES = {
 export type AppEntry = {
   /** The app's name, which every project, network, volume and label of it starts with. */
   name: string;
-  /** `owner/name` on GitHub. */
+  /** `owner/name` on GitHub, as the installation last listed it. */
   repo: string;
+  /** The repo's numeric ID on GitHub, which a rename or a transfer keeps: the app's key. */
+  repoId: number;
   /**
    * The directory, inside the agent's container, of the app's own secret
    * files: `<app secrets root>/<name>`, so no two apps share one.

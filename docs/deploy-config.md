@@ -65,18 +65,30 @@ sites, `banki-previews` and `banki-long-lived`, and its secrets directory,
 the start of another's.
 
 So one repo can't take over another app's containers by naming itself after
-it, the agent refuses both of two installed repos that claim one name, and
-both of two whose domains are the same, or one under the other, since each
-would own the other's Pangolin resources. It logs one line for each while it
-lasts, and both wait until one of them moves:
+it:
+
+- **An app on the server holds its name.** While its repo is installed, no
+  other repo gets the name, even while that repo's config is refused,
+  deleted or can't be read, and its own repo always gets it back. The agent
+  knows a repo by its numeric ID, so a rename or a transfer within the
+  installation keeps it. An app being torn down holds its name too, until
+  the teardown ends (see [Removing an app](adding-an-app.md#removing-an-app)).
+- **Two installed repos that claim a name nobody holds are both refused,**
+  and so are two whose domains are the same, or one under the other, since
+  each would own the other's Pangolin resources.
+
+The agent logs one line for each refusal while it lasts, saying which repo
+holds the name or claims it too, and the refused apps wait until one of them
+moves:
 
 ```text
+banki: nothing of someone/fork is deployed while dkomeza/banki holds the name banki
 banki: nothing of dkomeza/banki is deployed while someone/fork claims the name banki too
 ```
 
-A repo that claims the name of an app still being torn down (see
-[Removing an app](adding-an-app.md#removing-an-app)) is refused until that
-teardown ends. Nothing else remembers who had a name.
+Nothing else remembers who had a name. A repo that changes its app's name
+waits until the old name's app is torn down: see
+[Renaming a repo, or an app](adding-an-app.md#renaming-a-repo-or-an-app).
 
 An app's networks' subnets and its Pangolin sites aren't set anywhere: the
 agent picks the subnets (see [Each app's subnets](#each-apps-subnets)) and
@@ -101,10 +113,12 @@ The agent keeps each app's `<app>-newts` project up itself, on every loop,
 before it looks at the app, once it has found or made the app's sites: it is
 rendered from the app's name and repo and the subnets the agent picked for
 it, never from the app's repo's files. Its Newts carry the labels
-`dockolin.app` and `dockolin.repo`: they are how the agent finds an app whose
-repo has left the installation, even after a restart. If it can't be brought
-up, the agent logs why once and that app's deploys wait. A Newt is recreated when its settings
-change, so a re-keyed site's new secret takes effect on the same loop.
+`dockolin.app`, `dockolin.repo-id` (the repo's numeric ID on GitHub, the
+key) and `dockolin.repo` (its full name, for people): they are how the agent
+finds an app whose repo has left the installation, even after a restart. If
+it can't be brought up, the agent logs why once and that app's deploys wait.
+A Newt is recreated when its settings change, so a re-keyed site's new
+secret takes effect on the same loop.
 
 ### Each app's Pangolin sites
 

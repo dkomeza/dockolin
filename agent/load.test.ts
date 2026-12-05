@@ -109,17 +109,19 @@ describe("loading an app with the postgres strategy", () => {
 });
 
 describe("loading an app", () => {
-  test("reads the config and both templates at main's one commit", async () => {
+  test("reads both templates at the commit it is handed, whatever main is at now", async () => {
+    // The fake's main is at COMMIT_A; the config was read at COMMIT_B.
     const { repo, reads } = source();
+    const atB = await configAt(repo, COMMIT_B);
+    reads.length = 0;
 
-    const app = await loadFrom(ENTRY, repo, noRender);
+    const app = await loadAt(ENTRY, atB, repo, noRender);
 
     expect(reads).toEqual([
-      `${DEPLOY_CONFIG_PATH}@a`,
-      ".dockolin/preview.compose.yaml@a",
-      ".dockolin/long-lived.compose.yaml@a",
+      ".dockolin/preview.compose.yaml@b",
+      ".dockolin/long-lived.compose.yaml@b",
     ]);
-    expect(app.commit).toBe(COMMIT_A);
+    expect(app.commit).toBe(COMMIT_B);
     expect(app.names.projectName(5)).toBe("banki-pr-5");
   });
 

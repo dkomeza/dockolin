@@ -19,6 +19,7 @@ import { BANKI_ENTRY } from "./test-app";
 const POP = {
   name: "pop",
   repo: "dkomeza/pop",
+  repoId: 202,
   subnets: { previews: "10.20.1.0/24", longLived: "10.20.2.0/24" },
 };
 const DIR = "/run/secrets/newts";
@@ -84,6 +85,7 @@ describe("an app's Newts", () => {
     for (const kind of ["previews", "long-lived"] as const) {
       expect(compose.services[kind]?.labels).toEqual({
         "dockolin.app": "banki",
+        "dockolin.repo-id": "101",
         "dockolin.repo": "dkomeza/banki",
       });
     }
@@ -104,6 +106,7 @@ describe("an app's Newts", () => {
       {
         name: "banki",
         repo: "dkomeza/banki",
+        repoId: 101,
         subnets: { previews: "172.31.255.0/24", longLived: "172.31.254.0/24" },
       },
       DIR,
@@ -120,16 +123,20 @@ describe("an app's Newts", () => {
 
 describe("the apps on the server", () => {
   test("are each app with a Newt, by its labels, once each", () => {
-    expect(appsFromNewts("banki\tdkomeza/banki\nbanki\tdkomeza/banki\npop\tdkomeza/Pop\n")).toEqual(
-      [
-        { name: "banki", repo: "dkomeza/banki" },
-        { name: "pop", repo: "dkomeza/Pop" },
-      ],
-    );
+    expect(
+      appsFromNewts(
+        "banki\t101\tdkomeza/banki\nbanki\t101\tdkomeza/banki\npop\t202\tdkomeza/Pop\n",
+      ),
+    ).toEqual([
+      { name: "banki", repo: "dkomeza/banki", repoId: 101 },
+      { name: "pop", repo: "dkomeza/Pop", repoId: 202 },
+    ]);
   });
 
-  test("leave out a label that isn't an app's name or a repo", () => {
-    expect(appsFromNewts("Bad\tdkomeza/x\npop\t\nshop\tnot-a-repo\n\n")).toEqual([]);
+  test("leave out a label that isn't an app's name, a repo's ID or a repo", () => {
+    expect(appsFromNewts("Bad\t1\tdkomeza/x\npop\t\tdkomeza/pop\nshop\t3\tnot-a-repo\n\n")).toEqual(
+      [],
+    );
   });
 });
 
@@ -161,7 +168,7 @@ function fakes(
 }
 
 /** An app, as a loop hands it over: its name and repo. */
-const entry = (name: string) => ({ name, repo: `dkomeza/${name}` });
+const entry = (name: string) => ({ name, repo: `dkomeza/${name}`, repoId: 1 });
 
 describe("a loop's networks", () => {
   test("give two new apps different blocks, and bring each up on its own", async () => {
