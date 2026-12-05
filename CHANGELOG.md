@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.0](https://github.com/dkomeza/dockolin/compare/v1.0.0...v1.1.0) (2026-12-05)
+
+
+### Features
+
+* bootstrap sets up the agent only; app secrets come from GitHub (BAN-122) ([#18](https://github.com/dkomeza/dockolin/issues/18)) ([d3bfd7d](https://github.com/dkomeza/dockolin/commit/d3bfd7da26257d5455ea54be924731dc3a5258a3))
+* lifecycle phases in the deploy config (BAN-116) ([#12](https://github.com/dkomeza/dockolin/issues/12)) ([a788fd8](https://github.com/dkomeza/dockolin/commit/a788fd844932853706d9c312d31fb60ef48075e3))
+* the agent makes each app's Pangolin sites and Newts (BAN-121) ([#15](https://github.com/dkomeza/dockolin/issues/15)) ([94e0652](https://github.com/dkomeza/dockolin/commit/94e0652c04b1fcc86107a8474ff61157b5ca99c8))
+* the agent picks each app's subnets (BAN-120) ([#14](https://github.com/dkomeza/dockolin/issues/14)) ([2ef7cad](https://github.com/dkomeza/dockolin/commit/2ef7cade5d47acbe861828532f4374f54d0628ad))
+* the App installation is the list of apps (BAN-119) ([#17](https://github.com/dkomeza/dockolin/issues/17)) ([f8e34ac](https://github.com/dkomeza/dockolin/commit/f8e34ac6a3ce97405af557cdfddc6f1e3de6fd18))
+
 ## 1.0.0 (2026-12-04)
 
 
