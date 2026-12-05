@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/dkomeza/dockolin/compare/v1.1.0...v1.2.0) (2026-12-05)
+
+
+### Features
+
+* route.health gives each resource a Pangolin health check ([#19](https://github.com/dkomeza/dockolin/issues/19)) ([30a624c](https://github.com/dkomeza/dockolin/commit/30a624c76cba9c2d405b4627cccece0b4b6522a5))
+* the agent keeps its resources' targets in line with route ([#21](https://github.com/dkomeza/dockolin/issues/21)) ([94c975b](https://github.com/dkomeza/dockolin/commit/94c975b4b3e86a6c10139ea44c7cfebfd3b23be7))
+
 ## [1.1.0](https://github.com/dkomeza/dockolin/compare/v1.0.0...v1.1.0) (2026-12-05)
 
 
