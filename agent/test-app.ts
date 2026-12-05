@@ -25,7 +25,6 @@ export const EXAMPLE_COMMIT = "c".repeat(40);
 export const BANKI_ENTRY: EntryWithSubnets = {
   name: "banki",
   repo: "dkomeza/banki",
-  previewsSite: "banki-previews",
   subnets: { previews: "172.31.255.192/26", longLived: "172.31.255.176/28" },
   secretsDir: "/run/secrets/app-secrets/banki",
 };

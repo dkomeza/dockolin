@@ -3,10 +3,11 @@ import { isRecord } from "./parse";
 // What the agent knows of an app (BAN-109). Two halves, from two places:
 //
 // - The server's list of apps (`apps`, written by `bootstrap`): each app's
-//   name, its repo and its Previews' Pangolin site. Only whoever runs the
-//   server writes it, so the name every Docker object and label of the app
-//   carries, and its site, can't be claimed by another app's repo (BAN-113).
-//   Its networks' subnets aren't listed: the agent picks them (subnets.ts).
+//   name and its repo. Only whoever runs the server writes it, so the name
+//   every Docker object, label and Pangolin site of the app carries can't be
+//   claimed by another app's repo (BAN-113). Its networks' subnets and its
+//   Pangolin sites aren't listed: the agent picks the subnets (subnets.ts,
+//   BAN-120) and makes the sites (sites.ts, BAN-121).
 // - The app's deploy config, `.dockolin/deploy.yaml` on its `main`, with its
 //   Compose templates beside it: everything else, read on every loop. A PR
 //   branch's copy is never read, so a PR can't change how it is deployed.
@@ -38,8 +39,6 @@ export type AppEntry = {
   name: string;
   /** `owner/name` on GitHub. */
   repo: string;
-  /** The niceId of the app's Previews site in Pangolin: its Previews' resources are made there, and on no other site. */
-  previewsSite: string;
   /**
    * The directory, inside the agent's container, of the app's own secret
    * files: `<app secrets root>/<name>`, so no two apps share one.
@@ -55,18 +54,31 @@ export type AppEntry = {
  */
 const APP_NAME = /^[a-z][a-z0-9]{0,29}$/;
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
-const SITE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
 
 /** Where the agent finds each app's secrets directory, by default: see agent.compose.yaml. */
 export const APP_SECRETS_ROOT = "/run/secrets/app-secrets";
 
-const LIST_FORMAT = "<name> <owner/repo> <previews site>";
+const LIST_FORMAT = "<name> <owner/repo>";
+
+/** What a line of an older format listed that the agent now makes itself, by its number of fields. */
+const DROPPED: Record<number, { what: string; fields: string }> = {
+  // Before BAN-121, each app's Previews site.
+  3: {
+    what: "an app's Previews site isn't listed any more, since the agent makes its sites",
+    fields: "the last field",
+  },
+  // Before BAN-120, its two subnets too.
+  5: {
+    what: "an app's Previews site and subnets aren't listed any more, since the agent makes them",
+    fields: "the last three fields",
+  },
+};
 
 /**
- * The server's list of apps: one app per line, `<name> <owner/repo>
- * <previews site>`, separated by spaces. Blank lines and `#` comments are
- * skipped. Names, repos and sites must each be unique: two apps never share
- * a Pangolin site. Each app's secrets directory is `<secretsRoot>/<name>`.
+ * The server's list of apps: one app per line, `<name> <owner/repo>`,
+ * separated by spaces. Blank lines and `#` comments are skipped. Names and
+ * repos must each be unique. Each app's secrets directory is
+ * `<secretsRoot>/<name>`.
  */
 export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppEntry[] {
   const apps: AppEntry[] = [];
@@ -82,16 +94,16 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
         `${where}: an app's secrets directory and networks aren't listed any more, since each app has its own: expected "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
       );
     }
-    // The list before BAN-120 named each app's two subnets.
-    if (fields.length === 5) {
+    const dropped = DROPPED[fields.length];
+    if (dropped !== undefined) {
       throw new AppConfigError(
-        `${where}: an app's subnets aren't listed any more, since the agent picks them: drop the last two fields, to "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
+        `${where}: ${dropped.what}: drop ${dropped.fields}, to "${LIST_FORMAT}" (docs/deploy-config.md), got ${JSON.stringify(line)}`,
       );
     }
-    if (fields.length !== 3) {
+    if (fields.length !== 2) {
       throw new AppConfigError(`${where}: expected "${LIST_FORMAT}", got ${JSON.stringify(line)}`);
     }
-    const [name = "", repo = "", previewsSite = ""] = fields;
+    const [name = "", repo = ""] = fields;
     if (!APP_NAME.test(name)) {
       throw new AppConfigError(
         `${where}: the name ${JSON.stringify(name)} isn't lowercase letters and digits from a letter`,
@@ -100,24 +112,13 @@ export function parseAppList(text: string, secretsRoot = APP_SECRETS_ROOT): AppE
     if (!REPO.test(repo)) {
       throw new AppConfigError(`${where}: ${JSON.stringify(repo)} isn't an owner/name repo`);
     }
-    if (!SITE.test(previewsSite)) {
-      throw new AppConfigError(
-        `${where}: ${JSON.stringify(previewsSite)} isn't a Pangolin site's niceId`,
-      );
-    }
     if (apps.some((app) => app.name === name)) {
       throw new AppConfigError(`${where}: the name ${name} is taken by an earlier line`);
     }
     if (apps.some((app) => app.repo.toLowerCase() === repo.toLowerCase())) {
       throw new AppConfigError(`${where}: ${repo} is listed twice`);
     }
-    const siteOwner = apps.find((app) => app.previewsSite === previewsSite);
-    if (siteOwner !== undefined) {
-      throw new AppConfigError(
-        `${where}: the Pangolin site ${previewsSite} is ${siteOwner.name}'s: each app's Previews have a site of their own`,
-      );
-    }
-    apps.push({ name, repo, previewsSite, secretsDir: `${root}/${name}` });
+    apps.push({ name, repo, secretsDir: `${root}/${name}` });
   }
   return apps;
 }

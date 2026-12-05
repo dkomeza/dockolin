@@ -40,7 +40,7 @@ export const NEWT_IMAGE =
 export const NEWTS = ["previews", "long-lived"] as const;
 export type NewtKind = (typeof NEWTS)[number];
 
-/** The env file of an app's Newt: PANGOLIN_ENDPOINT, NEWT_ID and NEWT_SECRET, written by bootstrap. */
+/** The env file of an app's Newt: PANGOLIN_ENDPOINT, NEWT_ID and NEWT_SECRET, written by the agent (sites.ts). */
 export const newtEnvFile = (dir: string, app: string, kind: NewtKind) =>
   join(dir, `${app}-${kind}.env`);
 
@@ -99,7 +99,7 @@ export async function ensureNewts(entry: NewtsEntry, envDir: string): Promise<vo
   for (const kind of NEWTS) {
     const file = newtEnvFile(envDir, entry.name, kind);
     if (!existsSync(file)) {
-      throw new Error(`its ${kind} Newt's settings ${file} are missing: run bootstrap`);
+      throw new Error(`its ${kind} Newt's settings ${file} are missing`);
     }
   }
   const project = newtsNames(entry.name).newtsProject;

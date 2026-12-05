@@ -1,8 +1,10 @@
+import type { Names } from "./naming";
 import { isRecord } from "./parse";
 import {
   type DeploymentStatus,
   type ImageDigests,
   isWaiting,
+  type PangolinResource,
   type PlanParts,
   type ServiceState,
 } from "./planner";
@@ -300,4 +302,51 @@ export function readEnoughLongLived(
     newestSuccess(newestFirst(read), services) !== undefined &&
     lastPage.every((deployment) => !isWaiting(deployment))
   );
+}
+
+/**
+ * The plan without any action of the installations in `waiting`, whose
+ * resources aren't in place: they wait, untouched, while the others go on.
+ * Planned with every installation first, so another's cleanup still keeps
+ * the images a waiting one may run.
+ */
+export function withoutWaiting(
+  parts: PlanParts<LongLivedAction>,
+  waiting: ReadonlySet<string>,
+): PlanParts<LongLivedAction> {
+  if (waiting.size === 0) return parts;
+  const keep = (action: LongLivedAction) => !waiting.has(action.environment);
+  return { upkeep: parts.upkeep.filter(keep), deploys: parts.deploys.filter(keep) };
+}
+
+/** Where a long-lived installation's resource stands, among every resource of the org. */
+export type LongLivedResource =
+  | { kind: "owned" }
+  /** None at its host but `orphans`, left by an earlier, cut-short create: make it, after deleting those. */
+  | { kind: "missing"; orphans: number[] }
+  /** A resource the agent doesn't own holds its host: the installation waits. */
+  | { kind: "taken"; resourceId: number; name: string };
+
+/**
+ * The installation's resource, decided as a Preview's is (planner.ts's
+ * ownedResources): the agent owns one exactly at the installation's host
+ * with a target on the app's long-lived site `siteId`, or one there with no
+ * targets at all and the agent's name for it, `<app>-<environment>` (an
+ * orphan). Any other resource at the host is someone else's, and is left alone.
+ */
+export function longLivedResourceAt(
+  resources: PangolinResource[],
+  siteId: number,
+  names: Names,
+  environment: { name: string; host: string },
+): LongLivedResource {
+  const at = resources.filter((resource) => resource.fullDomain === environment.host);
+  if (at.some((resource) => resource.siteIds.includes(siteId))) return { kind: "owned" };
+  const isOrphan = (resource: PangolinResource) =>
+    !resource.hasTargets && resource.name === names.longLivedProject(environment.name);
+  const other = at.find((resource) => !isOrphan(resource));
+  if (other !== undefined) {
+    return { kind: "taken", resourceId: other.resourceId, name: other.name };
+  }
+  return { kind: "missing", orphans: at.map((resource) => resource.resourceId) };
 }

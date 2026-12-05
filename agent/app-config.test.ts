@@ -59,33 +59,20 @@ const refusal = (value: unknown) => {
   return "accepted";
 };
 
-/** A line of the server's list of apps. */
-const appLine = (...fields: [string, string, string]) => fields.join(" ");
-
 describe("the server's list of apps", () => {
-  const BANKI = "banki dkomeza/banki banki-previews";
-  const POP = "pop dkomeza/Pop pop-previews";
+  const BANKI = "banki dkomeza/banki";
+  const POP = "pop dkomeza/Pop";
 
-  test("is one app per line: its name, repo and Previews site, with comments", () => {
+  test("is one app per line: its name and repo, with comments", () => {
     expect(
-      parseAppList(`# name repo site
+      parseAppList(`# name repo
 ${BANKI}
 
-pop   dkomeza/Pop   pop-previews   # a second app
+pop   dkomeza/Pop   # a second app
 `),
     ).toEqual([
-      {
-        name: "banki",
-        repo: "dkomeza/banki",
-        previewsSite: "banki-previews",
-        secretsDir: "/run/secrets/app-secrets/banki",
-      },
-      {
-        name: "pop",
-        repo: "dkomeza/Pop",
-        previewsSite: "pop-previews",
-        secretsDir: "/run/secrets/app-secrets/pop",
-      },
+      { name: "banki", repo: "dkomeza/banki", secretsDir: "/run/secrets/app-secrets/banki" },
+      { name: "pop", repo: "dkomeza/Pop", secretsDir: "/run/secrets/app-secrets/pop" },
     ]);
   });
 
@@ -104,19 +91,26 @@ pop   dkomeza/Pop   pop-previews   # a second app
     );
   });
 
+  test("says how to fix a line from before the agent made each app's sites", () => {
+    expect(() => parseAppList("banki dkomeza/banki banki-previews")).toThrow(
+      `an app's Previews site isn't listed any more, since the agent makes its sites: drop the last field, to "<name> <owner/repo>"`,
+    );
+  });
+
   test("says how to fix a line from before the agent picked each app's subnets", () => {
     expect(() =>
       parseAppList("banki dkomeza/banki banki-previews 172.31.255.0/24 172.31.254.0/24"),
-    ).toThrow("an app's subnets aren't listed any more, since the agent picks them");
+    ).toThrow(
+      "an app's Previews site and subnets aren't listed any more, since the agent makes them: drop the last three fields",
+    );
   });
 
   for (const [line, why] of [
-    ["banki dkomeza/banki", "expected"],
-    ["Banki dkomeza/banki s", "isn't lowercase"],
-    ["my-app dkomeza/banki s", "isn't lowercase letters and digits"],
-    ["my.app dkomeza/banki s", "isn't lowercase letters and digits"],
-    ["banki banki s", "isn't an owner/name repo"],
-    ["banki dkomeza/banki -s", "isn't a Pangolin site's niceId"],
+    ["banki", "expected"],
+    ["Banki dkomeza/banki", "isn't lowercase"],
+    ["my-app dkomeza/banki", "isn't lowercase letters and digits"],
+    ["my.app dkomeza/banki", "isn't lowercase letters and digits"],
+    ["banki banki", "isn't an owner/name repo"],
     ["banki dkomeza/banki s extra", "expected"],
   ]) {
     test(`refuses ${JSON.stringify(line)}`, () => {
@@ -124,15 +118,9 @@ pop   dkomeza/Pop   pop-previews   # a second app
     });
   }
 
-  test("refuses a name, repo or Previews site listed twice", () => {
-    const first = appLine("a", "o/a", "a-site");
-    expect(() => parseAppList(`${first}\n${appLine("a", "o/b", "b-site")}`)).toThrow("is taken");
-    expect(() => parseAppList(`${first}\n${appLine("b", "O/A", "b-site")}`)).toThrow(
-      "listed twice",
-    );
-    expect(() => parseAppList(`${first}\n${appLine("b", "o/b", "a-site")}`)).toThrow(
-      "the Pangolin site a-site is a's",
-    );
+  test("refuses a name or repo listed twice", () => {
+    expect(() => parseAppList("a o/a\na o/b")).toThrow("is taken");
+    expect(() => parseAppList("a o/a\nb O/A")).toThrow("listed twice");
   });
 });
 

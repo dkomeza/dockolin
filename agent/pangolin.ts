@@ -1,10 +1,11 @@
 import type { Names, PreviewKey } from "./naming";
-import { asArray, asNumber, asObject, asString, parseJson } from "./parse";
+import { asArray, asNumber, asObject, asOptionalString, asString, parseJson } from "./parse";
 import { ownedResources, type PangolinResource } from "./planner";
 import { ownedSlugResources } from "./slug-planner";
 
 // The Pangolin adapter, on the Integration API (`/v1`, Community edition),
-// with the org API key. Every response is wrapped as
+// with the org API key: each app's two sites (sites.ts) and its Previews' and
+// long-lived installations' resources. Every response is wrapped as
 // `{ data, success, error, message, status }`.
 
 const TIMEOUT_MS = 30_000;
@@ -27,16 +28,33 @@ export class PangolinError extends Error {
 export type Pangolin = Awaited<ReturnType<typeof pangolin>>;
 
 /**
- * What a Preview's resource needs of its app: its names, the service and
- * port it routes to, and its own Previews site's numeric ID, the only site
- * its resources are made on (BAN-113).
+ * What a resource needs of its app: its names, the service and port it
+ * routes to, and the numeric ID of the one site of the app's it is made on:
+ * its Previews site for a Preview's (BAN-113), its long-lived site for an
+ * installation's (BAN-121).
  */
 export type RoutedApp = { names: Names; route: { service: string; port: number }; siteId: number };
 
+/** A site of the org, as {@link pangolin}'s `site` finds it by its niceId. */
+export type Site = {
+  siteId: number;
+  niceId: string;
+  /** `newt` for every site the agent makes. */
+  type: string;
+  /** Its Newt's ID, which Pangolin keeps; its secret is kept hashed, so never read back. */
+  newtId: string | undefined;
+};
+
+/** A Newt site just made, with the only copy of its Newt's secret Pangolin ever gives out. */
+export type CreatedSite = { siteId: number; newtId: string; secret: string };
+
+/** One long-lived installation, as its resource needs it: its environment's name and host. */
+export type LongLivedHost = { name: string; host: string };
+
 /**
- * The org's Pangolin adapter. Each app's Previews site is resolved from its
- * niceId with {@link findSite}, and each app's domain when it is first needed.
- * `fetchFn` is a fake in tests.
+ * The org's Pangolin adapter. Each app's sites are found by their niceIds
+ * with `site`, and made with `createSite` (sites.ts), and each app's domain
+ * is looked up when it is first needed. `fetchFn` is a fake in tests.
  */
 export function pangolin(
   options: { apiUrl: string; apiKey: string; orgId: string },
@@ -71,17 +89,52 @@ export function pangolin(
     return wrapped.data;
   }
 
-  /** The numeric ID of the org's site `niceId`. Throws, naming it, when the org has none such. */
-  async function findSite(niceId: string): Promise<number> {
+  /** The org's site `niceId`, or undefined when the org has none such. */
+  async function site(niceId: string): Promise<Site | undefined> {
+    let data: unknown;
     try {
-      const site = asObject(await call("GET", `${org}/site/${encodeURIComponent(niceId)}`), "site");
-      return asNumber(site.siteId, "site.siteId");
+      data = await call("GET", `${org}/site/${encodeURIComponent(niceId)}`);
     } catch (error) {
-      throw new Error(
-        `Can't find the Previews site "${niceId}" in org "${options.orgId}": ${message(error)}`,
-        { cause: error },
-      );
+      if (error instanceof PangolinError && error.status === 404) return undefined;
+      throw error;
     }
+    const found = asObject(data, "site");
+    return {
+      siteId: asNumber(found.siteId, "site.siteId"),
+      niceId: asString(found.niceId, "site.niceId"),
+      type: asString(found.type, "site.type"),
+      newtId: asOptionalString(found.newtId, "site.newtId"),
+    };
+  }
+
+  /**
+   * Makes the Newt site `niceId`, named the same. Pangolin makes up its
+   * Newt's ID and secret, and this is the only answer that ever holds the
+   * secret.
+   */
+  async function createSite(niceId: string): Promise<CreatedSite> {
+    // A strict object in Pangolin: nothing more than these.
+    const created = asObject(
+      await call("PUT", `${org}/site`, { name: niceId, niceId, type: "newt" }),
+      "site",
+    );
+    return {
+      siteId: asNumber(created.siteId, "site.siteId"),
+      newtId: asString(created.newtId, "site.newtId"),
+      secret: asString(created.secret, "site.secret"),
+    };
+  }
+
+  /**
+   * Gives the site's Newt `secret`, which the caller chooses, keeping its
+   * Newt ID. A Newt still connected with the old one is disconnected.
+   */
+  async function reKeySite(siteId: number, secret: string): Promise<void> {
+    await call("POST", `/re-key/${siteId}/regenerate-site-secret`, {
+      type: "newt",
+      secret,
+      disconnect: true,
+    });
   }
 
   const domainIds = new Map<string, string>();
@@ -135,12 +188,71 @@ export function pangolin(
     return found;
   }
 
+  /**
+   * Makes an HTTP resource at `subdomain` of the app's domain (its apex when
+   * undefined), with SSO off (the app's own sign-in is the only gate),
+   * targeting `ip:port` on `siteId`. A half-made resource is deleted again.
+   */
+  async function createRouted(resource: {
+    name: string;
+    domain: string;
+    host: string;
+    subdomain: string | undefined;
+    siteId: number;
+    ip: string;
+    port: number;
+  }): Promise<void> {
+    const domain = await domainId(resource.domain);
+    if (domain === undefined) {
+      throw new Error(`Pangolin org "${options.orgId}" has no domain ${resource.domain}`);
+    }
+    let resourceId: number;
+    try {
+      const created = asObject(
+        await call("PUT", `${org}/public-resource`, {
+          name: resource.name,
+          mode: "http",
+          domainId: domain,
+          // Without a subdomain, Pangolin puts it at the domain itself.
+          ...(resource.subdomain === undefined ? {} : { subdomain: resource.subdomain }),
+        }),
+        "resource",
+      );
+      resourceId = asNumber(created.resourceId, "resource.resourceId");
+    } catch (error) {
+      if (error instanceof PangolinError && error.status === 409) {
+        throw new PangolinError(
+          `${resource.host} is taken by a Pangolin resource the agent doesn't own`,
+          409,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    try {
+      // Every new resource starts with SSO on.
+      await call("POST", `/public-resource/${resourceId}`, { sso: false });
+      // Without `method`, Newt silently drops the target.
+      await call("PUT", `/public-resource/${resourceId}/target`, {
+        siteId: resource.siteId,
+        ip: resource.ip,
+        port: resource.port,
+        method: "http",
+      });
+    } catch (error) {
+      await deleteResource(resourceId).catch(() => undefined);
+      throw error;
+    }
+  }
+
   return {
-    siteId: findSite,
+    site,
+    createSite,
+    reKeySite,
 
     domainId,
 
-    /** Every resource of the org; the planner decides which it owns. */
+    /** Every resource of the org; the planners decide which it owns. */
     resources,
 
     /**
@@ -154,7 +266,6 @@ export function pangolin(
      */
     async createOrKeep(app: RoutedApp, key: PreviewKey): Promise<void> {
       const { names, route, siteId } = app;
-      const host = names.previewHost(key);
       const all = await resources();
       const owned =
         typeof key === "number"
@@ -162,47 +273,42 @@ export function pangolin(
           : ownedSlugResources(all, siteId, names).filter((resource) => resource.slug === key);
       if (owned.some((resource) => !resource.orphan)) return;
       for (const orphan of owned) await deleteResource(orphan.resourceId);
+      await createRouted({
+        name: names.projectName(key),
+        domain: names.domain,
+        host: names.previewHost(key),
+        subdomain: names.previewSubdomain(key),
+        siteId,
+        ip: names.containerName(key, route.service),
+        port: route.port,
+      });
+    },
 
-      const domain = await domainId(names.domain);
-      if (domain === undefined) {
-        throw new Error(`Pangolin org "${options.orgId}" has no domain ${names.domain}`);
-      }
-      let resourceId: number;
-      try {
-        const created = asObject(
-          await call("PUT", `${org}/public-resource`, {
-            name: names.projectName(key),
-            mode: "http",
-            domainId: domain,
-            subdomain: names.previewSubdomain(key),
-          }),
-          "resource",
-        );
-        resourceId = asNumber(created.resourceId, "resource.resourceId");
-      } catch (error) {
-        if (error instanceof PangolinError && error.status === 409) {
-          throw new PangolinError(
-            `${host} is taken by a Pangolin resource the agent doesn't own`,
-            409,
-            { cause: error },
-          );
-        }
-        throw error;
-      }
-      try {
-        // Every new resource starts with SSO on.
-        await call("POST", `/public-resource/${resourceId}`, { sso: false });
-        // Without `method`, Newt silently drops the target.
-        await call("PUT", `/public-resource/${resourceId}/target`, {
-          siteId,
-          ip: names.containerName(key, route.service),
-          port: route.port,
-          method: "http",
-        });
-      } catch (error) {
-        await deleteResource(resourceId).catch(() => undefined);
-        throw error;
-      }
+    /**
+     * Creates a long-lived installation's resource, after deleting the
+     * `orphans` an earlier, cut-short create left at its host: HTTP at its
+     * host, such as `edge.<domain>` or the domain itself, to its routed
+     * service's container, such as `<app>-edge-web-1:8080`, on the app's own
+     * long-lived site (`app.siteId`), with SSO off. Whether one is needed is
+     * long-lived-planner.ts's {@link longLivedResourceAt}'s to say.
+     */
+    async createLongLived(
+      app: RoutedApp,
+      environment: LongLivedHost,
+      orphans: number[],
+    ): Promise<void> {
+      const { names, route, siteId } = app;
+      for (const orphan of orphans) await deleteResource(orphan);
+      const { host } = environment;
+      await createRouted({
+        name: names.longLivedProject(environment.name),
+        domain: names.domain,
+        host,
+        subdomain: host === names.domain ? undefined : host.slice(0, -names.domain.length - 1),
+        siteId,
+        ip: names.longLivedContainer(environment.name, route.service),
+        port: route.port,
+      });
     },
 
     deleteResource,
@@ -237,5 +343,3 @@ function parseResource(value: unknown): PangolinResource {
     ],
   };
 }
-
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error));

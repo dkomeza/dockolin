@@ -47,6 +47,7 @@ const OTHER_APP_KEY = [PEM_LINE("BEGIN"), "b3RoZXItYXBwLWtleQ==", PEM_LINE("END"
 const GITHUB_TOKEN = ["fake", "github", "token"].join("-");
 const PANGOLIN_KEY = ["fake", "pangolin", "key"].join("-");
 const NEWT_SECRET = ["fake", "newt", "secret"].join("-");
+const ENDPOINT = "https://pangolin.example.com";
 const DOLLAR_KEY = ["key", "with", "dollars"].join("$");
 const OLD_PASSWORD = ["abcd", "efgh", "ijkl", "mnop", "qrst"].join("-");
 const EDGE_PASSWORD = ["fake", "edge", "password"].join("-");
@@ -58,30 +59,22 @@ const KEY_PATH = join(KEY_DIR, "dockolin.private-key.pem");
 writeFileSync(KEY_PATH, `${APP_KEY}\n`);
 afterAll(() => rmSync(KEY_DIR, { recursive: true, force: true }));
 
-const LONG_LIVED_SECRET = ["fake", "long", "lived", "secret"].join("-");
-
 const FIRST_ANSWERS = [
   "12345",
   KEY_PATH,
   "https://api.pangolin.example.com/v1",
   PANGOLIN_KEY,
   "my-org",
-  // banki's Previews site, asked only while there is no list of apps.
-  "banki-previews",
-  "https://pangolin.example.com",
-  "newt-id",
-  NEWT_SECRET,
-  "long-lived-newt-id",
-  LONG_LIVED_SECRET,
+  ENDPOINT,
   // banki's Preview Email: Enter takes the default.
   "",
 ];
 
-/** The index of banki's Previews Newt secret in {@link FIRST_ANSWERS}. */
-const NEWT_SECRET_AT = 8;
+/** The index of the Newts' endpoint in {@link FIRST_ANSWERS}. */
+const ENDPOINT_AT = 5;
 
 /** Enter for every question a re-run asks, keeping each value, then the answer to rotating the Password. */
-const keepAll = (rotate: string) => [...FIRST_ANSWERS.slice(1).map(() => ""), rotate];
+const keepAll = (rotate: string) => [...FIRST_ANSWERS.map(() => ""), rotate];
 
 async function bootstrap(dir: string, answers: string[]) {
   const proc = Bun.spawn(["bash", SCRIPT], {
@@ -112,9 +105,8 @@ const tree = (dir: string): string[] =>
     })
     .toSorted();
 
-const AGENT_ENV =
-  "GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\n";
-const BANKI_LINE = "banki dkomeza/banki banki-previews";
+const AGENT_ENV = `GITHUB_APP_ID=12345\nPANGOLIN_API_URL=https://api.pangolin.example.com/v1\nPANGOLIN_ORG_ID=my-org\nNEWT_ENDPOINT=${ENDPOINT}\n`;
+const BANKI_LINE = "banki dkomeza/banki";
 const BANKI_PASSWORD = "app-secrets/banki/preview-password";
 
 describe("bootstrap", () => {
@@ -144,9 +136,8 @@ describe("bootstrap", () => {
       "app-secrets/banki/preview-password",
       "apps",
       "github-app-key",
+      // Empty: the agent writes each app's Newts' settings.
       "newts/",
-      "newts/banki-long-lived.env",
-      "newts/banki-previews.env",
       "pangolin-api-key",
     ]);
     expect(mode(dir)).toBe(0o700);
@@ -156,12 +147,7 @@ describe("bootstrap", () => {
     expect(read(dir, "github-app-key")).toBe(`${APP_KEY}\n`);
     expect(read(dir, "pangolin-api-key")).toBe(`${PANGOLIN_KEY}\n`);
     expect(read(dir, "agent.env")).toBe(AGENT_ENV);
-    expect(read(dir, "newts/banki-previews.env")).toBe(
-      `PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=newt-id\nNEWT_SECRET=${NEWT_SECRET}\n`,
-    );
-    expect(read(dir, "newts/banki-long-lived.env")).toBe(
-      `PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=long-lived-newt-id\nNEWT_SECRET=${LONG_LIVED_SECRET}\n`,
-    );
+    expect(result.stderr).not.toContain("Newt ID");
     expect(read(dir, "app-secrets/banki/preview-email")).toBe("preview@banki.dkomeza.com\n");
   });
 
@@ -172,43 +158,31 @@ describe("bootstrap", () => {
 
     expect(result.stderr).toContain(`The agent deploys the apps in ${join(dir, "apps")}`);
     expect(parseAppList(read(dir, "apps"))).toEqual([
-      {
-        name: "banki",
-        repo: "dkomeza/banki",
-        previewsSite: "banki-previews",
-        secretsDir: "/run/secrets/app-secrets/banki",
-      },
+      { name: "banki", repo: "dkomeza/banki", secretsDir: "/run/secrets/app-secrets/banki" },
     ]);
   });
 
-  test("keeps a list of apps edited by hand, and gives each app its own directory and Newts", async () => {
+  test("keeps a list of apps edited by hand, and gives each app its own directory, asking nothing of its Newts", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    const apps = `${BANKI_LINE}\npop dkomeza/Pop pop-previews # a second app\n`;
+    const apps = `${BANKI_LINE}\npop dkomeza/Pop # a second app\n`;
     writeFileSync(join(dir, "apps"), apps, { mode: 0o600 });
-    const answers = keepAll("n");
-    // pop's two Newts, after banki's and before banki's Email.
-    answers.splice(-2, 0, "pop-newt", "pop-secret", "pop-ll-newt", "pop-ll-secret");
 
-    const result = await bootstrap(dir, answers);
+    const result = await bootstrap(dir, keepAll("n"));
 
     expect(result.exitCode).toBe(0);
     expect(read(dir, "apps")).toBe(apps);
     expect(result.stderr).not.toContain("The agent deploys the apps in");
     expect(mode(join(dir, "app-secrets/pop"))).toBe(0o700);
     expect(readdirSync(join(dir, "app-secrets/pop"))).toEqual([]);
-    expect(read(dir, "newts/pop-previews.env")).toBe(
-      "PANGOLIN_ENDPOINT=https://pangolin.example.com\nNEWT_ID=pop-newt\nNEWT_SECRET=pop-secret\n",
-    );
-    expect(read(dir, "newts/pop-long-lived.env")).toContain("NEWT_ID=pop-ll-newt\n");
-    expect(read(dir, "newts/banki-previews.env")).toContain("NEWT_ID=newt-id\n");
+    expect(readdirSync(join(dir, "newts"))).toEqual([]);
   });
 
   test("asks for banki's Preview User only when banki is in the list", async () => {
     const dir = secretsDir();
     await bootstrap(dir, FIRST_ANSWERS);
-    writeFileSync(join(dir, "apps"), "pop dkomeza/Pop pop-previews\n");
-    const answers = [...FIRST_ANSWERS.slice(0, 5).map(() => ""), "", "p", "s", "l", "t"];
+    writeFileSync(join(dir, "apps"), "pop dkomeza/Pop\n");
+    const answers = FIRST_ANSWERS.slice(0, ENDPOINT_AT + 1).map(() => "");
 
     const result = await bootstrap(dir, answers);
 
@@ -234,9 +208,7 @@ describe("bootstrap", () => {
     const result = await bootstrap(dir, keepAll("n"));
 
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(
-      `apps line 1 isn't "<name> <owner/repo> <previews site>": fix it`,
-    );
+    expect(result.stderr).toContain(`apps line 1 isn't "<name> <owner/repo>": fix it`);
     expect(
       Object.fromEntries(
         tree(dir)
@@ -244,6 +216,23 @@ describe("bootstrap", () => {
           .map((path) => [path, read(dir, path)]),
       ),
     ).toEqual(before);
+  });
+
+  test("refuses a list from before the agent made each app's sites, writing nothing", async () => {
+    const dir = secretsDir();
+    await bootstrap(dir, FIRST_ANSWERS);
+    const line = "banki dkomeza/banki banki-previews\n";
+    writeFileSync(join(dir, "apps"), line);
+    const env = read(dir, "agent.env");
+
+    const result = await bootstrap(dir, keepAll("n"));
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(
+      `apps line 1 lists a Previews site, which the agent makes now: drop it, to "<name> <owner/repo>"`,
+    );
+    expect(read(dir, "apps")).toBe(line);
+    expect(read(dir, "agent.env")).toBe(env);
   });
 
   test("refuses a list from before the agent picked each app's subnets, writing nothing", async () => {
@@ -256,7 +245,7 @@ describe("bootstrap", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
-      `apps line 1 lists two subnets, which the agent picks now: drop them, to "<name> <owner/repo> <previews site>"`,
+      `apps line 1 lists a Previews site and two subnets, which the agent makes now: drop them, to "<name> <owner/repo>"`,
     );
     expect(read(dir, "apps")).toBe(line);
   });
@@ -265,7 +254,7 @@ describe("bootstrap", () => {
     const dir = secretsDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const old = {
-      "agent.env": `${AGENT_ENV}PANGOLIN_SITE=old-site\n`,
+      "agent.env": `${AGENT_ENV.replace(/NEWT_ENDPOINT=.*\n/, "")}PANGOLIN_SITE=old-site\n`,
       "newt.env": `PANGOLIN_ENDPOINT=https://old.example.com\nNEWT_ID=old-newt\nNEWT_SECRET=${NEWT_SECRET}\n`,
       "preview-email": "old@example.com\n",
       "preview-password": `${OLD_PASSWORD}\n`,
@@ -275,30 +264,17 @@ describe("bootstrap", () => {
     for (const [file, content] of Object.entries(old)) {
       writeFileSync(join(dir, file), content, { mode: 0o600 });
     }
-    // Enter for every value it has, the long-lived Newt's new, and no rotation.
-    const answers = [
-      "12345",
-      KEY_PATH,
-      "",
-      PANGOLIN_KEY,
-      "",
-      "",
-      "",
-      "",
-      "",
-      "ll",
-      "ll-secret",
-      "",
-      "n",
-    ];
+    // Enter for every value it has, the endpoint from newt.env included, and no rotation.
+    const answers = ["12345", KEY_PATH, "", PANGOLIN_KEY, "", "", "", "n"];
 
     const result = await bootstrap(dir, answers);
 
     expect(result.exitCode).toBe(0);
-    expect(read(dir, "apps")).toContain("banki dkomeza/banki old-site\n");
+    expect(read(dir, "apps")).toBe("# <name> <owner/repo>\nbanki dkomeza/banki\n");
     expect(read(dir, "agent.env")).not.toContain("PANGOLIN_SITE");
+    expect(read(dir, "agent.env")).toContain("NEWT_ENDPOINT=https://old.example.com\n");
     expect(result.stderr).toContain("Dropped PANGOLIN_SITE from agent.env");
-    expect(read(dir, "newts/banki-previews.env")).toBe(old["newt.env"]);
+    expect(readdirSync(join(dir, "newts"))).toEqual([]);
     expect(read(dir, "app-secrets/banki/preview-email")).toBe(old["preview-email"]);
     expect(read(dir, BANKI_PASSWORD)).toBe(old["preview-password"]);
     expect(read(dir, "app-secrets/banki/edge-email")).toBe(old["edge-email"]);
@@ -382,19 +358,46 @@ describe("bootstrap", () => {
     expect(mode(join(dir, BANKI_PASSWORD))).toBe(0o600);
   });
 
-  test("refuses a $ in a value for agent.env or a Newt's env file, which Compose would interpolate, and asks again", async () => {
+  test("refuses a $ in a value for agent.env, which Compose would interpolate, and asks again", async () => {
     const dir = secretsDir();
     const answers = [...FIRST_ANSWERS];
-    // The org ID (agent.env), then the Newt secret (its env file), each asked again.
+    // The org ID, then the Newts' endpoint, each asked again.
     answers.splice(4, 1, "org$HOME", "my-org");
-    answers.splice(NEWT_SECRET_AT + 1, 1, `${NEWT_SECRET}\${X}`, NEWT_SECRET);
+    answers.splice(ENDPOINT_AT + 1, 1, "https://$HOST", ENDPOINT);
 
     const result = await bootstrap(dir, answers);
 
     expect(result.exitCode).toBe(0);
     expect(result.stderr.match(/No \$, please/g)).toHaveLength(2);
-    expect(read(dir, "agent.env")).toContain("PANGOLIN_ORG_ID=my-org\n");
-    expect(read(dir, "newts/banki-previews.env")).toContain(`NEWT_SECRET=${NEWT_SECRET}\n`);
+    expect(read(dir, "agent.env")).toBe(AGENT_ENV);
+  });
+
+  test("takes the Newts' endpoint from a Newt's env file it wrote before, skipping one it can't read", async () => {
+    const dir = secretsDir();
+    mkdirSync(join(dir, "newts"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, "agent.env"), AGENT_ENV.replace(/NEWT_ENDPOINT=.*\n/, ""), {
+      mode: 0o600,
+    });
+    // As the agent writes them, root's: this user can't read the first.
+    writeFileSync(
+      join(dir, "newts/a-previews.env"),
+      "PANGOLIN_ENDPOINT=https://root.example.com\n",
+      {
+        mode: 0o000,
+      },
+    );
+    writeFileSync(
+      join(dir, "newts/banki-previews.env"),
+      `PANGOLIN_ENDPOINT=https://before.example.com\nNEWT_ID=n\nNEWT_SECRET=${NEWT_SECRET}\n`,
+      { mode: 0o600 },
+    );
+    const answers = [...FIRST_ANSWERS];
+    answers[ENDPOINT_AT] = "";
+
+    const result = await bootstrap(dir, answers);
+
+    expect(result.exitCode).toBe(0);
+    expect(read(dir, "agent.env")).toContain("NEWT_ENDPOINT=https://before.example.com\n");
   });
   test("allows a $ in a secret that isn't in an env file", async () => {
     const dir = secretsDir();
