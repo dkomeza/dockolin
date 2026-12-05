@@ -321,7 +321,8 @@ export function withoutWaiting(
 
 /** Where a long-lived installation's resource stands, among every resource of the org. */
 export type LongLivedResource =
-  | { kind: "owned" }
+  /** At its host, with a target on the app's long-lived site. */
+  | { kind: "owned"; resourceId: number }
   /** None at its host but `orphans`, left by an earlier, cut-short create: make it, after deleting those. */
   | { kind: "missing"; orphans: number[] }
   /** A resource the agent doesn't own holds its host: the installation waits. */
@@ -341,7 +342,8 @@ export function longLivedResourceAt(
   environment: { name: string; host: string },
 ): LongLivedResource {
   const at = resources.filter((resource) => resource.fullDomain === environment.host);
-  if (at.some((resource) => resource.siteIds.includes(siteId))) return { kind: "owned" };
+  const owned = at.find((resource) => resource.siteIds.includes(siteId));
+  if (owned !== undefined) return { kind: "owned", resourceId: owned.resourceId };
   const isOrphan = (resource: PangolinResource) =>
     !resource.hasTargets && resource.name === names.longLivedProject(environment.name);
   const other = at.find((resource) => !isOrphan(resource));

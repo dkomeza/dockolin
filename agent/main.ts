@@ -34,6 +34,7 @@ import { deployLongLived } from "./long-lived-deploy";
 import * as longLivedDocker from "./long-lived-docker";
 import { type LongLivedAction, planLongLivedParts, withoutWaiting } from "./long-lived-planner";
 import { LogOnce, placeLongLivedResources } from "./long-lived-resources";
+import { updateRoutedTargets } from "./routed-targets";
 import { keyOf, shortSha } from "./naming";
 import { appsOnServer, ensureNewts, loopNetworks, networksOnServer } from "./newts";
 import { type Pangolin, pangolin, type RoutedApp } from "./pangolin";
@@ -180,6 +181,9 @@ const loader = appLoader();
 const turns = new Map<string, Pool>();
 let appTurn = 0;
 
+/** Each app's deploy config commit its resources' targets were last checked against. */
+const targetsCheckedAt = new Map<string, string>();
+
 /** The refusals, each logged once while it lasts. */
 const refusals = new LogOnce((line) => console.error(line));
 
@@ -310,6 +314,27 @@ async function reconcile(settings: Settings, loop: number): Promise<void> {
   }
 
   const full = isFullReadLoop(loop);
+  // Each resource's target, updated where it routes otherwise than the
+  // deploy config says: right after the config changes, and on full loops,
+  // so a failed update is tried again within 10 minutes.
+  for (const { app, siteIds } of loaded) {
+    if (!full && targetsCheckedAt.get(app.name) === app.commit) continue;
+    targetsCheckedAt.set(app.name, app.commit);
+    const done = await updateRoutedTargets({
+      app: {
+        names: app.names,
+        route: app.config.route,
+        environments: app.config.longLived?.environments ?? [],
+      },
+      siteIds,
+      resources,
+      targets: (resourceId) => org.targets(resourceId),
+      updateTarget: (targetId, target) => org.updateTarget(targetId, target),
+    });
+    for (const line of done.updated) console.log(line);
+    for (const line of done.failed) console.error(line);
+  }
+
   const plans: { app: string; plan: AppPlan }[] = [];
   for (const context of loaded) {
     // Docker failing for one app fails only that app's loop.

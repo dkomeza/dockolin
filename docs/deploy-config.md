@@ -520,11 +520,16 @@ for an answer, and takes any 2xx as healthy. Pangolin shows the result on
 the resource. It is separate from the agent's own check below, which decides
 whether a deploy succeeds.
 
-The agent never changes a resource it has made, so the check reaches only
-resources made after `route.health` is set: new Previews, and installations
-whose resource is missing. To give an existing installation's resource one,
-delete the resource in Pangolin, and the agent makes it again, with its
-check, on its next loop. Its host is unreachable until then.
+The agent keeps every resource it owns in line with `route`: on the first
+loop after the deploy config changes, and every 10 minutes, it reads each
+Preview's and installation's targets, and updates in place any target on the
+app's own site that routes to another container or port, or checks its
+health otherwise. Its host stays up. So setting, changing or removing
+`route.health`, or changing `route.service` or `route.port`, reaches the
+resources that already exist too. `route.health` is the record: without it,
+the check is off, even one turned on by hand in Pangolin. A target that
+can't be read or updated is logged, and keeps routing as it did until a
+later loop.
 
 ## The health check
 

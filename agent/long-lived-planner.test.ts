@@ -455,8 +455,11 @@ describe("a long-lived installation's resource", () => {
     longLivedResourceAt(resources, 9, BANKI_NAMES, environment);
 
   test("is the agent's when it is at the installation's host, on the app's long-lived site", () => {
-    expect(at([resource(1, "edge.banki.dkomeza.com")])).toEqual({ kind: "owned" });
-    expect(at([resource(2, "banki.dkomeza.com")], production)).toEqual({ kind: "owned" });
+    expect(at([resource(1, "edge.banki.dkomeza.com")])).toEqual({ kind: "owned", resourceId: 1 });
+    expect(at([resource(2, "banki.dkomeza.com")], production)).toEqual({
+      kind: "owned",
+      resourceId: 2,
+    });
   });
 
   test("is missing when no resource is at its host, whatever is at other hosts", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { names } from "./naming";
-import { pangolin } from "./pangolin";
+import { isStale, type ListedTarget, pangolin } from "./pangolin";
 import { isRecord } from "./parse";
 
 // The Pangolin adapter against a fake Integration API: each app's Previews
@@ -65,6 +65,12 @@ function fakeOrg(options: { resourceTaken?: boolean; targetFails?: boolean } = {
             { data: null, success: false, error: true, message: "Site not found", status: 404 },
             { status: 404 },
           );
+    }
+    if (method === "GET" && path === "/public-resource/42/targets") {
+      return ok({
+        targets: [{ targetId: 5, siteId: 9, ip: "pop-edge-web-1", port: 8080, method: "http" }],
+        pagination: { total: 1, limit: 1000, offset: 0 },
+      });
     }
     if (path.startsWith("/org/org/public-resources")) {
       return ok({ resources: [], pagination: { total: 0, pageSize: 100 } });
@@ -259,6 +265,73 @@ describe("a resource's health check", () => {
     );
 
     expect(target(calls)).toEqual({ siteId: 8, ip: "pop-pr-12-web-1", port: 8080, method: "http" });
+  });
+});
+
+/** Edge's target as Pangolin lists it, with `fields` over its own. */
+const listedEdge = (fields: Record<string, unknown>): ListedTarget => ({
+  targetId: 5,
+  siteId: 9,
+  fields: { targetId: 5, siteId: 9, ip: "pop-edge-web-1", port: 8080, method: "http", ...fields },
+});
+
+describe("a resource's target", () => {
+  const edge = { siteId: 9, ip: "pop-edge-web-1", port: 8080, health: undefined };
+  test("is listed with its ID, its site and every field Pangolin lists", async () => {
+    const { client } = fakeOrg();
+
+    expect(await client.targets(42)).toEqual([listedEdge({})]);
+  });
+
+  test("is updated in place, with its health check, or with it off", async () => {
+    const { client, calls } = fakeOrg();
+
+    await client.updateTarget(5, { ...edge, health: "/api/health" });
+    await client.updateTarget(5, edge);
+
+    expect(calls).toEqual([
+      {
+        method: "POST",
+        path: "/target/5",
+        body: {
+          siteId: 9,
+          ip: "pop-edge-web-1",
+          port: 8080,
+          method: "http",
+          ...hc("pop-edge-web-1"),
+        },
+      },
+      {
+        method: "POST",
+        path: "/target/5",
+        body: { siteId: 9, ip: "pop-edge-web-1", port: 8080, method: "http", hcEnabled: false },
+      },
+    ]);
+  });
+
+  test("is stale when it routes to another container, port or method", () => {
+    expect(isStale(listedEdge({}), edge)).toBe(false);
+    expect(isStale(listedEdge({ ip: "pop-edge-api-1" }), edge)).toBe(true);
+    expect(isStale(listedEdge({ port: 3000 }), edge)).toBe(true);
+    expect(isStale(listedEdge({ method: "https" }), edge)).toBe(true);
+  });
+
+  test("is stale when its health check isn't route.health's, every field of it", () => {
+    const checked = { ...edge, health: "/api/health" };
+
+    expect(isStale(listedEdge(hc("pop-edge-web-1")), checked)).toBe(false);
+    expect(isStale(listedEdge({}), checked)).toBe(true);
+    expect(isStale(listedEdge({ ...hc("pop-edge-web-1"), hcPath: "/health" }), checked)).toBe(true);
+    expect(isStale(listedEdge({ ...hc("pop-edge-web-1"), hcHostname: "old-1" }), checked)).toBe(
+      true,
+    );
+    expect(isStale(listedEdge({ ...hc("pop-edge-web-1"), hcInterval: null }), checked)).toBe(true);
+  });
+
+  test("without route.health, is stale only while a check is on, however Pangolin lists one that is off", () => {
+    expect(isStale(listedEdge({ hcEnabled: false, hcPath: "/x" }), edge)).toBe(false);
+    expect(isStale(listedEdge({ hcEnabled: null }), edge)).toBe(false);
+    expect(isStale(listedEdge({ hcEnabled: true, hcPath: "/x" }), edge)).toBe(true);
   });
 });
 
