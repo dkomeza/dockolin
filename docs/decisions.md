@@ -87,6 +87,23 @@ an ADR and this repo's docs disagree, the docs say how the agent works now.
   name, stops the old app's deploys at once, and tears it down after 24
   hours, keeping its installations' data volumes
   ([adding-an-app.md](adding-an-app.md#removing-an-app)).
+- **An app's secrets are its GitHub Actions secrets.** banki's own agent
+  read its Preview and Edge credentials from files beside its own secrets,
+  which `bootstrap` wrote, and for a while each app had a directory of them
+  on the server, `app-secrets/<app>`, written by hand. A deploy config's
+  `{ secret: NAME }` now names a GitHub Actions secret of the app's repo.
+  The GitHub App can't read secrets' values, so the app calls this repo's
+  secrets workflow, which encrypts each one the config names with age, to
+  the server's key, bound to the repo's ID and the secret's name, into
+  `.dockolin/secrets.lock.yaml` in a pull request. The agent reads the lock
+  from `main`, beside the config, and decrypts a value in memory only when a
+  command needs it, so no app's secret is on the server's disk, and
+  `bootstrap` sets up the agent alone, naming no app
+  ([secrets-workflow.md](secrets-workflow.md)).
+- **dockolin's own names.** The agent's Compose project, which ADR-0009's
+  helper rebuilds, is `dockolin`, not `banki-preview`: its source volume is
+  `dockolin-src`, its image `dockolin-agent`, its helper `dockolin-updater`,
+  and its secrets directory `~/.config/dockolin`.
 - **Pools are per app.** ADR-0011's Slug pool and ADR-0017's long-lived pool
   are optional parts of each app's deploy config, with the limits that banki's
   `agent.env` used to set.

@@ -37,7 +37,9 @@ previews:
       service: api
       command: [bun, run, banki, migrate]
   # On every fresh Preview: the Preview's User, then the sample data. The
-  # Password reaches `banki setup` on stdin only.
+  # Password reaches `banki setup` on stdin only. Both are GitHub Actions
+  # secrets of dkomeza/banki, which its secrets workflow encrypts into
+  # .dockolin/secrets.lock.yaml (docs/secrets-workflow.md).
   firstBoot:
     - name: setup
       service: api

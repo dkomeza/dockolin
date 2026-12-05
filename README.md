@@ -33,13 +33,14 @@ still runs its own copy until the cut-over (BAN-115).
 
 ## What an app repo fills in
 
-| In the app's repo                   | What it is                                                                                          | See                                                                                                           |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `.dockolin/deploy.yaml`             | The deploy config: the app's domain, services, route, health check, Preview pools and installations | [The config](docs/deploy-config.md#the-config)                                                                |
-| `.dockolin/preview.compose.yaml`    | The Preview template: one Preview, as plain Compose, hardened                                       | [Templates](docs/deploy-config.md#templates), [their rules](docs/deploy-config.md#the-rules-a-template-keeps) |
-| `.dockolin/long-lived.compose.yaml` | The long-lived template: one installation, such as Edge or Production, with its data volume         | [Templates](docs/deploy-config.md#templates)                                                                  |
-| A workflow that calls `images.yml`  | Builds the app's images on GitHub's runners, pushes them to GHCR and cleans them up                 | [docs/images-workflow.md](docs/images-workflow.md)                                                            |
-| Workflows for its other Deployments | A Slug Preview's and a long-lived installation's Deployments. The agent makes PR Previews' itself   | [`previews`](docs/deploy-config.md#previews), [`longLived`](docs/deploy-config.md#longlived)                  |
+| In the app's repo                   | What it is                                                                                                   | See                                                                                                           |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `.dockolin/deploy.yaml`             | The deploy config: the app's domain, services, route, health check, Preview pools and installations          | [The config](docs/deploy-config.md#the-config)                                                                |
+| `.dockolin/preview.compose.yaml`    | The Preview template: one Preview, as plain Compose, hardened                                                | [Templates](docs/deploy-config.md#templates), [their rules](docs/deploy-config.md#the-rules-a-template-keeps) |
+| `.dockolin/long-lived.compose.yaml` | The long-lived template: one installation, such as Edge or Production, with its data volume                  | [Templates](docs/deploy-config.md#templates)                                                                  |
+| A workflow that calls `images.yml`  | Builds the app's images on GitHub's runners, pushes them to GHCR and cleans them up                          | [docs/images-workflow.md](docs/images-workflow.md)                                                            |
+| A workflow that calls `secrets.yml` | Encrypts the GitHub Actions secrets the config names to the server's key, into `.dockolin/secrets.lock.yaml` | [docs/secrets-workflow.md](docs/secrets-workflow.md)                                                          |
+| Workflows for its other Deployments | A Slug Preview's and a long-lived installation's Deployments. The agent makes PR Previews' itself            | [`previews`](docs/deploy-config.md#previews), [`longLived`](docs/deploy-config.md#longlived)                  |
 
 Within the deploy config:
 
@@ -48,8 +49,8 @@ Within the deploy config:
   [The health check](docs/deploy-config.md#the-health-check).
 - **Lifecycle phases** run the app's own commands at fixed points of a
   deploy: `beforeStart` before every start, such as migrations, `firstBoot`
-  on a fresh database, and `afterHealthy` once it is healthy. Secrets from the
-  server go in on stdin only:
+  on a fresh database, and `afterHealthy` once it is healthy. Secrets, the
+  app's own GitHub Actions secrets, go in on stdin only:
   [Lifecycle phases](docs/deploy-config.md#lifecycle-phases).
 - **The snapshot strategy**, `sqlite` or `postgres`, saves an installation's
   data before each deploy, and restores it if the deploy fails:
@@ -62,8 +63,10 @@ banki's config is the worked example, in [docs/examples/banki](docs/examples/ban
 Which apps the agent deploys is the GitHub App's installation, which only
 dkomeza can change: an app is a repo it is installed on, with a deploy config
 on its `main`. To add one, merge its config, install the GitHub App on its
-repo, add its domain to Pangolin and write its secrets: the agent makes its
-Pangolin sites and Newts itself, with no restart. Removing the repo from the
+repo and add its domain to Pangolin: the agent makes its Pangolin sites and
+Newts itself, with no restart. Its secrets stay GitHub Actions secrets of its
+repo, which its secrets workflow encrypts to the server's key. `bootstrap`
+sets up the agent alone, and names no app. Removing the repo from the
 installation tears the app down a day later, keeping its data. See
 [docs/adding-an-app.md](docs/adding-an-app.md).
 
@@ -76,6 +79,8 @@ installation tears the app down a day later, keeping its data. See
   are kept apart.
 - [docs/images-workflow.md](docs/images-workflow.md): the shared images
   workflow, its inputs, and pinning a Release.
+- [docs/secrets-workflow.md](docs/secrets-workflow.md): the shared secrets
+  workflow, the secrets lock, and rotating a secret or the server's key.
 - [docs/github-app.md](docs/github-app.md): the GitHub App, its key, and how
   the agent updates itself.
 - [docs/decisions.md](docs/decisions.md): the ADRs behind the agent, which

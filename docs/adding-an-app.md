@@ -8,11 +8,13 @@ the server, and no restart (BAN-119).
 
 The agent makes the rest itself: the app's networks, its Pangolin sites and
 their Newts, and its long-lived installations' resources. Nothing in the
-app's repo can name its own sites, networks or secrets directory: those come
-from the app's name. Two installed repos can't share a name, and an app on
+app's repo can name its own sites or networks: those come from the app's
+name, and its secrets are bound to its repo's ID. Two installed repos can't share a name, and an app on
 the server keeps its name while its repo is installed, even while that
 repo's config is broken, so one app can't take over another's. What stays manual is the app's domain in Pangolin, DNS,
-certificates and the app's secrets: see [3. What stays manual](#3-what-stays-manual).
+certificates: see [3. What stays manual](#3-what-stays-manual). The app's
+secrets are its own GitHub Actions secrets, which its secrets workflow
+encrypts for the server.
 
 The steps below are for `pop`. Swap in your app's name.
 
@@ -54,9 +56,26 @@ Then, from a clone of this repo's `main` on the server:
 docker compose -f agent.compose.yaml up -d --build
 ```
 
-`bootstrap` writes everything to `$DOCKOLIN_SECRETS`, by default
-`~/.config/dockolin`, outside the clone. Every directory there is `0700`
-and every file `0600`. The rest of this page calls it the secrets directory.
+`bootstrap` asks only for the agent's own settings: the GitHub App's ID and
+key, Pangolin's API URL, key and org, and the Newts' endpoint. Nothing in it
+names an app. It writes everything to `$DOCKOLIN_SECRETS`, by default
+`~/.config/dockolin`, outside the clone. Every directory there is `0700` and
+every file `0600`. The rest of this page calls it the secrets directory.
+
+It also makes the server's age key pair, once, and keeps the private key in
+the secrets directory as `age-key`. It prints the public key, the recipient
+that each app's secrets workflow encrypts to, and prints it again on every
+run. The agent logs it on start too:
+
+```text
+Made the age key, /home/you/.config/dockolin/age-key. Each app's secrets workflow encrypts to its recipient:
+  age1…
+```
+
+It needs nothing on the server but bash, coreutils and Docker: it makes the
+key with `age-keygen.ts` in a digest-pinned Bun image, with no network. To
+rotate the key, see
+[secrets-workflow.md](secrets-workflow.md#the-servers-key).
 
 ## 1. The app's repo
 
@@ -84,6 +103,14 @@ On the app's `main`:
   and the `edge` job of its
   [main-images.yml](https://github.com/dkomeza/banki/blob/main/.github/workflows/main-images.yml)
   are the worked examples.
+- **Its secrets**, if its lifecycle phases name any, such as a Preview User's
+  Email and Password as `{ secret: POP_PREVIEW_PASSWORD }`: each one a GitHub
+  Actions secret of the repo (**Settings → Secrets and variables → Actions**),
+  and a workflow that calls the shared secrets workflow with the server's
+  recipient. Run it once by hand, and merge its
+  `chore: update dockolin secrets` pull request. Let GitHub Actions open pull
+  requests in the repo first. See
+  [secrets-workflow.md](secrets-workflow.md).
 
 ## 2. The GitHub App
 
@@ -134,27 +161,11 @@ The agent makes everything else in Pangolin (BAN-121):
 
 Never reuse a site or a Newt of another app's, or the homelab's.
 
-And the app's secrets: the files that its lifecycle phases name as
-`{ secret: <file> }`, such as a Preview User's Email and Password, in its own
-directory, `app-secrets/pop`. `bootstrap` makes and writes only banki's. Make
-the app's, and write its files, by hand, as the user who owns the secrets
-directory, without echoing a value:
-
-```sh
-dir="${DOCKOLIN_SECRETS:-$HOME/.config/dockolin}/app-secrets/pop"
-mkdir -m 700 -p "$dir"
-read -r -s -p "preview-password: " value && echo
-(umask 077 && printf '%s\n' "$value" >"$dir/preview-password")
-unset value
-```
-
-Keep the file `0600`. The agent reads an app's secret each time a command
-that names it runs, so a changed file applies from the next deploy, without a
-restart. Put only files there that the app's containers may see: any of its
-lifecycle phases' commands can name any of them. Nothing else of the app's
-goes in the secrets directory: the agent writes its Newts' settings to
-`newts/pop-previews.env` and `newts/pop-long-lived.env` itself, where none of
-the app's lifecycle phases can read them.
+Nothing of the app's goes in the secrets directory by hand: the agent writes
+its Newts' settings to `newts/pop-previews.env` and
+`newts/pop-long-lived.env` itself, where none of the app's lifecycle phases
+can read them, and the app's secrets come from its secrets lock, on its
+`main`.
 
 ## 4. What the agent does
 
@@ -239,8 +250,8 @@ pop: torn down, since dkomeza/pop left the GitHub App's installation. Kept its d
 ```
 
 It leaves the app's GHCR images and its GitHub Deployments alone, as it does
-the app's domain in Pangolin, DNS, certificates and `app-secrets/pop`: remove
-those by hand. If a step fails, such as Pangolin being down, the agent says
+the app's domain in Pangolin, DNS and certificates: remove those by hand.
+Nothing of its secrets is on the server. If a step fails, such as Pangolin being down, the agent says
 so and tries the whole teardown again on the next loop. Until the teardown
 ends, no other repo can take the name `pop`.
 
