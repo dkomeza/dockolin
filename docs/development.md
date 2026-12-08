@@ -110,7 +110,8 @@ cancelled.
   `agent.compose.yaml` and the templates the way Compose reads them. They
   start nothing. They are skipped when there is no `docker` on `PATH`.
 - **A running Docker daemon.** `agent/isolation.test.ts`,
-  `agent/postgres-snapshot.test.ts` and `agent/teardown-docker.test.ts` start
+  `agent/postgres-snapshot.test.ts`, `agent/teardown-docker.test.ts` and
+  `agent/command-env-docker.test.ts` start
   real containers and networks (pinned Alpine, Postgres 17 and Bun images,
   pulled on the first run). They are skipped when `docker info` fails.
 - **A Linux daemon, for one check.** `agent/isolation.test.ts` first tests

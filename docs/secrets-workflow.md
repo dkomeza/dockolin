@@ -219,8 +219,9 @@ and `shop: .dockolin/secrets.lock.yaml at main 1a2b3c4 is refused: …: run the 
 
 When a deploy runs a command that names a secret, the agent decrypts that one
 value with the server's key, at that moment, and hands it to the command: as
-an argument, or on stdin, as the config says. Stdin is where a real secret
-should go: an argument shows in the container's command line. A deploy that
+an argument, on stdin, or as an environment variable of its container, as the
+config says. Stdin or an environment variable is where a real secret should
+go: an argument shows in the container's command line. A deploy that
 can't get a secret fails at that command. Its Deployment's failure starts
 `<command name>: <why>` (a long-lived installation's adds what happened next,
 such as `, rolled back to 1a2b3c4`), cut at 140 characters, GitHub's limit,

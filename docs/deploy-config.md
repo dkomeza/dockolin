@@ -693,6 +693,7 @@ Each command:
 | `service` | yes      | The service it runs in, which the template must have.                                                                                                                           |
 | `command` | yes      | The command and its arguments, a non-empty list. Each is a string or `{ secret: NAME }`. Quote numbers: `[sleep, "5"]`, since a bare `5` is refused.                            |
 | `stdin`   | no       | `{ secret: NAME }`, written to the command's stdin.                                                                                                                             |
+| `env`     | no       | Environment variables of the command's container, each `VARIABLE: { secret: NAME }`. A variable is uppercase letters, digits and `_`, and none of Compose's or Docker's own.    |
 
 ```yaml
 previews:
@@ -705,6 +706,11 @@ previews:
       service: api
       command: [shop, seed, --admin-password-stdin]
       stdin: { secret: SHOP_PREVIEW_PASSWORD }
+    - name: notify
+      service: api
+      command: [shop, notify]
+      env:
+        SMTP_PASSWORD: { secret: SHOP_SMTP_PASSWORD }
 longLived:
   environments:
     - name: edge
@@ -755,8 +761,8 @@ refused, with `previews.seed: seed is now firstBoot` or
 
 A secret is a GitHub Actions secret of the app's repo, by its name:
 `{ secret: SHOP_PREVIEW_PASSWORD }`. It may stand for an argument of
-`command`, or be `stdin`, in a lifecycle phase only: `health.command` takes
-plain strings. The name is GitHub's: uppercase letters, digits and `_`, not
+`command`, be `stdin`, or be a variable of `env`, in a lifecycle phase only:
+`health.command` takes plain strings. The name is GitHub's: uppercase letters, digits and `_`, not
 from a digit, and never starting with `GITHUB_`. Any other is refused, such as
 a file name from before secrets came from GitHub:
 
@@ -769,8 +775,20 @@ workflow relays it: it encrypts each secret the config names to the server's
 age key into `.dockolin/secrets.lock.yaml`, in a pull request you merge. The
 agent reads the lock from `main`, at the commit it read the config at, and
 decrypts a value in memory only when a command that names it runs. A secret in
-`stdin` goes nowhere else. Put real secrets there, never in `command`, which
-shows in `docker inspect` and `ps`.
+`stdin` goes nowhere else. A secret in `env` is named in `docker compose run`'s
+arguments as a bare `-e VARIABLE`, and its value goes only into the
+environment of that `docker compose`, which sets it in the one-off container:
+the command, and `docker inspect` of its container while it runs, see it, but
+`ps` on the server never does. Put real secrets in `stdin` or `env`, never in
+`command`, which shows in `docker inspect` and `ps`.
+
+An `env` variable may not be one that would steer Compose or Docker while the
+agent runs the command: `DOCKER_…`, `COMPOSE_…`, `BUILDKIT_…`, `BUILDX_…`,
+`XDG_…`, `DOCKOLIN_…`, `PATH`, `HOME`, `TMPDIR`, `USER`, `SHELL` or `PWD`:
+
+```text
+previews.firstBoot[0].env.DOCKER_HOST: a variable is uppercase letters, digits and _, and none of the agent's, Compose's or Docker's own (DOCKOLIN_…, COMPOSE_…, DOCKER_…, PATH, HOME…)
+```
 
 When the lock is missing, refused or lacks a secret the config names, the
 agent logs it when it reads the config, and only the deploys whose commands

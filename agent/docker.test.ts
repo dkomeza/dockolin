@@ -336,6 +336,41 @@ describe("a lifecycle phase's command", () => {
     expect(invocation.args.join(" ")).not.toContain(piped);
   });
 
+  test("hands an env secret to Compose's environment, naming it alone in argv", async () => {
+    const value = "env-only-value";
+    const invocation = await commandInvocation(
+      {
+        name: "migrate",
+        service: "api",
+        command: ["bun", "run", "migrate"],
+        stdin: undefined,
+        env: { DATABASE_URL: { secret: "DB_URL" } },
+      },
+      (name) => (name === "DB_URL" ? Promise.resolve(value) : Promise.reject(new Error(name))),
+      "banki-pr-5-beforestart-1-0",
+    );
+
+    expect(invocation).toEqual({
+      container: "banki-pr-5-beforestart-1-0",
+      args: [
+        "run",
+        "--rm",
+        "-T",
+        "--name",
+        "banki-pr-5-beforestart-1-0",
+        "-e",
+        "DATABASE_URL",
+        "api",
+        "bun",
+        "run",
+        "migrate",
+      ],
+      stdin: undefined,
+      env: { DATABASE_URL: value },
+    });
+    expect(invocation.args.join(" ")).not.toContain(value);
+  });
+
   test("with no stdin, gets none", async () => {
     const seed = APP.config.previews?.firstBoot[1];
     expect(await commandInvocation(seed!, read, "banki-pr-5-firstboot-2-0")).toEqual({

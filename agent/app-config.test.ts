@@ -58,6 +58,12 @@ const withSecret = (secret: string) => ({
   },
 });
 
+/** A config whose one firstBoot command has `env` as its env. */
+const withEnv = (env: unknown) => ({
+  ...minimal(),
+  previews: { ...minimal().previews, firstBoot: [{ service: "web", command: ["x"], env }] },
+});
+
 const refusal = (value: unknown) => {
   try {
     checkDeployConfig(value);
@@ -313,16 +319,61 @@ describe("the deploy config", () => {
     }
   });
 
+  test("takes a command's env, each variable a secret", () => {
+    const config = checkDeployConfig({
+      ...minimal(),
+      previews: {
+        ...minimal().previews,
+        firstBoot: [
+          {
+            service: "web",
+            command: ["x"],
+            env: { DATABASE_URL: { secret: "DB_URL" }, API_KEY: { secret: "KEY" } },
+          },
+        ],
+      },
+    });
+    expect(config.previews?.firstBoot[0]?.env).toEqual({
+      DATABASE_URL: { secret: "DB_URL" },
+      API_KEY: { secret: "KEY" },
+    });
+  });
+
+  test("refuses an env variable that isn't a secret, or that would steer Compose or Docker", () => {
+    expect(refusal(withEnv({ TOKEN: "plain" }))).toBe(
+      "previews.firstBoot[0].env.TOKEN: expected a mapping",
+    );
+    expect(refusal(withEnv({ TOKEN: { secret: "GITHUB_TOKEN" } }))).toBe(
+      "previews.firstBoot[0].env.TOKEN.secret: GITHUB_TOKEN starts with GITHUB_, which GitHub keeps for its own",
+    );
+    for (const name of [
+      "DOCKER_HOST",
+      "COMPOSE_FILE",
+      "PATH",
+      "HOME",
+      "DOCKOLIN_X",
+      "lower",
+      "1X",
+    ]) {
+      expect(refusal(withEnv({ [name]: { secret: "S" } }))).toStartWith(
+        `previews.firstBoot[0].env.${name}: a variable is uppercase letters`,
+      );
+    }
+    expect(refusal(withEnv(["TOKEN"]))).toBe("previews.firstBoot[0].env: expected a mapping");
+  });
+
   test("lists every secret its commands name, once each, sorted", () => {
     const phases = {
       firstBoot: [{ service: "web", command: ["x", { secret: "B" }], stdin: { secret: "A" } }],
-      afterHealthy: [{ service: "web", command: ["x"], stdin: { secret: "C" } }],
+      afterHealthy: [
+        { service: "web", command: ["x"], stdin: { secret: "C" }, env: { D_URL: { secret: "D" } } },
+      ],
     };
     const config = checkDeployConfig({
       ...longLived({ beforeStart: phases.firstBoot }),
       previews: { ...minimal().previews, ...phases },
     });
-    expect(secretNames(config)).toEqual(["A", "B", "C"]);
+    expect(secretNames(config)).toEqual(["A", "B", "C", "D"]);
     expect(secretNames(checkDeployConfig(minimal()))).toEqual([]);
   });
 
@@ -354,6 +405,7 @@ describe("the deploy config", () => {
         service: "web",
         command: ["x", { secret: "TOKEN" }],
         stdin: { secret: "PASSWORD" },
+        env: {},
       });
     }
   });
@@ -417,7 +469,7 @@ longLived:
       beforeStart: *migrate
 `);
     const migrate = [
-      { name: "migrate", service: "web", command: ["app", "migrate"], stdin: undefined },
+      { name: "migrate", service: "web", command: ["app", "migrate"], stdin: undefined, env: {} },
     ];
     expect(config.previews?.beforeStart).toEqual(migrate);
     expect(config.longLived?.environments[0]?.beforeStart).toEqual(migrate);

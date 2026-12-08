@@ -32,8 +32,14 @@ function withPhases(phases: Partial<Phases>): App {
 /** An afterHealthy of two commands, `warm` then `notify`. */
 const AFTER_HEALTHY: Partial<Phases> = {
   afterHealthy: [
-    { name: "warm", service: "api", command: ["bun", "run", "warm"], stdin: undefined },
-    { name: "notify", service: "api", command: ["bun", "run", "notify"], stdin: undefined },
+    { name: "warm", service: "api", command: ["bun", "run", "warm"], stdin: undefined, env: {} },
+    {
+      name: "notify",
+      service: "api",
+      command: ["bun", "run", "notify"],
+      stdin: undefined,
+      env: {},
+    },
   ],
 };
 
