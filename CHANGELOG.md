@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/dkomeza/dockolin/compare/v1.3.0...v1.4.0) (2026-12-10)
+
+
+### Features
+
+* a lifecycle phase's command takes secrets in its env ([#25](https://github.com/dkomeza/dockolin/issues/25)) ([5c81d8e](https://github.com/dkomeza/dockolin/commit/5c81d8e3106f6843d876c7a27709ba125dd0d070))
+
 ## [1.3.0](https://github.com/dkomeza/dockolin/compare/v1.2.0...v1.3.0) (2026-12-05)
 
 
