@@ -287,14 +287,24 @@ export const pull = (prepared: Prepared) =>
 export const oneOffName = (project: string, phase: Phase, index: number, deployedAt: Date) =>
   `${project}-${phase.toLowerCase()}-${index + 1}-${deployedAt.getTime()}`;
 
-/** How a lifecycle phase's command runs: `docker compose` arguments, stdin and its container's name. */
-export type Invocation = { args: string[]; stdin?: string; container: string };
+/**
+ * How a lifecycle phase's command runs: `docker compose` arguments, stdin,
+ * the environment `docker compose` itself runs with, and its container's name.
+ */
+export type Invocation = {
+  args: string[];
+  stdin?: string;
+  env?: Record<string, string>;
+  container: string;
+};
 
 /**
- * The `docker compose` arguments and stdin of one lifecycle phase's command,
- * in the one-off container `container`, its secrets decrypted now from the
- * app's secrets lock. A secret in stdin goes nowhere else, never into argv or
- * an environment. Pure but for `readSecret`, so it is unit-tested.
+ * The `docker compose` arguments, stdin and environment of one lifecycle
+ * phase's command, in the one-off container `container`, its secrets
+ * decrypted now from the app's secrets lock. A secret in stdin goes nowhere
+ * else. A secret in `env` is named in argv as a bare `-e NAME`, so its value
+ * is only in the environment of `docker compose`, which passes it to the
+ * container. Pure but for `readSecret`, so it is unit-tested.
  */
 export async function commandInvocation(
   command: Command,
@@ -305,10 +315,14 @@ export async function commandInvocation(
   for (const arg of command.command) {
     argv.push(typeof arg === "string" ? arg : await readSecret(arg.secret));
   }
+  const env: Record<string, string> = {};
+  for (const [name, ref] of Object.entries(command.env)) env[name] = await readSecret(ref.secret);
+  const envFlags = Object.keys(env).flatMap((name) => ["-e", name]);
   return {
     container,
-    args: ["run", "--rm", "-T", "--name", container, command.service, ...argv],
+    args: ["run", "--rm", "-T", "--name", container, ...envFlags, command.service, ...argv],
     stdin: command.stdin === undefined ? undefined : `${await readSecret(command.stdin.secret)}\n`,
+    ...(envFlags.length === 0 ? {} : { env }),
   };
 }
 
@@ -317,6 +331,7 @@ export function runCommand(prepared: Prepared, invocation: Invocation, name: str
   return compose(prepared, invocation.args, {
     timeoutMs: 120_000,
     ...(invocation.stdin === undefined ? {} : { stdin: invocation.stdin }),
+    ...(invocation.env === undefined ? {} : { env: invocation.env }),
     logAs: `${prepared.project} ${name}`,
   });
 }

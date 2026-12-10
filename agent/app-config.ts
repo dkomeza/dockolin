@@ -99,8 +99,13 @@ export type Command = {
   name: string;
   service: string;
   command: (string | SecretRef)[];
-  /** Written to the command's stdin, the only place a real secret should go. */
+  /** Written to the command's stdin, a place a real secret may go. */
   stdin: SecretRef | undefined;
+  /**
+   * Environment variables of the command's container, each a secret: another
+   * place a real secret may go. Empty when the command sets none.
+   */
+  env: Record<string, SecretRef>;
 };
 
 /**
@@ -607,7 +612,7 @@ function templatePath(fields: Fields, fallback: string): string {
 function commands(fields: Fields, key: Phase): Command[] {
   return fields.list(key).map((value, index) => {
     const at = `${fields.path(key)}[${index}]`;
-    const command = Fields.of(value, at, ["name", "service", "command", "stdin"]);
+    const command = Fields.of(value, at, ["name", "service", "command", "stdin", "env"]);
     const argv = command
       .list("command")
       .map((arg, argIndex) =>
@@ -622,8 +627,28 @@ function commands(fields: Fields, key: Phase): Command[] {
       service: command.string("service", SERVICE, "a service name"),
       command: argv,
       stdin: command.has("stdin") ? secretRef(command.value.stdin, `${at}.stdin`) : undefined,
+      env: commandEnv(command),
     };
   });
+}
+
+/**
+ * A command's `env`: each variable's name, as a container takes one, to a
+ * secret. The agent hands these to `docker compose run`, so none may be a
+ * name that steers Compose or Docker themselves.
+ */
+function commandEnv(command: Fields): Record<string, SecretRef> {
+  const env: Record<string, SecretRef> = {};
+  for (const [name, value] of Object.entries(command.mapping("env"))) {
+    const at = `${command.path("env")}.${name}`;
+    if (!VARIABLE.test(name) || RESERVED_VARIABLE.test(name)) {
+      throw new AppConfigError(
+        `${at}: a variable is uppercase letters, digits and _, and none of the agent's, Compose's or Docker's own (DOCKOLIN_…, COMPOSE_…, DOCKER_…, PATH, HOME…)`,
+      );
+    }
+    env[name] = secretRef(value, at);
+  }
+  return env;
 }
 
 function secretRef(value: unknown, at: string): SecretRef {
@@ -653,6 +678,7 @@ export function secretNames(config: DeployConfig): string[] {
           pool[phase].flatMap((command) => [
             ...command.command.filter((arg) => typeof arg !== "string"),
             ...(command.stdin === undefined ? [] : [command.stdin]),
+            ...Object.values(command.env),
           ]),
         ),
   );

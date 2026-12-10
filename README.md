@@ -174,8 +174,8 @@ The short version. The full one is in
   GitHub Actions secrets of its repo. Its secrets workflow encrypts them to
   the server's age key into `.dockolin/secrets.lock.yaml`. The agent
   decrypts one only when a lifecycle phase's command needs it, and hands it
-  to that command, on its stdin or in its arguments, never in a file or an
-  environment variable. See [Secrets](docs/deploy-config.md#secrets).
+  to that command, on its stdin, in its container's environment or in its
+  arguments, never in a file. See [Secrets](docs/deploy-config.md#secrets).
 - **PR Previews run only same-repo pull requests.** Fork and Dependabot
   pull requests get no Preview.
 
