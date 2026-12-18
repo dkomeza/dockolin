@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/dkomeza/dockolin/compare/v1.4.0...v1.5.0) (2026-12-18)
+
+
+### Features
+
+* the images and secrets workflows run on the caller's own runners ([#27](https://github.com/dkomeza/dockolin/issues/27)) ([39c8e4f](https://github.com/dkomeza/dockolin/commit/39c8e4f2812b75367770e9ed499022a028f5b9cf))
+
 ## [1.4.0](https://github.com/dkomeza/dockolin/compare/v1.3.0...v1.4.0) (2026-12-10)
 
 
