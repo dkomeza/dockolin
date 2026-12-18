@@ -16,8 +16,9 @@ from the app's `main`, beside the config, and decrypts a value only in
 memory, when a command needs it. No value is ever on the server's disk, in
 the app's repo, or in the workflow's log.
 
-The workflow runs on GitHub-hosted runners, in the app's repo and with the
-app's `GITHUB_TOKEN`. It never runs on the server.
+The workflow runs in the app's repo and with the app's `GITHUB_TOKEN`, on a
+GitHub-hosted runner unless the app names one of its own (`runner`). The
+agent never runs it.
 
 banki's caller is the worked example:
 [secrets.yml](examples/banki/.github/workflows/secrets.yml). It calls
@@ -145,9 +146,13 @@ jobs:
   workflow checks out dockolin at that same commit for its parser and its
   encryption.
 
-- **`recipient`**, the only input, required: the server's age recipient,
-  `age1…`, which `bootstrap` prints and the agent logs on start. It isn't a
-  secret: it can only encrypt.
+- **`recipient`**, required: the server's age recipient, `age1…`, which
+  `bootstrap` prints and the agent logs on start. It isn't a secret: it can
+  only encrypt.
+- **`runner`**, optional: the `runs-on` label of the `lock` job, by default
+  `ubuntu-latest`. A self-hosted runner needs `git`, `jq` and `gh`; the job
+  installs Bun itself. The secrets' values pass through that machine's memory,
+  so trust it as you trust the repo's secrets.
 - **`secrets: inherit`** is the only way to hand the workflow the secrets. It
   hands over every secret the repo can see, its organization's included; the
   workflow reads only the ones the config names.

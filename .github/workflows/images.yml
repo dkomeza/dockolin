@@ -3,8 +3,8 @@ name: Images
 # The one workflow that builds every app's images (BAN-110). An app repo calls
 # it from a workflow of its own that runs on its pull requests, its pushes to
 # main, a daily schedule and a dispatch: see docs/images-workflow.md. It runs
-# on GitHub-hosted runners, in the caller's repo and with the caller's
-# GITHUB_TOKEN, and never on the home server.
+# in the caller's repo and with the caller's GITHUB_TOKEN, on GitHub-hosted
+# runners unless the caller names its own (runner and build-runner).
 #
 # - A push to a same-repo pull request builds each service for linux/amd64 and
 #   pushes it tagged pr-<N> and pr-<N>-<sha>. Fork and Dependabot pull
@@ -37,6 +37,20 @@ on:
           request's build is always linux/amd64 only.
         type: string
         default: linux/amd64
+      runner:
+        description: >-
+          The runs-on label of the jobs that only plan, merge and delete
+          images. A self-hosted runner's needs Docker, jq and gh.
+        type: string
+        default: ubuntu-latest
+      build-runner:
+        description: >-
+          The runs-on label of the jobs that build linux/amd64 images. arm64
+          images always build on ubuntu-24.04-arm. On a self-hosted runner a
+          build skips the GitHub Actions cache and keeps its layers in a
+          builder named dockolin that stays between runs instead.
+        type: string
+        default: ubuntu-latest
     outputs:
       digests:
         description: >-
@@ -49,7 +63,7 @@ jobs:
   # run does: pr, cleanup, main, sweep or none.
   plan:
     name: plan
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
     permissions: {}
     outputs:
@@ -65,6 +79,7 @@ jobs:
         env:
           SERVICES: ${{ inputs.services }}
           PLATFORMS: ${{ inputs.platforms }}
+          BUILD_RUNNER: ${{ inputs.build-runner }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           REF: ${{ github.ref }}
@@ -148,6 +163,9 @@ jobs:
             '["linux/amd64"]' | '["linux/amd64","linux/arm64"]') ;;
             *) fail "platforms must be linux/amd64, or linux/amd64,linux/arm64, not $PLATFORMS" ;;
           esac
+          if [ -z "$BUILD_RUNNER" ]; then
+            fail "build-runner must name a runner"
+          fi
 
           # Each build's cache is its package's, and arm64's its own beside
           # it. A pull request's build shares amd64's with main, so its first
@@ -168,12 +186,12 @@ jobs:
             echo "packages=$(jq -r 'map(.package) | join(" ")' <<<"$services")"
             echo "platforms=$platforms"
             echo "pr_matrix=$(jq -c '{ include: map(. + { cache: .package }) }' <<<"$services")"
-            echo "main_matrix=$(jq -c --argjson platforms "$platforms" '{ include: [
+            echo "main_matrix=$(jq -c --argjson platforms "$platforms" --arg runner "$BUILD_RUNNER" '{ include: [
               .[] as $service | $platforms[] | ltrimstr("linux/") as $arch
               | $service + {
                   arch: $arch,
                   platform: "linux/\($arch)",
-                  runner: (if $arch == "arm64" then "ubuntu-24.04-arm" else "ubuntu-latest" end),
+                  runner: (if $arch == "arm64" then "ubuntu-24.04-arm" else $runner end),
                   cache: (if $arch == "arm64" then "\($service.package)-arm64" else $service.package end)
                 }
             ] }' <<<"$services")"
@@ -184,7 +202,7 @@ jobs:
     name: build (${{ matrix.service }})
     needs: plan
     if: needs.plan.outputs.mode == 'pr'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.build-runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -202,7 +220,14 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      # On a self-hosted runner, the GitHub Actions cache would come in far
+      # slower than a rebuild, so a build keeps its layers in the builder
+      # dockolin instead, which stays for the next run. The docker driver
+      # can't push by digest, so it's a docker-container builder still.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          name: ${{ runner.environment != 'github-hosted' && 'dockolin' || '' }}
+          cleanup: ${{ runner.environment == 'github-hosted' }}
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -245,14 +270,14 @@ jobs:
           provenance: false
           sbom: false
           build-args: ${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.event.pull_request.head.sha) || '' }}
-          cache-from: type=gha,scope=${{ matrix.cache }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', matrix.cache) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && format('type=gha,mode=max,scope={0}', matrix.cache) || '' }}
 
   cleanup:
     name: cleanup
     needs: plan
     if: needs.plan.outputs.mode == 'cleanup'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
     # Listing the open PRs needs pull-requests: read.
     permissions:
@@ -357,7 +382,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # On a self-hosted runner, the GitHub Actions cache would come in far
+      # slower than a rebuild, so a build keeps its layers in the builder
+      # dockolin instead, which stays for the next run. The docker driver
+      # can't push by digest, so it's a docker-container builder still.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          name: ${{ runner.environment != 'github-hosted' && 'dockolin' || '' }}
+          cleanup: ${{ runner.environment == 'github-hosted' }}
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -394,8 +426,8 @@ jobs:
           provenance: false
           sbom: false
           build-args: ${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.sha) || '' }}
-          cache-from: type=gha,scope=${{ matrix.cache }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', matrix.cache) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && format('type=gha,mode=max,scope={0}', matrix.cache) || '' }}
       # Empty when the build was skipped: the merge job then reads the
       # manifest already pushed.
       - name: Write the digest
@@ -419,7 +451,7 @@ jobs:
   merge:
     name: merge
     needs: [plan, main]
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     permissions:
       packages: write
@@ -435,7 +467,11 @@ jobs:
           pattern: dockolin-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+      # imagetools needs no builder of its own: on a self-hosted runner, the
+      # Docker daemon's.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -491,7 +527,7 @@ jobs:
     name: sweep images
     needs: plan
     if: needs.plan.outputs.mode == 'sweep'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
     permissions:
       packages: write
@@ -510,7 +546,11 @@ jobs:
     # version downloaded more than 5000 times (HTTP 400): those stay. A 404 is
     # a version already deleted.
     steps:
+      # imagetools needs no builder of its own: on a self-hosted runner, the
+      # Docker daemon's.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io

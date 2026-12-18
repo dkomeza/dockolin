@@ -775,11 +775,17 @@ describe("the workflow", () => {
     });
   });
 
-  test("asks only for its branch's commit and its pull request, on a GitHub-hosted runner", () => {
+  test("asks only for its branch's commit and its pull request", () => {
     expect(workflow.permissions).toBeUndefined();
     expect(Object.keys(workflow.jobs)).toEqual(["lock"]);
     expect(job("lock").permissions).toEqual({ contents: "write", "pull-requests": "write" });
-    expect(job("lock")["runs-on"]).toBe("ubuntu-latest");
+  });
+
+  test("runs on a GitHub-hosted runner unless the caller names its own", () => {
+    expect(workflow.on.workflow_call).toMatchObject({
+      inputs: { runner: { type: "string", default: "ubuntu-latest" } },
+    });
+    expect(job("lock")["runs-on"]).toBe("${{ inputs.runner }}");
   });
 
   test("reads main, and dockolin at this workflow's own commit, with no credentials left behind", () => {
@@ -873,7 +879,8 @@ describe("banki's caller", () => {
   test("passes the recipient, and inherits its secrets", () => {
     const call = workflow.on.workflow_call;
     const inputs = isRecord(call) && isRecord(call.inputs) ? Object.keys(call.inputs) : [];
-    expect(Object.keys(secrets?.with ?? {})).toEqual(inputs);
+    expect(Object.keys(secrets?.with ?? {})).toEqual(["recipient"]);
+    for (const key of Object.keys(secrets?.with ?? {})) expect(inputs).toContain(key);
     expect(secrets?.secrets).toBe("inherit");
   });
 
