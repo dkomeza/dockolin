@@ -3,8 +3,9 @@
 Every app's images are built by one reusable workflow in the agent repo:
 [`.github/workflows/images.yml`](../.github/workflows/images.yml). An app repo
 calls it from a workflow of its own, with its services and Dockerfiles. It runs
-on GitHub-hosted runners, in the app's repo and with the app's `GITHUB_TOKEN`.
-It never runs on your server, and the server never builds app code.
+in the app's repo and with the app's `GITHUB_TOKEN`, on GitHub-hosted runners
+unless the app names [runners of its own](#self-hosted-runners). The agent
+never builds app code.
 
 The worked example is banki's caller,
 [images.yml](examples/banki/.github/workflows/images.yml).
@@ -48,8 +49,8 @@ untagged, where no cleanup finds it. The check is a
 fails for any reason, the job builds, since a needless rebuild is the safe
 side.
 
-A `main` build runs each platform natively on its own runner (`ubuntu-latest`
-for amd64, `ubuntu-24.04-arm` for arm64). It pushes each platform's image by
+A `main` build runs each platform natively on its own runner (`build-runner`,
+by default `ubuntu-latest`, for amd64, and `ubuntu-24.04-arm` for arm64). It pushes each platform's image by
 digest, then a `merge` job joins them into one manifest tagged `sha-<sha>`. The
 merge fails when a platform's image is missing, or when the manifest's
 platforms aren't the ones asked for. Each image is plain, with no provenance or
@@ -207,10 +208,12 @@ and the comment.
 
 ## Inputs
 
-| Input       | Required | What it says                                                                                    |
-| ----------- | -------- | ----------------------------------------------------------------------------------------------- |
-| `services`  | yes      | The services to build, as a JSON object by service name. See below.                             |
-| `platforms` | no       | A `main` build's platforms: `linux/amd64` (the default), or `linux/amd64,linux/arm64` for both. |
+| Input          | Required | What it says                                                                                    |
+| -------------- | -------- | ----------------------------------------------------------------------------------------------- |
+| `services`     | yes      | The services to build, as a JSON object by service name. See below.                             |
+| `platforms`    | no       | A `main` build's platforms: `linux/amd64` (the default), or `linux/amd64,linux/arm64` for both. |
+| `runner`       | no       | The `runs-on` label of `plan`, `cleanup`, `merge` and `sweep`. Default `ubuntu-latest`.         |
+| `build-runner` | no       | The `runs-on` label of `pr` and of `main`'s linux/amd64 builds. Default `ubuntu-latest`.        |
 
 `platforms` takes exactly those two sets. Spaces, order and repeats don't
 matter: `linux/arm64, linux/amd64` is the same as `linux/amd64,linux/arm64`.
@@ -242,6 +245,35 @@ JSON field from the health command's output and compares it with the deployed
 commit. The Dockerfile declares it (`ARG COMMIT`) and passes it on, for
 example as an environment variable the app serves on its health route.
 
+### Self-hosted runners
+
+`runner` and `build-runner` move the workflow onto runners of the app's own,
+for example when the app's account can't use GitHub-hosted runners. Each is
+one label, such as `pop-small` and `pop-large`; leave them out for
+`ubuntu-latest`. A caller can pick at run time with a repository variable:
+
+```yaml
+with:
+  runner: ${{ vars.RUNNER && format('{0}-small', vars.RUNNER) || 'ubuntu-latest' }}
+  build-runner: ${{ vars.RUNNER && format('{0}-large', vars.RUNNER) || 'ubuntu-latest' }}
+```
+
+A self-hosted runner needs Docker with Buildx, `git`, `jq` and `gh`. Builds
+are linux/amd64, so `build-runner` must be an x86_64 machine; arm64 builds stay
+on GitHub's `ubuntu-24.04-arm`. A same-repo pull request's code builds on
+`build-runner`, so keep it apart from anything it shouldn't reach. Forks and
+Dependabot still build nothing.
+
+On a self-hosted runner, a build skips the GitHub Actions cache, which
+restores far more slowly there than a rebuild takes. Instead every build
+uses one `docker-container` Buildx builder named `dockolin`, which the job
+leaves running, so its layer cache stays on the machine for the next build.
+(The plain `docker` driver can't push `main`'s images by digest.) Every
+`build-runner` that shares one Docker daemon must run as the same user, so they
+find the same builder. To start over with an empty cache, run
+`docker buildx rm dockolin` on the machine. `merge` and `sweep` use the Docker
+daemon's own builder there, since `imagetools` builds nothing.
+
 ### Input errors
 
 Every run checks the inputs first, in the `plan` job. It checks `services`
@@ -261,10 +293,11 @@ once `services` is right:
 | `services.<service>: commit-arg must be a build arg name`                                               | Doesn't match `^[A-Za-z_][A-Za-z0-9_]*$`.                                                      |
 | `services: more than one service builds <image>`                                                        | Two services share one image.                                                                  |
 | `platforms must be linux/amd64, or linux/amd64,linux/arm64, not <platforms>`                            |                                                                                                |
+| `build-runner must name a runner`                                                                       | `build-runner` is empty.                                                                       |
 
 ## Build caches
 
-Each build reads and writes the GitHub Actions cache, which belongs to the app
+On a GitHub-hosted runner, each build reads and writes the GitHub Actions cache, which belongs to the app
 repo, so each app keeps its own. Within an app, each service's cache is scoped
 by its package name, such as `shop-api`, and its arm64 builds by
 `shop-api-arm64`. A pull request's build shares amd64's scope with `main`, so

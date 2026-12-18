@@ -84,6 +84,7 @@ const plan = (env: Record<string, string> = {}) =>
   runStep("plan", "plan", {
     SERVICES: JSON.stringify(BANKI_SERVICES),
     PLATFORMS: "linux/amd64",
+    BUILD_RUNNER: "ubuntu-latest",
     ...SAME_REPO_PR,
     ...env,
   });
@@ -188,6 +189,22 @@ describe("the plan", () => {
         },
       ]),
     });
+  });
+
+  test("builds main's linux/amd64 images on the build runner, and arm64 on GitHub's", async () => {
+    const result = await plan({ PLATFORMS: "linux/amd64,linux/arm64", BUILD_RUNNER: "pop-large" });
+
+    const matrix: unknown = JSON.parse(outputs(result.output).main_matrix ?? "");
+    const runners =
+      isRecord(matrix) && Array.isArray(matrix.include)
+        ? matrix.include.map((entry: unknown) => isRecord(entry) && [entry.arch, entry.runner])
+        : [];
+    expect(runners).toEqual([
+      ["amd64", "pop-large"],
+      ["arm64", "ubuntu-24.04-arm"],
+      ["amd64", "pop-large"],
+      ["arm64", "ubuntu-24.04-arm"],
+    ]);
   });
 
   test("builds main for linux/amd64 only by default", async () => {
@@ -297,6 +314,16 @@ describe("the plan", () => {
 
 const pushOf = (jobName: string) =>
   (job(jobName).steps ?? []).find((each) => each.uses?.startsWith("docker/build-push-action@"));
+const buildxOf = (jobName: string) =>
+  (job(jobName).steps ?? []).find((each) => each.uses?.startsWith("docker/setup-buildx-action@"));
+// The GitHub Actions cache only on a GitHub-hosted runner: it restores far
+// too slowly to a self-hosted one.
+const GHA_CACHE = {
+  "cache-from":
+    "${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', matrix.cache) || '' }}",
+  "cache-to":
+    "${{ runner.environment == 'github-hosted' && format('type=gha,mode=max,scope={0}', matrix.cache) || '' }}",
+};
 
 describe("a pull request's images", () => {
   test("are tagged pr-<N> and pr-<N>-<sha> only, for linux/amd64", () => {
@@ -327,9 +354,8 @@ describe("a pull request's images", () => {
     );
   });
 
-  test("are built from the service's own cache", () => {
-    expect(pushOf("pr")?.with?.["cache-from"]).toBe("type=gha,scope=${{ matrix.cache }}");
-    expect(pushOf("pr")?.with?.["cache-to"]).toBe("type=gha,mode=max,scope=${{ matrix.cache }}");
+  test("are built from the service's own cache, on a GitHub-hosted runner", () => {
+    expect(pushOf("pr")?.with).toMatchObject(GHA_CACHE);
   });
 
   test("skip a build whose commit is already pushed", async () => {
@@ -443,8 +469,7 @@ describe("a main build", () => {
       sbom: false,
       "build-args":
         "${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.sha) || '' }}",
-      "cache-from": "type=gha,scope=${{ matrix.cache }}",
-      "cache-to": "type=gha,mode=max,scope=${{ matrix.cache }}",
+      ...GHA_CACHE,
     });
     expect(pushOf("main")?.with?.tags).toBeUndefined();
   });
@@ -845,12 +870,42 @@ describe("the workflow", () => {
     expect(job("sweep").permissions).toEqual({ packages: "write" });
   });
 
-  test("runs on GitHub-hosted runners only", () => {
+  test("runs on the caller's runners, GitHub-hosted unless it names its own", () => {
+    const inputs = isRecord(workflow.on.workflow_call) ? workflow.on.workflow_call.inputs : {};
+    expect(inputs).toMatchObject({
+      runner: { type: "string", default: "ubuntu-latest" },
+      "build-runner": { type: "string", default: "ubuntu-latest" },
+    });
     for (const [name, each] of Object.entries(workflow.jobs)) {
       const runsOn = each["runs-on"];
       if (name === "main") expect(runsOn).toBe("${{ matrix.runner }}");
-      else expect(runsOn).toBe("ubuntu-latest");
+      else if (name === "pr") expect(runsOn).toBe("${{ inputs.build-runner }}");
+      else expect(runsOn).toBe("${{ inputs.runner }}");
     }
+    expect(step("plan", "plan").env).toMatchObject({
+      BUILD_RUNNER: "${{ inputs.build-runner }}",
+    });
+  });
+
+  test("builds in a builder that stays between runs on a self-hosted runner", () => {
+    for (const name of ["pr", "main"]) {
+      expect(buildxOf(name)?.with).toEqual({
+        name: "${{ runner.environment != 'github-hosted' && 'dockolin' || '' }}",
+        cleanup: "${{ runner.environment == 'github-hosted' }}",
+      });
+    }
+    for (const name of ["merge", "sweep"]) {
+      expect(buildxOf(name)?.with).toEqual({
+        driver: "${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}",
+      });
+    }
+  });
+
+  test("refuses an empty build runner", async () => {
+    const result = await plan({ BUILD_RUNNER: "" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.out).toContain("build-runner must name a runner");
   });
 
   test("never puts an expression into a script", () => {
@@ -916,6 +971,7 @@ describe("banki's caller", () => {
     const result = await runStep("plan", "plan", {
       SERVICES: String(images?.with?.services),
       PLATFORMS: String(images?.with?.platforms),
+      BUILD_RUNNER: "ubuntu-latest",
       EVENT: "push",
       REF: "refs/heads/main",
     });
