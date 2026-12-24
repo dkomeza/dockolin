@@ -56,7 +56,9 @@ merge fails when a platform's image is missing, or when the manifest's
 platforms aren't the ones asked for. Each image is plain, with no provenance or
 SBOM, so a build is one index and one manifest per platform. Every image gets
 the labels `org.opencontainers.image.source` (the app repo's URL) and
-`org.opencontainers.image.revision` (the commit).
+`org.opencontainers.image.revision` (the commit). A pull request's image also gets
+`dockolin.pull-request` (its number), so its digest is never the same as a
+`main` build's or another pull request's.
 
 ### The `digests` output
 
@@ -320,7 +322,8 @@ deletes Slug images: the app's own workflows own them.
 
 A `main` build is a version whose tags are all `sha-…`. The sweep keeps the
 ten newest in each package, by creation time, and deletes the rest: each
-build's platform manifests first, then its index. It never deletes a version
+build's platform manifests first, then its index. A platform manifest that's
+already gone is skipped, and its index is still deleted. It never deletes a version
 with any other tag, such as a Release's `v…` or `latest`, and never an
 untagged one, such as the leftovers of a failed `merge`.
 
