@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/dkomeza/dockolin/compare/v1.5.0...v1.5.1) (2026-12-24)
+
+
+### Fixes
+
+* closing a pull request can't delete a main build's image ([#29](https://github.com/dkomeza/dockolin/issues/29)) ([47fbb50](https://github.com/dkomeza/dockolin/commit/47fbb508ce32926fcb050f5f1a0c7d0da6c268ac))
+
 ## [1.5.0](https://github.com/dkomeza/dockolin/compare/v1.4.0...v1.5.0) (2026-12-18)
 
 
