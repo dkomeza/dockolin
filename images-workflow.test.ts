@@ -340,6 +340,14 @@ describe("a pull request's images", () => {
     });
   });
 
+  // Otherwise a PR from main pushes main's own digest, and closing it deletes main's image.
+  test("carry the PR's number, so no other build has their digest", () => {
+    expect(pushOf("pr")?.with?.labels).toContain(
+      "dockolin.pull-request=${{ github.event.pull_request.number }}\n",
+    );
+    expect(pushOf("main")?.with?.labels).not.toContain("dockolin.pull-request");
+  });
+
   test("are built from the head commit, which the commit arg gets", () => {
     const checkout = (job("pr").steps ?? []).find((each) =>
       each.uses?.startsWith("actions/checkout@"),
@@ -679,7 +687,7 @@ const mainBuild = (
   ];
 };
 const buildIndex = (pkg: string, id: number) => ({
-  [inspectJson(`ghcr.io/dkomeza/${pkg}@${nameOf(id)}`)]: index(nameOf(id), [
+  [inspect(`--raw ghcr.io/dkomeza/${pkg}@${nameOf(id)}`)]: index(nameOf(id), [
     [nameOf(id + 1000), "amd64"],
     [nameOf(id + 2000), "arm64"],
   ]),

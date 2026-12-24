@@ -254,6 +254,10 @@ jobs:
       # tags mark main builds only. One plain image per push, so each push is
       # one package version and nothing untagged is left for cleanup to miss.
       # The home server is x86, so linux/amd64 only.
+      #
+      # The pull-request label keeps the digest this PR's own. Without it, a
+      # PR whose head is a main commit, or another PR's, can push the same
+      # digest, so one package version, and closing it would delete theirs.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         if: steps.pushed.outputs.exists != 'true'
         with:
@@ -267,6 +271,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
+            dockolin.pull-request=${{ github.event.pull_request.number }}
           provenance: false
           sbom: false
           build-args: ${{ matrix.commit_arg && format('{0}={1}', matrix.commit_arg, github.event.pull_request.head.sha) || '' }}
@@ -604,7 +609,9 @@ jobs:
             fi
             while IFS=$'\t' read -r id digest tags; do
               echo "$pkg: deleting build $id ($tags)"
-              manifests="$(docker buildx imagetools inspect "ghcr.io/$owner/$pkg@$digest" --format '{{json .Manifest}}' </dev/null)"
+              # --raw reads the index alone. --format opens its platform
+              # manifests too, and fails when one is already deleted.
+              manifests="$(docker buildx imagetools inspect --raw "ghcr.io/$owner/$pkg@$digest" </dev/null)"
               for platform in $(jq -r '.manifests[]?.digest' <<<"$manifests"); do
                 platform_id="$(jq -r --arg name "$platform" 'map(select(.name == $name)) | .[0].id // empty' <<<"$listed")"
                 if [ -z "$platform_id" ]; then
